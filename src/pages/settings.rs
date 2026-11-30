@@ -3810,7 +3810,8 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
     let status_banner = when(
         move || test_status.with(|s| s.is_some()),
         move || {
-            let is_ok = computed(move || test_status.with(|s| s.as_ref().is_some_and(|(ok, _)| *ok)));
+            let is_ok =
+                computed(move || test_status.with(|s| s.as_ref().is_some_and(|(ok, _)| *ok)));
             view()
                 .w_full()
                 .px_3()
