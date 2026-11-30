@@ -2582,19 +2582,18 @@ fn plugin_card(
         );
     }
 
-    if has_plugin_settings {
-        actions = actions.child(
-            ghost_button(
-                move || store.t("plugins.configure"),
-                move || {
-                    store.open_modal(ActiveModal::PluginConfig {
-                        plugin_id: pid_config.clone(),
-                    });
-                },
-            )
-            .min_h(min_h),
-        );
-    }
+    let _ = has_plugin_settings;
+    actions = actions.child(
+        ghost_button(
+            move || store.t("plugins.configure"),
+            move || {
+                store.open_modal(ActiveModal::PluginConfig {
+                    plugin_id: pid_config.clone(),
+                });
+            },
+        )
+        .min_h(min_h),
+    );
 
     if is_github_source {
         actions = actions.child(
@@ -3548,38 +3547,408 @@ pub fn plugin_config_modal(store: AppStore, plugin_id: String) -> View {
     let info = src.info();
     let defs: Vec<SettingDef> = info.settings;
 
-    let mut container = view().w_full().gap_4().child(
-        text(format!("{} ({})", info.name, plugin_id))
-            .text_size(px(font_size::SUBTITLE))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::muted_fg),
-    );
+    let mut container = view()
+        .w_full()
+        .gap_4()
+        .child(
+            text(format!("{} ({})", info.name, plugin_id))
+                .text_size(px(font_size::SUBTITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::muted_fg),
+        )
+        .child(render_plugin_proxy_section(store, form, plugin_id.clone()));
 
     if defs.is_empty() {
-        container = container
-            .child(empty_state(
-                Icon::Settings,
-                store.t("common.empty"),
-                store.t("plugins.confirm_install.none"),
-            ))
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .justify_end()
-                    .child(primary_button(
-                        move || store.t("common.close"),
-                        move || {
-                            store.close_modal();
-                        },
-                    )),
-            );
+        container = container.child(view().w_full().flex_row().justify_end().child(ghost_button(
+            move || store.t("common.close"),
+            move || {
+                store.close_modal();
+            },
+        )));
         return container;
     }
 
     container.child(render_typed_settings_form(
         store, form, plugin_id, defs, true,
     ))
+}
+
+fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
+    use nsh_music_core::settings::{PluginProxyConfig, PluginProxyMode, PluginProxyProtocol};
+
+    let initial = store
+        .settings
+        .with_untracked(|s| s.plugin_proxy(&plugin_id));
+    let mode = signal(initial.mode);
+    let protocol = signal(initial.protocol);
+    let host = signal(initial.host);
+    let port_text = signal(if initial.port == 0 {
+        String::new()
+    } else {
+        initial.port.to_string()
+    });
+    let username = signal(initial.username);
+    let password = signal(initial.password);
+    let testing = signal(false);
+    let test_status = signal(Option::<(bool, SharedString)>::None);
+
+    let is_phone = form.is_phone();
+    let min_h = px(form.min_touch_target());
+
+    let build_cfg = move || -> Result<PluginProxyConfig, SharedString> {
+        let cur_mode = mode.get_untracked();
+        let cur_proto = protocol.get_untracked();
+        let cur_host = host.with_untracked(|s| s.trim().to_owned());
+        let cur_port_str = port_text.with_untracked(|s| s.trim().to_owned());
+        let cur_port = if cur_mode == PluginProxyMode::Custom {
+            match cur_port_str.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => return Err(store.t("plugins.proxy.invalid_port")),
+            }
+        } else {
+            cur_port_str.parse::<u16>().unwrap_or(0)
+        };
+        let cfg = PluginProxyConfig {
+            mode: cur_mode,
+            protocol: cur_proto,
+            host: cur_host,
+            port: cur_port,
+            username: username.with_untracked(|s| s.trim().to_owned()),
+            password: password.get_untracked(),
+        };
+        cfg.validate().map_err(SharedString::from)?;
+        Ok(cfg)
+    };
+
+    let build_cfg_test = build_cfg;
+    let build_cfg_save = build_cfg;
+    let pid_save = plugin_id;
+
+    let mode_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(crate::ui::pill_button(
+            move || store.t("plugins.proxy.mode.system"),
+            move || mode.get() == PluginProxyMode::System,
+            move || {
+                mode.set(PluginProxyMode::System);
+                test_status.set(None);
+            },
+        ))
+        .child(crate::ui::pill_button(
+            move || store.t("plugins.proxy.mode.direct"),
+            move || mode.get() == PluginProxyMode::Direct,
+            move || {
+                mode.set(PluginProxyMode::Direct);
+                test_status.set(None);
+            },
+        ))
+        .child(crate::ui::pill_button(
+            move || store.t("plugins.proxy.mode.custom"),
+            move || mode.get() == PluginProxyMode::Custom,
+            move || {
+                mode.set(PluginProxyMode::Custom);
+                test_status.set(None);
+            },
+        ));
+
+    let custom_fields = when(
+        move || mode.get() == PluginProxyMode::Custom,
+        move || {
+            let proto_row = view()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    text(move || store.t("plugins.proxy.protocol"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(crate::ui::pill_button(
+                            "HTTP",
+                            move || protocol.get() == PluginProxyProtocol::Http,
+                            move || {
+                                protocol.set(PluginProxyProtocol::Http);
+                                test_status.set(None);
+                            },
+                        ))
+                        .child(crate::ui::pill_button(
+                            "HTTPS",
+                            move || protocol.get() == PluginProxyProtocol::Https,
+                            move || {
+                                protocol.set(PluginProxyProtocol::Https);
+                                test_status.set(None);
+                            },
+                        ))
+                        .child(crate::ui::pill_button(
+                            "SOCKS5",
+                            move || protocol.get() == PluginProxyProtocol::Socks5,
+                            move || {
+                                protocol.set(PluginProxyProtocol::Socks5);
+                                test_status.set(None);
+                            },
+                        )),
+                );
+
+            let host_field = view()
+                .when(!is_phone, |v| v.flex_1().min_w(px(0.0)))
+                .when(is_phone, |v| v.w_full())
+                .gap_1()
+                .child(
+                    text(move || store.t("plugins.proxy.host"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    styled_input(host, move || store.t("plugins.proxy.host_placeholder"))
+                        .w_full()
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false),
+                );
+
+            let port_field = view()
+                .when(!is_phone, |v| v.w(px(120.0)).flex_shrink_0())
+                .when(is_phone, |v| v.w_full())
+                .gap_1()
+                .child(
+                    text(move || store.t("plugins.proxy.port"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    styled_input(port_text, move || store.t("plugins.proxy.port_placeholder"))
+                        .w_full()
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false),
+                );
+
+            let host_port_row = if is_phone {
+                view()
+                    .w_full()
+                    .gap_2p5()
+                    .child(host_field)
+                    .child(port_field)
+            } else {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap_2p5()
+                    .child(host_field)
+                    .child(port_field)
+            };
+
+            let user_field = view()
+                .when(!is_phone, |v| v.flex_1().min_w(px(0.0)))
+                .when(is_phone, |v| v.w_full())
+                .gap_1()
+                .child(
+                    text(move || store.t("plugins.proxy.username"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    styled_input(username, move || store.t("plugins.proxy.username"))
+                        .w_full()
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false),
+                );
+
+            let pass_field = view()
+                .when(!is_phone, |v| v.flex_1().min_w(px(0.0)))
+                .when(is_phone, |v| v.w_full())
+                .gap_1()
+                .child(
+                    text(move || store.t("plugins.proxy.password"))
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg),
+                )
+                .child(
+                    styled_input(password, move || store.t("plugins.proxy.password"))
+                        .w_full()
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false)
+                        .masked(true),
+                );
+
+            let auth_row = if is_phone {
+                view()
+                    .w_full()
+                    .gap_2p5()
+                    .child(user_field)
+                    .child(pass_field)
+            } else {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap_2p5()
+                    .child(user_field)
+                    .child(pass_field)
+            };
+
+            view()
+                .w_full()
+                .gap_3()
+                .pt_1()
+                .child(proto_row)
+                .child(host_port_row)
+                .child(auth_row)
+        },
+    );
+
+    let status_banner = when(
+        move || test_status.with(|s| s.is_some()),
+        move || {
+            let is_ok =
+                computed(move || test_status.with(|s| s.as_ref().is_some_and(|(ok, _)| *ok)));
+            view()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(radius::CONTROL))
+                .bg(move || {
+                    if is_ok.get() {
+                        theme::ok_soft()
+                    } else {
+                        theme::danger_soft()
+                    }
+                })
+                .child(
+                    text(move || {
+                        test_status
+                            .with(|s| s.as_ref().map(|(_, msg)| msg.clone()).unwrap_or_default())
+                    })
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(move || {
+                        if is_ok.get() {
+                            theme::ok()
+                        } else {
+                            theme::danger()
+                        }
+                    }),
+                )
+        },
+    );
+
+    let actions_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .pt_1()
+        .child(
+            ghost_button(
+                move || {
+                    if testing.get() {
+                        store.t("plugins.proxy.testing")
+                    } else {
+                        store.t("plugins.proxy.test")
+                    }
+                },
+                move || {
+                    if testing.get_untracked() {
+                        return;
+                    }
+                    match build_cfg_test() {
+                        Ok(cfg) => {
+                            testing.set(true);
+                            test_status.set(None);
+                            store.test_plugin_proxy(cfg, move |res| {
+                                testing.set(false);
+                                match res {
+                                    Ok(ms) => {
+                                        let ms_str = ms.to_string();
+                                        let msg = store
+                                            .t_fmt("plugins.proxy.test_ok", &[("ms", &ms_str)]);
+                                        test_status.set(Some((true, msg)));
+                                    }
+                                    Err(err) => {
+                                        let msg = store
+                                            .t_fmt("plugins.proxy.test_failed", &[("err", &err)]);
+                                        test_status.set(Some((false, msg)));
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            test_status.set(Some((false, err)));
+                        }
+                    }
+                },
+            )
+            .min_h(min_h)
+            .disabled(move || testing.get()),
+        )
+        .child(
+            primary_button(
+                move || store.t("common.save"),
+                move || {
+                    dismiss_keyboard();
+                    match build_cfg_save() {
+                        Ok(cfg) => match store.set_plugin_proxy(&pid_save, cfg) {
+                            Ok(()) => {
+                                test_status.set(None);
+                                store.toasts.success(store.t("plugins.proxy.saved"));
+                            }
+                            Err(err) => {
+                                test_status.set(Some((false, SharedString::from(err.clone()))));
+                                store.toasts.error(err);
+                            }
+                        },
+                        Err(err) => {
+                            test_status.set(Some((false, err.clone())));
+                            store.toasts.error(err);
+                        }
+                    }
+                },
+            )
+            .min_h(min_h),
+        );
+
+    view()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded(px(radius::CARD))
+        .bg(theme::secondary)
+        .border_1()
+        .border_color(theme::border)
+        .child(
+            view()
+                .w_full()
+                .gap_1()
+                .child(
+                    text(move || store.t("plugins.proxy.title"))
+                        .text_size(px(font_size::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::fg),
+                )
+                .child(
+                    text(move || store.t("plugins.proxy.desc"))
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(theme::muted_fg),
+                ),
+        )
+        .child(mode_row)
+        .child(custom_fields)
+        .child(status_banner)
+        .child(actions_row)
 }
 
 /// QR Sign-In modal rendering a crisp QR matrix on `canvas` via the `qrcode`

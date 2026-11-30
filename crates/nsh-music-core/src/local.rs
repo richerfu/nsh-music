@@ -752,6 +752,7 @@ impl MusicSource for LocalMusicSource {
                 peak: 0.92,
                 gain: 0.0,
                 headers: HashMap::new(),
+                proxy: None,
             });
         }
 

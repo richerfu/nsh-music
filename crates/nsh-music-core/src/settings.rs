@@ -43,6 +43,283 @@ impl ThemeMode {
     }
 }
 
+/// Network proxy mode configured for an individual plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginProxyMode {
+    /// Inherit operating system / environment proxy settings (default).
+    #[default]
+    System,
+    /// Bypass all proxies and connect directly.
+    Direct,
+    /// Route all plugin network traffic through an explicit custom proxy server.
+    Custom,
+}
+
+impl PluginProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Direct => "direct",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct" => Self::Direct,
+            "custom" => Self::Custom,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Supported proxy transport protocols for custom per-plugin proxy configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginProxyProtocol {
+    #[default]
+    Http,
+    Https,
+    Socks5,
+}
+
+impl PluginProxyProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Socks5 => "socks5",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "https" => Self::Https,
+            "socks5" | "socks5h" | "socks" => Self::Socks5,
+            _ => Self::Http,
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 7890,
+            Self::Https => 443,
+            Self::Socks5 => 1080,
+        }
+    }
+}
+
+/// Per-plugin network proxy configuration supporting HTTP, HTTPS, and SOCKS5 protocols.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginProxyConfig {
+    pub mode: PluginProxyMode,
+    pub protocol: PluginProxyProtocol,
+    pub host: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl Default for PluginProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: PluginProxyMode::System,
+            protocol: PluginProxyProtocol::Http,
+            host: String::new(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+/// Environment variable names used by external child processes for proxy configuration.
+pub const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// Loopback hosts that must always bypass proxies.
+pub const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+impl PluginProxyConfig {
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    pub fn direct() -> Self {
+        Self {
+            mode: PluginProxyMode::Direct,
+            ..Self::default()
+        }
+    }
+
+    pub fn custom(protocol: PluginProxyProtocol, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            mode: PluginProxyMode::Custom,
+            protocol,
+            host: host.into(),
+            port,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    pub fn is_system(&self) -> bool {
+        self.mode == PluginProxyMode::System
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.mode == PluginProxyMode::Direct
+    }
+
+    pub fn is_custom(&self) -> bool {
+        self.mode == PluginProxyMode::Custom
+    }
+
+    pub fn is_socks5(&self) -> bool {
+        self.mode == PluginProxyMode::Custom && self.protocol == PluginProxyProtocol::Socks5
+    }
+
+    /// Validates the proxy configuration, returning an error message if custom settings are invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.mode != PluginProxyMode::Custom {
+            return Ok(());
+        }
+        let host = self.normalized_host()?;
+        if host.is_empty() {
+            return Err("proxy host cannot be empty".to_owned());
+        }
+        if self.port == 0 {
+            return Err("proxy port must be between 1 and 65535".to_owned());
+        }
+        Ok(())
+    }
+
+    fn normalized_host(&self) -> Result<String, String> {
+        let mut h = self.host.trim();
+        for prefix in ["http://", "https://", "socks5h://", "socks5://"] {
+            if let Some(rest) = h.strip_prefix(prefix) {
+                h = rest;
+                break;
+            }
+        }
+        h = h.trim_end_matches('/');
+        if h.is_empty() {
+            return Err("proxy host cannot be empty".to_owned());
+        }
+        if h.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+        {
+            return Err(format!("invalid proxy host: {h}"));
+        }
+        if h.contains(':') && !(h.starts_with('[') && h.ends_with(']')) {
+            Ok(format!("[{h}]"))
+        } else {
+            Ok(h.to_owned())
+        }
+    }
+
+    fn format_url(
+        &self,
+        socks5_scheme: &str,
+        include_auth: bool,
+    ) -> Result<Option<String>, String> {
+        if self.mode != PluginProxyMode::Custom {
+            return Ok(None);
+        }
+        self.validate()?;
+        let host = self.normalized_host()?;
+        let scheme = match self.protocol {
+            PluginProxyProtocol::Http => "http",
+            PluginProxyProtocol::Https => "https",
+            PluginProxyProtocol::Socks5 => socks5_scheme,
+        };
+        let auth = if include_auth && (!self.username.is_empty() || !self.password.is_empty()) {
+            let user = percent_encode_userinfo(&self.username);
+            if self.password.is_empty() {
+                format!("{user}@")
+            } else {
+                let pass = percent_encode_userinfo(&self.password);
+                format!("{user}:{pass}@")
+            }
+        } else {
+            String::new()
+        };
+        Ok(Some(format!("{scheme}://{auth}{host}:{}", self.port)))
+    }
+
+    /// Builds a proxy URL suitable for `reqwest::Proxy::all(...)` and child process env vars.
+    /// Uses `socks5h://` for SOCKS5 so DNS queries are resolved through the proxy without leaking.
+    pub fn to_proxy_url(&self) -> Result<Option<String>, String> {
+        self.format_url("socks5h", true)
+    }
+
+    /// Builds a proxy URL suitable for native WebViews (uses `socks5://` for SOCKS5).
+    pub fn to_webview_proxy_url(&self) -> Result<Option<String>, String> {
+        self.format_url("socks5", true)
+    }
+
+    /// Returns a deterministic cache key distinguishing proxy configurations for HTTP client pools.
+    pub fn cache_key(&self) -> String {
+        match self.mode {
+            PluginProxyMode::System => "system".to_owned(),
+            PluginProxyMode::Direct => "direct".to_owned(),
+            PluginProxyMode::Custom => self.to_proxy_url().ok().flatten().unwrap_or_else(|| {
+                format!(
+                    "invalid:{}:{}:{}",
+                    self.protocol.as_str(),
+                    self.host,
+                    self.port
+                )
+            }),
+        }
+    }
+
+    /// Returns a human-readable summary with any password redacted for UI display and logging.
+    pub fn redacted_display(&self) -> String {
+        match self.mode {
+            PluginProxyMode::System => "system".to_owned(),
+            PluginProxyMode::Direct => "direct".to_owned(),
+            PluginProxyMode::Custom => {
+                let host = self
+                    .normalized_host()
+                    .unwrap_or_else(|_| self.host.trim().to_owned());
+                let scheme = self.protocol.as_str();
+                if self.username.is_empty() {
+                    format!("{scheme}://{host}:{}", self.port)
+                } else if self.password.is_empty() {
+                    format!("{scheme}://{}@{host}:{}", self.username, self.port)
+                } else {
+                    format!("{scheme}://{}:*****@{host}:{}", self.username, self.port)
+                }
+            }
+        }
+    }
+}
+
 /// Errors encountered while loading or persisting [`AppSettings`].
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -75,6 +352,7 @@ pub struct AppSettings {
     pub enabled_plugins: Vec<String>,
     pub disabled_plugins: Vec<String>,
     pub plugin_configs: BTreeMap<String, serde_json::Value>,
+    pub plugin_proxies: BTreeMap<String, PluginProxyConfig>,
     pub mobile_virtual_compat: bool,
     pub ffmpeg_path: Option<PathBuf>,
     pub local_folders: Vec<PathBuf>,
@@ -102,6 +380,7 @@ impl Default for AppSettings {
             enabled_plugins: Vec::new(),
             disabled_plugins: Vec::new(),
             plugin_configs: BTreeMap::new(),
+            plugin_proxies: BTreeMap::new(),
             mobile_virtual_compat: true,
             ffmpeg_path: None,
             local_folders: Vec::new(),
@@ -173,6 +452,25 @@ impl AppSettings {
     /// Sets the persisted JSON configuration value for `plugin_id`.
     pub fn set_plugin_config(&mut self, plugin_id: impl Into<String>, config: serde_json::Value) {
         self.plugin_configs.insert(plugin_id.into(), config);
+    }
+
+    /// Returns the persisted network proxy configuration for `plugin_id` (defaults to System).
+    pub fn plugin_proxy(&self, plugin_id: &str) -> PluginProxyConfig {
+        self.plugin_proxies
+            .get(plugin_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates the persisted network proxy configuration for `plugin_id`.
+    /// Selecting `PluginProxyMode::System` removes the explicit override entry.
+    pub fn set_plugin_proxy(&mut self, plugin_id: impl Into<String>, proxy: PluginProxyConfig) {
+        let id = plugin_id.into();
+        if proxy.is_system() {
+            self.plugin_proxies.remove(&id);
+        } else {
+            self.plugin_proxies.insert(id, proxy);
+        }
     }
 
     /// Adds a local music folder if it is not already configured. Returns `true` if added.

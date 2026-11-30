@@ -1030,6 +1030,33 @@ pub fn open_decoder_with_key(
     cache_key_override: Option<&str>,
     meta: Option<CachedStreamMeta>,
 ) -> AudioResult<Box<dyn AudioDecoder>> {
+    open_decoder_with_key_and_proxy(
+        cache,
+        url,
+        headers,
+        media_type,
+        duration_hint_ms,
+        preference,
+        cache_key_override,
+        meta,
+        None,
+    )
+}
+
+/// Opens the best available [`AudioDecoder`] with optional logical cache key, sidecar
+/// metadata, and per-plugin network proxy routing.
+#[allow(clippy::too_many_arguments)]
+pub fn open_decoder_with_key_and_proxy(
+    cache: &AudioCache,
+    url: &str,
+    headers: Vec<(String, String)>,
+    media_type: Option<&str>,
+    duration_hint_ms: Option<u64>,
+    preference: DecoderPreference,
+    cache_key_override: Option<&str>,
+    meta: Option<CachedStreamMeta>,
+    proxy: Option<&nsh_music_core::settings::PluginProxyConfig>,
+) -> AudioResult<Box<dyn AudioDecoder>> {
     #[cfg(test)]
     if url.starts_with("demo://") {
         return Ok(Box::new(DemoSynthDecoder::from_uri(url, duration_hint_ms)));
@@ -1040,9 +1067,13 @@ pub fn open_decoder_with_key(
 
     #[cfg(feature = "audio-ffmpeg")]
     if preference == DecoderPreference::FfmpegFirst {
-        if let Ok(stream) =
-            cache.open_progressive_with_key(url, headers.clone(), cache_key_override, meta.clone())
-        {
+        if let Ok(stream) = cache.open_progressive_with_key_and_proxy(
+            url,
+            headers.clone(),
+            cache_key_override,
+            meta.clone(),
+            proxy,
+        ) {
             if let Ok(dec) = crate::ffmpeg_backend::FfmpegDecoder::open(Box::new(stream)) {
                 return Ok(Box::new(dec));
             }
@@ -1051,11 +1082,12 @@ pub fn open_decoder_with_key(
 
     #[cfg(feature = "audio-symphonia")]
     {
-        let stream = cache.open_progressive_with_key(
+        let stream = cache.open_progressive_with_key_and_proxy(
             url,
             headers.clone(),
             cache_key_override,
             meta.clone(),
+            proxy,
         )?;
         let content_type = stream.content_type().map(|s| s.to_owned());
         if let Some(ref ct) = content_type {
@@ -1119,13 +1151,18 @@ pub fn open_decoder_with_key(
                     log::info!(
                         "symphonia decode failed ({symphonia_err}); falling back to static FFmpeg"
                     );
-                    let fallback_stream =
-                        cache.open_progressive_with_key(url, headers, cache_key_override, meta)?;
+                    let fallback_stream = cache.open_progressive_with_key_and_proxy(
+                        url,
+                        headers,
+                        cache_key_override,
+                        meta,
+                        proxy,
+                    )?;
                     let dec =
                         crate::ffmpeg_backend::FfmpegDecoder::open(Box::new(fallback_stream))?;
                     return Ok(Box::new(dec));
                 }
-                let _ = (preference, meta);
+                let _ = (preference, meta, proxy);
                 Err(symphonia_err)
             }
         }
@@ -1134,7 +1171,13 @@ pub fn open_decoder_with_key(
     #[cfg(all(not(feature = "audio-symphonia"), feature = "audio-ffmpeg"))]
     {
         let _ = (ext_hint, preference);
-        let stream = cache.open_progressive_with_key(url, headers, cache_key_override, meta)?;
+        let stream = cache.open_progressive_with_key_and_proxy(
+            url,
+            headers,
+            cache_key_override,
+            meta,
+            proxy,
+        )?;
         let dec = crate::ffmpeg_backend::FfmpegDecoder::open(Box::new(stream))?;
         return Ok(Box::new(dec));
     }
@@ -1148,6 +1191,7 @@ pub fn open_decoder_with_key(
             preference,
             cache_key_override,
             meta,
+            proxy,
         );
         Err(crate::AudioError::Unsupported(
             "no audio decoder feature enabled (enable `audio-symphonia` or `audio-ffmpeg`)".into(),
