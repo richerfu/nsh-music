@@ -27,7 +27,7 @@ use nsh_core::{
 use crate::{
     state::{AppStore, NowPlayingMode},
     ui::{
-        icons::{Icon, icon},
+        icons::Icon,
         motion,
         theme::{self, Elevated, Elevation, colors},
     },
@@ -69,18 +69,26 @@ const TAPE_LABEL_Y0: f32 = 0.045;
 const TAPE_LABEL_Y1: f32 = 0.445;
 
 /// Renders the active square centerpiece artwork presentation (`Cover`, `Vinyl`, or `Cassette`).
-pub fn retro_centerpiece(store: AppStore, size_pt: f32) -> View {
+///
+/// Accepts a static or reactive `size_pt` so window resizes smoothly resize all
+/// three presentations in place without remounting or restarting spin/tonearm animations.
+pub fn retro_centerpiece(store: AppStore, size_pt: impl IntoReactive<f32>) -> View {
+    let size_rx = size_pt.into_reactive();
+    let size_outer = size_rx.clone();
+
     view()
-        .size(px(size_pt))
+        .test_id("np-centerpiece")
+        .size(move || px(size_outer.get()))
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .child(dynamic(move || {
             let mode = store.now_playing_mode.get();
+            let sz = size_rx.clone();
             untracked(|| match mode {
-                NowPlayingMode::Cover => cover_mode(store, size_pt).key("np-mode-cover"),
-                NowPlayingMode::Vinyl => vinyl_mode(store, size_pt).key("np-mode-vinyl"),
-                NowPlayingMode::Cassette => cassette_mode(store, size_pt).key("np-mode-cassette"),
+                NowPlayingMode::Cover => cover_mode(store, sz).key("np-mode-cover"),
+                NowPlayingMode::Vinyl => vinyl_mode(store, sz).key("np-mode-vinyl"),
+                NowPlayingMode::Cassette => cassette_mode(store, sz).key("np-mode-cassette"),
             })
         }))
 }
@@ -178,12 +186,13 @@ fn quantized_progress(store: AppStore) -> Memo<f32> {
 // 1. Cover Mode (`ui_cover.go`): Breathing scale, 16pt corners, hover tilt & glare
 // -----------------------------------------------------------------------------
 
-fn cover_mode(store: AppStore, size_pt: f32) -> View {
+fn cover_mode(store: AppStore, size_rx: Reactive<f32>) -> View {
     let initial_playing = untracked(|| store.is_playing.get());
+    let initial_size = untracked(|| size_rx.get());
     let (enter_opacity, enter_scale) = mode_entrance_animations();
 
     let hovered = signal(false);
-    let pointer = signal((size_pt * 0.5, size_pt * 0.5));
+    let pointer = signal((initial_size * 0.5, initial_size * 0.5));
 
     let breathe_scale = animated_value(if initial_playing || reduce_motion() {
         1.0
@@ -212,9 +221,15 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
     });
 
     let has_art = computed(move || has_renderable_art(&store.current_artwork_uri.get()));
+    let sz_outer = size_rx.clone();
+    let sz_card = size_rx.clone();
+    let sz_rot_y = size_rx.clone();
+    let sz_rot_x = size_rx.clone();
+    let sz_placeholder = size_rx.clone();
+    let sz_glare = size_rx;
 
     view()
-        .size(px(size_pt))
+        .size(move || px(sz_outer.get()))
         .items_center()
         .justify_center()
         .bind_opacity(&enter_opacity)
@@ -234,7 +249,7 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
         .child(
             Elevated::elevation(
                 view()
-                    .size(px(size_pt))
+                    .size(move || px(sz_card.get()))
                     .rounded(px(16.0))
                     .overflow_hidden()
                     .bg(theme::np_surface)
@@ -245,7 +260,8 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
                             deg(0.0)
                         } else {
                             let (px_x, _) = pointer.get();
-                            let tx = ((px_x / size_pt.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                            let tx =
+                                ((px_x / sz_rot_y.get().max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
                             deg(tx * 6.0)
                         }
                     })
@@ -254,7 +270,8 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
                             deg(0.0)
                         } else {
                             let (_, px_y) = pointer.get();
-                            let ty = ((px_y / size_pt.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                            let ty =
+                                ((px_y / sz_rot_x.get().max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
                             deg(-ty * 6.0)
                         }
                     })
@@ -268,6 +285,8 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
             .child(when(
                 move || !has_art.get(),
                 move || {
+                    let sz_box = sz_placeholder.clone();
+                    let sz_draw = sz_placeholder.clone();
                     view()
                         .absolute()
                         .inset_0()
@@ -277,12 +296,29 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
                         .items_center()
                         .justify_center()
                         .child(
-                            icon(
-                                Icon::Disc,
-                                (size_pt * 0.30).clamp(40.0, 88.0),
-                                colors::NP_FG,
-                            )
-                            .opacity(0.32),
+                            view()
+                                .size(move || px((sz_box.get() * 0.30).clamp(40.0, 88.0)))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.32)
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    canvas(move || {
+                                        let icon_sz = (sz_draw.get() * 0.30).clamp(40.0, 88.0);
+                                        let scale = (icon_sz / 24.0).max(0.1);
+                                        let resolved = color(colors::NP_FG);
+                                        let painter = Painter::new()
+                                            .scale(scale, scale)
+                                            .stroke_color(resolved)
+                                            .fill_color(resolved)
+                                            .line_width(1.75)
+                                            .line_cap(LineCap::Round)
+                                            .line_join(LineJoin::Round);
+                                        Icon::Disc.draw(painter)
+                                    })
+                                    .size_full(),
+                                ),
                         )
                 },
             ))
@@ -308,9 +344,10 @@ fn cover_mode(store: AppStore, size_pt: f32) -> View {
             .child(when(
                 move || hovered.get() && !reduce_motion(),
                 move || {
+                    let sz_g = sz_glare.clone();
                     canvas(move || {
                         let (gx, gy) = pointer.get();
-                        paint_cover_glare(size_pt, gx, gy)
+                        paint_cover_glare(sz_g.get(), gx, gy)
                     })
                     .absolute()
                     .inset_0()
@@ -364,12 +401,7 @@ fn compute_tonearm_rad(engaged: bool, progress: f32) -> f32 {
     toward - cos_v.acos() - offset
 }
 
-fn vinyl_mode(store: AppStore, size_pt: f32) -> View {
-    let s = size_pt;
-    let cx = DECK_CX * s;
-    let cy = DECK_CY * s;
-    let label_r = DECK_RECORD * DECK_LABEL * s;
-
+fn vinyl_mode(store: AppStore, size_rx: Reactive<f32>) -> View {
     let (enter_opacity, enter_scale) = mode_entrance_animations();
     let spin_deg = gated_spin_signal(store, VINYL_DEG_PER_SEC);
     let progress = quantized_progress(store);
@@ -395,10 +427,20 @@ fn vinyl_mode(store: AppStore, size_pt: f32) -> View {
     });
 
     let has_art = computed(move || has_renderable_art(&store.current_artwork_uri.get()));
+    let sz_root = size_rx.clone();
+    let sz_deck = size_rx.clone();
+    let sz_lbl_l = size_rx.clone();
+    let sz_lbl_t = size_rx.clone();
+    let sz_lbl_d = size_rx.clone();
+    let sz_lbl_r = size_rx.clone();
+    let sz_bg_r = size_rx.clone();
+    let sz_band = size_rx.clone();
+    let sz_img_r = size_rx.clone();
+    let sz_arm = size_rx;
 
     Elevated::elevation(
         view()
-            .size(px(s))
+            .size(move || px(sz_root.get()))
             .relative()
             .rounded(px(16.0))
             .overflow_hidden()
@@ -408,9 +450,10 @@ fn vinyl_mode(store: AppStore, size_pt: f32) -> View {
     )
     // Layer 1: Static brushed plinth, aluminum platter, strobe dots, vinyl grooves,
     // controls (START / 33 / 45), strobe lamp, anti-skate, cue lever, pitch fader.
-    // Redraws ONLY on play/pause or accent change (ZERO 30fps canvas redraws!).
+    // Redraws ONLY on resize, play/pause, or accent change (ZERO 30fps canvas redraws!).
     .child(
         canvas(move || {
+            let s = sz_deck.get();
             let playing = store.is_playing.get();
             let accent = store.current_accent.get();
             paint_vinyl_deck(s, accent, playing)
@@ -424,36 +467,62 @@ fn vinyl_mode(store: AppStore, size_pt: f32) -> View {
     .child(
         view()
             .absolute()
-            .left(px(cx - label_r))
-            .top(px(cy - label_r))
-            .size(px(label_r * 2.0))
-            .rounded_full()
+            .left(move || {
+                let s = sz_lbl_l.get();
+                px((DECK_CX - DECK_RECORD * DECK_LABEL) * s)
+            })
+            .top(move || {
+                let s = sz_lbl_t.get();
+                px((DECK_CY - DECK_RECORD * DECK_LABEL) * s)
+            })
+            .size(move || px(DECK_RECORD * DECK_LABEL * sz_lbl_d.get() * 2.0))
+            .rounded(move || px(DECK_RECORD * DECK_LABEL * sz_lbl_r.get()))
             .overflow_hidden()
-            .bg(move || AdaptiveColor::from(store.current_accent.get()))
             .rotate(move || deg(spin_deg.get()))
             .pointer_events(PointerEvents::None)
+            .child(
+                view()
+                    .absolute()
+                    .top(move || px(if has_art.get() { 1.0 } else { 0.0 }))
+                    .right(move || px(if has_art.get() { 1.0 } else { 0.0 }))
+                    .bottom(move || px(if has_art.get() { 1.0 } else { 0.0 }))
+                    .left(move || px(if has_art.get() { 1.0 } else { 0.0 }))
+                    .rounded(move || {
+                        let r = DECK_RECORD * DECK_LABEL * sz_bg_r.get();
+                        px(if has_art.get() { (r - 1.0).max(0.0) } else { r })
+                    })
+                    .bg(move || AdaptiveColor::from(store.current_accent.get()))
+                    .pointer_events(PointerEvents::None),
+            )
             .child(when(
                 move || !has_art.get(),
                 move || {
+                    let sz_bt = sz_band.clone();
+                    let sz_bh = sz_band.clone();
                     // Plain label rotation band matching `ui_retro.go:3161`
                     view()
                         .absolute()
                         .left_0()
                         .right_0()
-                        .top(px(label_r * 0.84))
-                        .h(px(label_r * 0.32))
+                        .top(move || px(DECK_RECORD * DECK_LABEL * sz_bt.get() * 0.84))
+                        .h(move || px(DECK_RECORD * DECK_LABEL * sz_bh.get() * 0.32))
                         .bg(move || theme::np_fg().opacity(0.22))
                 },
             ))
             .child(when(has_art, move || {
+                let sz_r = sz_img_r.clone();
                 image(move || store.current_artwork_uri.get())
                     .object_fit(ResizeMode::Cover)
+                    .absolute()
+                    .inset_0()
                     .size_full()
+                    .rounded(move || px(DECK_RECORD * DECK_LABEL * sz_r.get()))
             })),
     )
     // Layer 3: Matte paper lighting, chrome center spindle, and UI-thread-animated tonearm
     .child(
         canvas(move || {
+            let s = sz_arm.get();
             let playing = store.is_playing.get();
             paint_vinyl_spindle_and_arm(s, playing, &arm_rad)
         })
@@ -925,25 +994,36 @@ fn paint_vinyl_spindle_and_arm(s: f32, playing: bool, arm_rad: &AnimatedValue) -
 // 3. Cassette Mode (`ui_retro.go` + `retro_render.go`): Wound spools, cover thumb & italic label
 // -----------------------------------------------------------------------------
 
-fn cassette_mode(store: AppStore, size_pt: f32) -> View {
-    let w = size_pt;
-    let h = size_pt * TAPE_HEIGHT;
+fn cassette_mode(store: AppStore, size_rx: Reactive<f32>) -> View {
     let (enter_opacity, enter_scale) = mode_entrance_animations();
     let spin_deg = gated_spin_signal(store, REEL_DEG_PER_SEC);
     let progress = quantized_progress(store);
     let has_art = computed(move || has_renderable_art(&store.current_artwork_uri.get()));
 
-    let hub_diam = TAPE_HUB * 2.0 * w;
-    let left_hub_x = TAPE_REEL_L * w - hub_diam * 0.5;
-    let right_hub_x = TAPE_REEL_R * w - hub_diam * 0.5;
-    let hub_y = TAPE_REEL_Y * w - hub_diam * 0.5;
-
-    let thumb_size = 0.095 * w;
-    let thumb_x = 0.088 * w;
-    let thumb_y = 0.262 * w;
+    let sz_outer = size_rx.clone();
+    let sz_w = size_rx.clone();
+    let sz_h = size_rx.clone();
+    let sz_r = size_rx.clone();
+    let sz_shell = size_rx.clone();
+    let sz_hub_l = size_rx.clone();
+    let sz_hub_r = size_rx.clone();
+    let sz_th_l = size_rx.clone();
+    let sz_th_t = size_rx.clone();
+    let sz_th_s = size_rx.clone();
+    let sz_t_top = size_rx.clone();
+    let sz_t_l = size_rx.clone();
+    let sz_t_r = size_rx.clone();
+    let sz_t_fs = size_rx.clone();
+    let sz_a_top = size_rx.clone();
+    let sz_a_l = size_rx.clone();
+    let sz_a_r = size_rx.clone();
+    let sz_a_fs = size_rx.clone();
+    let sz_side_top = size_rx.clone();
+    let sz_side_l = size_rx.clone();
+    let sz_side_fs = size_rx;
 
     view()
-        .size(px(size_pt))
+        .size(move || px(sz_outer.get()))
         .items_center()
         .justify_center()
         .bind_opacity(&enter_opacity)
@@ -951,18 +1031,20 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
         .child(
             Elevated::elevation(
                 view()
-                    .w(px(w))
-                    .h(px(h))
+                    .w(move || px(sz_w.get()))
+                    .h(move || px(sz_h.get() * TAPE_HEIGHT))
                     .relative()
-                    .rounded(px(w * TAPE_CORNER))
+                    .rounded(move || px(sz_r.get() * TAPE_CORNER))
                     .overflow_hidden(),
                 Elevation::Modal,
             )
             // Layer 1: Cassette shell, cream ruled paper label, accent stripes,
             // tape window & physically area-conserving wound tape spools.
-            // Redraws ONLY on 0.5% progress steps or accent change (ZERO 30fps redraws!).
+            // Redraws ONLY on resize, 0.5% progress steps, or accent change (ZERO 30fps redraws!).
             .child(
                 canvas(move || {
+                    let w = sz_shell.get();
+                    let h = w * TAPE_HEIGHT;
                     let accent = store.current_accent.get();
                     let prog = progress.get();
                     paint_cassette_shell_and_tape(w, h, accent, prog)
@@ -973,15 +1055,15 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
                 .pointer_events(PointerEvents::None),
             )
             // Layer 2: Twin 30fps GPU-rotated 6-tooth reel hubs (zero canvas redraws!)
-            .child(cassette_hub_view(left_hub_x, hub_y, hub_diam, spin_deg))
-            .child(cassette_hub_view(right_hub_x, hub_y, hub_diam, spin_deg))
+            .child(cassette_hub_view(TAPE_REEL_L, sz_hub_l, spin_deg))
+            .child(cassette_hub_view(TAPE_REEL_R, sz_hub_r, spin_deg))
             // Layer 3: Cover art thumbnail printed beside the tape window (`ui_retro.go:3303-3309`)
             .child(
                 view()
                     .absolute()
-                    .left(px(thumb_x))
-                    .top(px(thumb_y))
-                    .size(px(thumb_size))
+                    .left(move || px(0.088 * sz_th_l.get()))
+                    .top(move || px(0.262 * sz_th_t.get()))
+                    .size(move || px(0.095 * sz_th_s.get()))
                     .overflow_hidden()
                     .bg(move || AdaptiveColor::from(store.current_accent.get()))
                     .border_1()
@@ -1003,11 +1085,11 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
                     })
                 })
                 .absolute()
-                .top(px(w * 0.094))
-                .left(px(w * 0.10))
-                .right(px(w * 0.10))
+                .top(move || px(sz_t_top.get() * 0.094))
+                .left(move || px(sz_t_l.get() * 0.10))
+                .right(move || px(sz_t_r.get() * 0.10))
                 .number_of_lines(1)
-                .text_size(px((w * 0.044).max(11.0)))
+                .text_size(move || px((sz_t_fs.get() * 0.044).max(11.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .italic()
                 .text_color(move || AdaptiveColor::from(color(theme::np_bg()).lighten(0.18)))
@@ -1030,11 +1112,11 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
                     })
                 })
                 .absolute()
-                .top(px(w * 0.164))
-                .left(px(w * 0.10))
-                .right(px(w * 0.10))
+                .top(move || px(sz_a_top.get() * 0.164))
+                .left(move || px(sz_a_l.get() * 0.10))
+                .right(move || px(sz_a_r.get() * 0.10))
                 .number_of_lines(1)
-                .text_size(px((w * 0.030).max(9.0)))
+                .text_size(move || px((sz_a_fs.get() * 0.030).max(9.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .italic()
                 .text_color(move || AdaptiveColor::from(color(theme::np_bg()).lighten(0.28)))
@@ -1043,9 +1125,9 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
             .child(
                 text("A")
                     .absolute()
-                    .top(px(w * 0.258))
-                    .left(px(w * 0.835))
-                    .text_size(px((w * 0.075).max(16.0)))
+                    .top(move || px(sz_side_top.get() * 0.258))
+                    .left(move || px(sz_side_l.get() * 0.835))
+                    .text_size(move || px((sz_side_fs.get() * 0.075).max(16.0)))
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .text_color(move || AdaptiveColor::from(color(theme::np_bg()).lighten(0.16)))
                     .pointer_events(PointerEvents::None),
@@ -1053,19 +1135,32 @@ fn cassette_mode(store: AppStore, size_pt: f32) -> View {
         )
 }
 
-fn cassette_hub_view(x: f32, y: f32, diam: f32, spin_deg: Signal<f32>) -> View {
-    let r = diam * 0.5;
+fn cassette_hub_view(reel_x_unit: f32, size_rx: Reactive<f32>, spin_deg: Signal<f32>) -> View {
+    let sz_l = size_rx.clone();
+    let sz_t = size_rx.clone();
+    let sz_d = size_rx.clone();
+    let sz_draw = size_rx;
+
     view()
         .absolute()
-        .left(px(x))
-        .top(px(y))
-        .size(px(diam))
+        .left(move || {
+            let w = sz_l.get();
+            px((reel_x_unit - TAPE_HUB) * w)
+        })
+        .top(move || {
+            let w = sz_t.get();
+            px((TAPE_REEL_Y - TAPE_HUB) * w)
+        })
+        .size(move || px(TAPE_HUB * 2.0 * sz_d.get()))
         .rotate(move || deg(spin_deg.get()))
         .pointer_events(PointerEvents::None)
         .child(
-            canvas(move || paint_tape_hub(diam, r))
-                .size_full()
-                .pointer_events(PointerEvents::None),
+            canvas(move || {
+                let diam = TAPE_HUB * 2.0 * sz_draw.get();
+                paint_tape_hub(diam, diam * 0.5)
+            })
+            .size_full()
+            .pointer_events(PointerEvents::None),
         )
 }
 

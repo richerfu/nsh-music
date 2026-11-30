@@ -3000,3 +3000,209 @@ fn mobile_ime_and_four_edge_safe_area_avoidance() {
         );
     }
 }
+
+#[test]
+fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let music_dir = guard.make_temp_dir("np-layout-overlap");
+    write_fixture_local_wavs(&music_dir);
+
+    let assert_desktop_clearance = |app: &Headless, label: &str, win_h: f32| -> (f32, f32, f32) {
+        let (_, tab_y, _, tab_h) = node_bounds(app, "np-desktop-tab-bar").unwrap();
+        let (_, cp_y, cp_w, cp_h) = node_bounds(app, "np-centerpiece").unwrap();
+        let (_, vol_y, _, vol_h) = node_bounds(app, "np-volume-bar").unwrap();
+        let tab_bottom = tab_y + tab_h;
+        let vol_bottom = vol_y + vol_h;
+        let clearance = cp_y - tab_bottom;
+        println!(
+            "[np-layout] {label}: tab_bottom={tab_bottom:.1} cp_top={cp_y:.1} cp={cp_w:.1}x{cp_h:.1} clearance={clearance:.1} vol_bottom={vol_bottom:.1}/{win_h:.1}"
+        );
+        assert!(
+            clearance >= 10.0,
+            "{label}: centerpiece top ({cp_y:.1}) must sit cleanly below tab bar bottom ({tab_bottom:.1}) with >=10pt clearance (got {clearance:.1}pt)"
+        );
+        assert!(
+            cp_w >= 160.0 - 0.5 && cp_h >= 160.0 - 0.5,
+            "{label}: centerpiece must stay >= 160x160pt, got {cp_w:.1}x{cp_h:.1}pt"
+        );
+        assert!(
+            vol_bottom <= win_h + 0.5,
+            "{label}: volume bar bottom ({vol_bottom:.1}) must stay inside window height ({win_h:.1}pt)"
+        );
+        (cp_h, clearance, win_h - vol_bottom)
+    };
+
+    // 1. Open on spacious Desktop (1440x900), verify Cover/Vinyl/Cassette, then dynamically
+    //    resize down to compact heights (1100x660, 1100x680, 1024x620, 960x560) while open.
+    {
+        let mut app = start_viewport_with_env(
+            1440.0,
+            900.0,
+            Os::MacOs,
+            Idiom::Desktop,
+            Edges::default(),
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:desktop-shell").unwrap();
+        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.press("role:button[添加音乐文件夹]").unwrap();
+        app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:desktop-main-viewport >> text:Acoustic Sunrise >> nth=0")
+            .unwrap();
+        app.wait_for("id:player-bar >> text:Acoustic Sunrise")
+            .unwrap();
+
+        app.press("id:desktop-now-playing-trigger").unwrap();
+        app.wait_for("id:now-playing-overlay").unwrap();
+        app.wait_for("id:np-desktop-tab-bar").unwrap();
+        app.wait_for("id:np-centerpiece").unwrap();
+        app.wait_for("id:np-volume-bar").unwrap();
+
+        let (cover_900, _, _) = assert_desktop_clearance(&app, "Desktop 1440x900 Cover", 900.0);
+
+        // Resize dynamically from 1440x900 -> 1100x660 (previously triggered non-reactive overlap!).
+        app.set_viewport(Size::new(Points(1100.0), Points(660.0)))
+            .unwrap();
+        let (cover_660, _, _) =
+            assert_desktop_clearance(&app, "Desktop 1440x900->1100x660 Cover", 660.0);
+        assert!(
+            cover_660 < cover_900 - 100.0,
+            "centerpiece must reactively shrink on resize (900pt->{cover_900:.1}, 660pt->{cover_660:.1})"
+        );
+
+        // Verify Vinyl & Cassette modes also resize reactively with positive clearance at 1100x660.
+        app.press("id:np-mode-vinyl").unwrap();
+        let (vinyl_660, _, _) = assert_desktop_clearance(&app, "Desktop 1100x660 Vinyl", 660.0);
+        assert!((vinyl_660 - cover_660).abs() <= 1.0);
+
+        app.press("id:np-mode-cassette").unwrap();
+        let (cassette_660, _, _) =
+            assert_desktop_clearance(&app, "Desktop 1100x660 Cassette", 660.0);
+        assert!((cassette_660 - cover_660).abs() <= 1.0);
+
+        // Resize to compact 1024x620 and extreme short 960x560 while Cassette/Cover active.
+        app.set_viewport(Size::new(Points(1024.0), Points(620.0)))
+            .unwrap();
+        assert_desktop_clearance(&app, "Desktop resize->1024x620 Cassette", 620.0);
+
+        app.press("id:np-mode-cover").unwrap();
+        assert_desktop_clearance(&app, "Desktop resize->1024x620 Cover", 620.0);
+
+        app.set_viewport(Size::new(Points(960.0), Points(560.0)))
+            .unwrap();
+        assert_desktop_clearance(&app, "Desktop resize->960x560 Cover", 560.0);
+
+        // Extreme crushed height (960x460): scroll fallback activates and top NEVER bleeds onto tab bar.
+        app.set_viewport(Size::new(Points(960.0), Points(460.0)))
+            .unwrap();
+        let (_, tab_y, _, tab_h) = node_bounds(&app, "np-desktop-tab-bar").unwrap();
+        let (_, cp_y, _, _) = node_bounds(&app, "np-centerpiece").unwrap();
+        assert!(
+            cp_y >= tab_y + tab_h + 10.0,
+            "Desktop 960x460 fallback must keep centerpiece ({cp_y:.1}) below tab bar ({:.1})",
+            tab_y + tab_h
+        );
+    }
+
+    // 2. Fresh start directly on compact Desktop viewports (1100x680 and 1024x620).
+    for (w, h) in [(1100.0_f32, 680.0_f32), (1024.0_f32, 620.0_f32)] {
+        let mut app = start_viewport_with_env(
+            w,
+            h,
+            Os::MacOs,
+            Idiom::Desktop,
+            Edges::default(),
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:desktop-shell").unwrap();
+        app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:desktop-main-viewport >> text:Acoustic Sunrise >> nth=0")
+            .unwrap();
+        app.wait_for("id:player-bar >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:desktop-now-playing-trigger").unwrap();
+        app.wait_for("id:now-playing-overlay").unwrap();
+        app.wait_for("id:np-desktop-tab-bar").unwrap();
+        app.wait_for("id:np-centerpiece").unwrap();
+        app.wait_for("id:np-volume-bar").unwrap();
+
+        assert_desktop_clearance(&app, &format!("Desktop fresh {w:.0}x{h:.0}"), h);
+    }
+
+    // 3. Pad Landscape (1024x768 -> resized to compact 860x600): verify zero top-bar collision,
+    //    bottom volume clearance, and >= 44pt touch targets preserved.
+    {
+        let mut app = start_viewport_with_env(
+            1024.0,
+            768.0,
+            Os::Ios,
+            Idiom::Pad,
+            Edges::default(),
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:shell-pad-landscape").unwrap();
+        app.wait_for("id:pad-main-viewport >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:pad-main-viewport >> text:Acoustic Sunrise >> nth=0")
+            .unwrap();
+        app.wait_for("id:pad-player-dock >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:pad-now-playing-trigger").unwrap();
+        app.wait_for("id:now-playing-overlay").unwrap();
+        app.wait_for("id:np-pad-top-bar").unwrap();
+        app.wait_for("id:np-centerpiece").unwrap();
+        app.wait_for("id:np-volume-bar").unwrap();
+
+        for (label, w, h) in [
+            ("Pad Landscape 1024x768", 1024.0_f32, 768.0_f32),
+            ("Pad Landscape 860x600", 860.0_f32, 600.0_f32),
+        ] {
+            if (w - 1024.0).abs() > 1.0 {
+                app.set_viewport(Size::new(Points(w), Points(h))).unwrap();
+            }
+            let (_, top_y, _, top_h) = node_bounds(&app, "np-pad-top-bar").unwrap();
+            let (_, cp_y, _, cp_h) = node_bounds(&app, "np-centerpiece").unwrap();
+            let (_, vol_y, _, vol_h) = node_bounds(&app, "np-volume-bar").unwrap();
+            println!(
+                "[np-layout] {label}: top_bottom={:.1} cp_top={cp_y:.1} cp_h={cp_h:.1} clearance={:.1} vol_bottom={:.1}/{h:.1}",
+                top_y + top_h,
+                cp_y - (top_y + top_h),
+                vol_y + vol_h
+            );
+            assert!(
+                cp_y >= top_y + top_h + 4.0,
+                "{label}: centerpiece top ({cp_y:.1}) must clear np-pad-top-bar bottom ({:.1})",
+                top_y + top_h
+            );
+            assert!(
+                vol_y + vol_h <= h + 0.5,
+                "{label}: volume bar bottom ({:.1}) must fit inside viewport height ({h:.1})",
+                vol_y + vol_h
+            );
+            assert!(
+                cp_h >= 132.0 - 0.5,
+                "{label}: cover height {cp_h:.1} too small"
+            );
+            let touch_issues = check_min_touch_targets(
+                &app,
+                &[
+                    "np-dismiss-btn",
+                    "np-tab-lyrics",
+                    "np-mode-cover",
+                    "np-like-btn",
+                    "np-play-pause-btn",
+                ],
+            );
+            assert!(
+                touch_issues.is_empty(),
+                "{label}: touch target regressions: {}",
+                touch_issues.join(", ")
+            );
+        }
+    }
+}

@@ -4,7 +4,7 @@
 //! - `Queue`: `58pt` floating rows (`42pt` cover resolved at 120px, active `white 0.12`,
 //!   hover `white 0.08`, zero per-row spectrum polling)
 //! - `Comments`: top composer (`postComment`), 6-row `commentSkeleton` shimmer while
-//!   `store.comments_loading`, borderless rows with `34pt` avatar + `ThumbUp` like toggle
+//!   `store.comments_loading`, borderless rows with `36pt` avatar + `ThumbUp` like toggle
 //!   + `now_playing.comments.all_loaded` footer
 //! - `Podcast`: episode show notes, seekable chapters, and related shows
 
@@ -617,7 +617,7 @@ fn comment_skeleton(is_phone: bool) -> View {
                 .flex_row()
                 .items_start()
                 .gap_3()
-                .child(shimmer_block_on_dark(17.0).size(px(34.0)).flex_shrink_0())
+                .child(shimmer_block_on_dark(18.0).size(px(36.0)).flex_shrink_0())
                 .child(
                     view()
                         .flex_1()
@@ -639,7 +639,7 @@ fn comment_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) 
         computed(move || store.comments.with(|list| list.get(at.index()).cloned()));
     let can_like = move || store.active_can("likeComment");
 
-    let avatar_uri = move || {
+    let avatar_uri = computed(move || {
         cmt_memo.with(|c| {
             c.as_ref()
                 .map(|cmt| {
@@ -651,7 +651,8 @@ fn comment_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) 
                 })
                 .unwrap_or_default()
         })
-    };
+    });
+    let has_avatar = computed(move || !avatar_uri.get().is_empty());
 
     let author_initial = move || {
         cmt_memo.with(|c| {
@@ -672,32 +673,40 @@ fn comment_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) 
         .items_start()
         .gap_3()
         .rounded(px(12.0))
-        // 34pt circular avatar (`ui_comments.go:1377`)
+        // 36pt circular avatar (multiple of 4pt for crisp fractional-DPI edges on HarmonyOS PC)
         .child(
             view()
-                .size(px(34.0))
+                .size(px(36.0))
                 .flex_shrink_0()
-                .rounded_full()
+                .rounded(px(18.0))
                 .overflow_hidden()
-                .bg(move || theme::np_fg().opacity(0.10))
-                .items_center()
-                .justify_center()
                 .child(
-                    text(author_initial)
-                        .text_size(px(font_size::CAPTION))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme::np_fg().opacity(0.75)),
+                    view()
+                        .absolute()
+                        .top(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                        .right(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                        .bottom(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                        .left(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                        .rounded(move || px(if has_avatar.get() { 17.0 } else { 18.0 }))
+                        .bg(move || theme::np_fg().opacity(0.10))
+                        .items_center()
+                        .justify_center()
+                        .pointer_events(PointerEvents::None)
+                        .child(
+                            text(author_initial)
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme::np_fg().opacity(0.75)),
+                        ),
                 )
-                .child(when(
-                    move || !avatar_uri().is_empty(),
-                    move || {
-                        image(avatar_uri)
-                            .object_fit(ResizeMode::Cover)
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                    },
-                )),
+                .child(when(has_avatar, move || {
+                    image(move || avatar_uri.get())
+                        .object_fit(ResizeMode::Cover)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(px(18.0))
+                })),
         )
         // Right column: Author + Like thumb, 15pt body, subtle time
         .child(

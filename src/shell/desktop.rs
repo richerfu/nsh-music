@@ -33,7 +33,7 @@ use nsh_music_core::{
 
 use crate::{
     pages,
-    state::{ActiveModal, AppStore, NowPlayingPanel, Route, SettingsSection},
+    state::{ActiveModal, AppStore, ArtworkLoader, NowPlayingPanel, Route, SettingsSection},
     ui::{
         controls::{
             artwork_box, heart_button, icon_button_sized, play_pause_button_buffering, source_pill,
@@ -1894,9 +1894,9 @@ fn desktop_account_row(store: AppStore, collapsed: Signal<bool>) -> View {
                     .hover(|s| s.bg(theme::hover))
                     .active(|s| s.bg(theme::press).scale(motion::press_scale))
                     .child(artwork_box(
-                        SharedString::from(acc.image_url),
+                        SharedString::from(ArtworkLoader::resolve_template(&acc.image_url, 120)),
                         SharedString::from(avatar_seed),
-                        26.0,
+                        28.0,
                         radius::PILL,
                     ))
                     .children((!is_collapsed).then(|| {
