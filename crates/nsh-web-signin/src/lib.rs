@@ -144,6 +144,20 @@ impl std::error::Error for SignInError {}
 pub trait WebSignInBackend: Send + Sync {
     fn available(&self) -> bool;
     fn open_blocking(&self, options: WebSignInOptions) -> Result<WebSignInOutcome, SignInError>;
+
+    /// Optional session cookie lookup override used when a custom backend is installed.
+    fn fetch_session_cookies(
+        &self,
+        _target_url: &str,
+        _incognito: bool,
+    ) -> Option<HashMap<String, String>> {
+        None
+    }
+
+    /// Optional session cookie clearing override used when a custom backend is installed.
+    fn clear_session_cookies(&self, _incognito: bool) -> bool {
+        false
+    }
 }
 
 static CUSTOM_BACKEND: RwLock<Option<Arc<dyn WebSignInBackend>>> = RwLock::new(None);
@@ -329,6 +343,9 @@ pub async fn fetch_session_cookies(
     if trimmed.is_empty() {
         return None;
     }
+    if let Some(backend) = current_custom_backend() {
+        return backend.fetch_session_cookies(trimmed, incognito);
+    }
     #[cfg(target_os = "macos")]
     {
         macos::fetch_session_cookies(trimmed, incognito).await
@@ -369,6 +386,9 @@ pub async fn fetch_session_cookies(
 /// Clears native WebView session cookies for a clean re-sign-in when supported.
 /// Returns `true` when the platform cookie store confirmed clearing.
 pub async fn clear_session_cookies(incognito: bool) -> bool {
+    if let Some(backend) = current_custom_backend() {
+        return backend.clear_session_cookies(incognito);
+    }
     #[cfg(target_os = "macos")]
     {
         macos::clear_session_cookies(incognito).await
@@ -670,6 +690,16 @@ mod tests {
     #[test]
     fn headless_open_blocking_returns_unavailable_without_deadlocking() {
         let _guard = BackendTestGuard::acquire();
+        #[cfg(target_os = "windows")]
+        if available() {
+            // Windows CI runners ship Edge WebView2 Runtime, which can run on a
+            // dedicated STA thread without a host GUI loop. Verify its reported
+            // mode without popping a real Win32 window, then exercise the
+            // unavailable fallback path via `DisabledBackend`.
+            assert_eq!(mode(), SignInMode::NativePopup);
+            assert_eq!(WebSignIn::mode(), "nativePopup");
+            set_backend(Some(Arc::new(DisabledBackend)));
+        }
         assert!(!available());
         assert_eq!(mode(), SignInMode::ManualFallback);
         assert_eq!(WebSignIn::mode(), "manualFallback");
@@ -696,6 +726,16 @@ mod tests {
     fn headless_cookie_fetch_and_clear_return_promptly() {
         let _guard = BackendTestGuard::acquire();
         let start = std::time::Instant::now();
+        assert!(block_on(fetch_session_cookies("   ", false)).is_none());
+        #[cfg(target_os = "windows")]
+        if available() {
+            // Blank URLs and incognito helpers short-circuit without launching
+            // a WebView2 browser process; switch to `DisabledBackend` before
+            // invoking persistent cookie-store paths in headless CI.
+            assert!(block_on(fetch_session_cookies("https://music.youtube.com/", true)).is_none());
+            assert!(block_on(clear_session_cookies(true)));
+            set_backend(Some(Arc::new(DisabledBackend)));
+        }
         assert!(block_on(fetch_session_cookies("https://music.youtube.com/", false)).is_none());
         assert!(block_on(fetch_session_cookies("https://music.youtube.com/", true)).is_none());
         assert!(block_on(fetch_session_cookies("   ", false)).is_none());
@@ -729,5 +769,14 @@ mod tests {
         assert!(!available());
         assert_eq!(mode(), SignInMode::ManualFallback);
         assert_eq!(WebSignIn::mode(), "manualFallback");
+        assert!(matches!(
+            open_blocking(WebSignInOptions {
+                url: "https://music.youtube.com/".into(),
+                ..Default::default()
+            }),
+            Err(SignInError::Unavailable(_))
+        ));
+        assert!(block_on(fetch_session_cookies("https://music.youtube.com/", false)).is_none());
+        assert!(!block_on(clear_session_cookies(false)));
     }
 }

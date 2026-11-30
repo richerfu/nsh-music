@@ -113,6 +113,11 @@ impl IntoElement for MediaCard {
         } else {
             px(radius::CARD)
         };
+        let fallback_radius = if circular {
+            px(radius::PILL)
+        } else {
+            px((radius::CARD - 1.0).max(0.0))
+        };
         let has_img = !image_url.is_empty();
         let a11y_label: SharedString = if subtitle.is_empty() {
             title.clone()
@@ -120,56 +125,87 @@ impl IntoElement for MediaCard {
             format!("{title} · {subtitle}").into()
         };
 
-        let cover = Elevated::elevation(
+        let fallback = if has_img {
             view()
-                .w_full()
-                .aspect_square()
-                .rounded(cover_radius)
-                .overflow_hidden()
-                .bg_linear_to_br()
-                .gradient_from(AdaptiveColor::new(grad_a, grad_a))
-                .gradient_to(AdaptiveColor::new(grad_b, grad_b))
-                .border_1()
-                .border_color(move || theme::border().opacity(0.7)),
-            Elevation::Card,
-        )
-        .items_center()
-        .justify_center()
-        .child(icon(Icon::Disc, 36.0, colors::NP_MUTED).opacity(0.55))
-        .children(has_img.then(|| {
+                .absolute()
+                .top(px(1.0))
+                .right(px(1.0))
+                .bottom(px(1.0))
+                .left(px(1.0))
+                .rounded(fallback_radius)
+        } else {
             view()
                 .absolute()
                 .inset_0()
                 .size_full()
-                .transition_transform()
-                .duration(move || motion::transition_ms(220.0))
-                .group_hover(|s| if reduce_motion() { s } else { s.scale(1.04) })
-                .child(
-                    image(image_url)
-                        .object_fit(ResizeMode::Cover)
-                        .size_full()
-                        .transition_opacity()
-                        .duration(move || motion::transition_ms(200.0)),
-                )
-        }))
-        .children(badge.map(|label| {
-            view()
-                .absolute()
-                .top_2()
-                .left_2()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .bg(colors::MEDIA_BADGE_BG)
-                .pointer_events(PointerEvents::None)
-                .child(
-                    text(label)
-                        .number_of_lines(1)
-                        .text_size(px(font_size::MICRO))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors::MEDIA_BADGE_FG),
-                )
-        }))
+                .rounded(cover_radius)
+        }
+        .bg_linear_to_br()
+        .gradient_from(AdaptiveColor::new(grad_a, grad_a))
+        .gradient_to(AdaptiveColor::new(grad_b, grad_b))
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None)
+        .child(icon(Icon::Disc, 36.0, colors::NP_MUTED).opacity(0.55));
+
+        let clip_frame = view()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .rounded(cover_radius)
+            .overflow_hidden()
+            .child(fallback)
+            .children(has_img.then(|| {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .transition_transform()
+                    .duration(move || motion::transition_ms(220.0))
+                    .group_hover(|s| if reduce_motion() { s } else { s.scale(1.04) })
+                    .child(
+                        image(image_url)
+                            .object_fit(ResizeMode::Cover)
+                            .size_full()
+                            .rounded(cover_radius)
+                            .transition_opacity()
+                            .duration(move || motion::transition_ms(200.0)),
+                    )
+            }))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(cover_radius)
+                    .border_1()
+                    .border_color(move || theme::border().opacity(0.7))
+                    .pointer_events(PointerEvents::None),
+            )
+            .children(badge.map(|label| {
+                view()
+                    .absolute()
+                    .top_2()
+                    .left_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(colors::MEDIA_BADGE_BG)
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(label)
+                            .number_of_lines(1)
+                            .text_size(px(font_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::MEDIA_BADGE_FG),
+                    )
+            }));
+
+        let cover = Elevated::elevation(
+            view().w_full().aspect_square().rounded(cover_radius),
+            Elevation::Card,
+        )
+        .child(clip_frame)
         .children(on_play.map(|play_cb| {
             // Desktop reveals play FAB on hover (and keeps keyboard focusability);
             // Pad/Phone renders a compact always-reachable corner play button.

@@ -1224,32 +1224,62 @@ pub fn artwork_box(
     let uri_rx = uri.into_reactive();
     let (grad_a, grad_b) = theme::fallback_cover_gradient(&seed);
     let glyph = (size_pt * 0.42).clamp(16.0, 56.0);
+    let effective_radius = corner_radius.min(size_pt * 0.5);
+    let fallback_inset_radius = (effective_radius - 1.0).max(0.0);
     let has_img = {
         let uri_rx = uri_rx.clone();
-        move || !uri_rx.get().is_empty()
+        computed(move || !uri_rx.get().is_empty())
     };
 
     view()
         .size(px(size_pt))
         .flex_shrink_0()
-        .rounded(px(corner_radius))
+        .rounded(px(effective_radius))
         .overflow_hidden()
-        .bg_linear_to_br()
-        .gradient_from(AdaptiveColor::new(grad_a, grad_a))
-        .gradient_to(AdaptiveColor::new(grad_b, grad_b))
-        .border_1()
-        .border_color(theme::border)
-        .items_center()
-        .justify_center()
-        .child(icon(Icon::Disc, glyph, colors::NP_MUTED).opacity(0.65))
-        .child(when(has_img, move || {
-            let uri_rx = uri_rx.clone();
-            image(move || uri_rx.get())
-                .object_fit(ResizeMode::Cover)
+        .child(
+            view()
+                .absolute()
+                .top(move || px(if has_img.get() { 1.0 } else { 0.0 }))
+                .right(move || px(if has_img.get() { 1.0 } else { 0.0 }))
+                .bottom(move || px(if has_img.get() { 1.0 } else { 0.0 }))
+                .left(move || px(if has_img.get() { 1.0 } else { 0.0 }))
+                .rounded(move || {
+                    px(if has_img.get() {
+                        fallback_inset_radius
+                    } else {
+                        effective_radius
+                    })
+                })
+                .bg_linear_to_br()
+                .gradient_from(AdaptiveColor::new(grad_a, grad_a))
+                .gradient_to(AdaptiveColor::new(grad_b, grad_b))
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(icon(Icon::Disc, glyph, colors::NP_MUTED).opacity(0.65)),
+        )
+        .child(when(
+            move || has_img.get(),
+            move || {
+                let uri_rx = uri_rx.clone();
+                image(move || uri_rx.get())
+                    .object_fit(ResizeMode::Cover)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(px(effective_radius))
+                    .transition_opacity()
+                    .duration(move || motion::transition_ms(200.0))
+            },
+        ))
+        .child(
+            view()
                 .absolute()
                 .inset_0()
                 .size_full()
-                .transition_opacity()
-                .duration(move || motion::transition_ms(200.0))
-        }))
+                .rounded(px(effective_radius))
+                .border_1()
+                .border_color(theme::border)
+                .pointer_events(PointerEvents::None),
+        )
 }

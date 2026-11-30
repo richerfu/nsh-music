@@ -366,13 +366,20 @@ pub(crate) fn quiet_comment_card(
         }
     });
 
-    let avatar_uri = move || {
+    let avatar_uri = computed(move || {
         quiet_comment.with(|c| {
             c.as_ref()
-                .map(|cmt| SharedString::from(ArtworkLoader::resolve_template(&cmt.avatar_url, 64)))
+                .map(|cmt| {
+                    if cmt.avatar_url.is_empty() {
+                        SharedString::default()
+                    } else {
+                        SharedString::from(ArtworkLoader::resolve_template(&cmt.avatar_url, 96))
+                    }
+                })
                 .unwrap_or_default()
         })
-    };
+    });
+    let has_avatar = computed(move || !avatar_uri.get().is_empty());
 
     view()
         .w_full()
@@ -428,7 +435,7 @@ pub(crate) fn quiet_comment_card(
                     .line_height(LineHeight::Multiple(1.5))
                     .text_color(move || theme::np_fg().opacity(0.92)),
                 )
-                // Footer: 22pt avatar + author + likes count
+                // Footer: 24pt avatar + author + likes count
                 .child(
                     view()
                         .w_full()
@@ -437,40 +444,52 @@ pub(crate) fn quiet_comment_card(
                         .gap_2()
                         .child(
                             view()
-                                .size(px(22.0))
+                                .size(px(24.0))
                                 .flex_shrink_0()
-                                .rounded_full()
+                                .rounded(px(12.0))
                                 .overflow_hidden()
-                                .bg(move || theme::np_fg().opacity(0.10))
-                                .items_center()
-                                .justify_center()
                                 .child(
-                                    text(move || {
-                                        quiet_comment.with(|c| {
-                                            c.as_ref()
-                                                .and_then(|cmt| cmt.author.chars().next())
-                                                .map(|ch| {
-                                                    SharedString::from(
-                                                        ch.to_uppercase().to_string(),
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| SharedString::from("?"))
+                                    view()
+                                        .absolute()
+                                        .top(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                                        .right(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                                        .bottom(move || {
+                                            px(if has_avatar.get() { 1.0 } else { 0.0 })
                                         })
-                                    })
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(move || theme::np_fg().opacity(0.75)),
+                                        .left(move || px(if has_avatar.get() { 1.0 } else { 0.0 }))
+                                        .rounded(move || {
+                                            px(if has_avatar.get() { 11.0 } else { 12.0 })
+                                        })
+                                        .bg(move || theme::np_fg().opacity(0.10))
+                                        .items_center()
+                                        .justify_center()
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            text(move || {
+                                                quiet_comment.with(|c| {
+                                                    c.as_ref()
+                                                        .and_then(|cmt| cmt.author.chars().next())
+                                                        .map(|ch| {
+                                                            SharedString::from(
+                                                                ch.to_uppercase().to_string(),
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| SharedString::from("?"))
+                                                })
+                                            })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || theme::np_fg().opacity(0.75)),
+                                        ),
                                 )
-                                .child(when(
-                                    move || !avatar_uri().is_empty(),
-                                    move || {
-                                        image(avatar_uri)
-                                            .object_fit(ResizeMode::Cover)
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full()
-                                    },
-                                )),
+                                .child(when(has_avatar, move || {
+                                    image(move || avatar_uri.get())
+                                        .object_fit(ResizeMode::Cover)
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .rounded(px(12.0))
+                                })),
                         )
                         .child(
                             text(move || {

@@ -139,15 +139,16 @@ Download prebuilt binaries and `SHA256SUMS.txt` directly from **[GitHub Releases
 | **Windows (`arm64`)** | `NSH-Music-v<ver>-windows-arm64-setup.exe` (Inno Setup installer) + `NSH-Music-v<ver>-windows-arm64-portable.zip` |
 | **Linux (`x86_64`)** | `NSH-Music-v<ver>-linux-x86_64.AppImage` + `NSH-Music-v<ver>-linux-x86_64.tar.gz` |
 | **Linux (`arm64`)** | `NSH-Music-v<ver>-linux-arm64.AppImage` + `NSH-Music-v<ver>-linux-arm64.tar.gz` |
+| **iOS (`arm64`)** | `NSH-Music-v<ver>-ios-arm64-unsigned.ipa` (unsigned; sideload via SideStore / AltStore / Sideloadly / TrollStore) |
 | **Android** | `NSH-Music-v<ver>-android-arm64-v8a.apk` + `NSH-Music-v<ver>-android-universal.apk` (`arm64-v8a` + `x86_64`) |
 | **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap` (built via `nsh-platform-harmonyos 0.7` + `ohpm-rs` + `@ohos-rs/arkdown`) |
 
 ### CI & Automated Release Pipelines
 
 - **Continuous Integration ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml))**: Runs `cargo fmt --all -- --check`, zero-warning `cargo clippy --workspace --all-targets --locked -- -D warnings` & unit tests on **macOS / Linux / Windows**, and cross-platform `clippy` for **HarmonyOS (`aarch64-unknown-linux-ohos`)**.
-- **Multi-Platform Releases ([`.github/workflows/release.yml`](./.github/workflows/release.yml))**: Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) builds all 7 targets above and publishes a GitHub Release with `SHA256SUMS.txt`. Also supports manual `workflow_dispatch` for single-target or full-matrix runs.
-- **Zero-Secrets CI**: Public workflows require zero signing secrets — Android signs directly installable `.apk` files with `nsh`'s built-in keystore, macOS uses ad-hoc signing, and HarmonyOS produces an unsigned `.hap` (sign locally with DevEco Studio to install on real HarmonyOS devices).
-- **iOS Note**: Non-jailbroken iOS devices strictly reject unsigned `.ipa` packages (`nsh package --target ios` requires both an Apple Developer signing identity and a provisioning profile), so iOS is omitted from public CI and built locally with your own signing credentials.
+- **Multi-Platform Releases ([`.github/workflows/release.yml`](./.github/workflows/release.yml))**: Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) builds all 8 targets above and publishes a GitHub Release with `SHA256SUMS.txt`. Also supports manual `workflow_dispatch` for single-target or full-matrix runs.
+- **Zero-Secrets CI**: Public workflows require zero signing secrets — Android signs directly installable `.apk` files with `nsh`'s built-in keystore, macOS uses ad-hoc signing, iOS packages an unsigned `.ipa`, and HarmonyOS produces an unsigned `.hap` (sign locally with DevEco Studio to install on real HarmonyOS devices).
+- **iOS Sideloading**: `NSH-Music-v<ver>-ios-arm64-unsigned.ipa` is intentionally unsigned so it can be built with zero paid Apple Developer secrets and installed for free using **[SideStore](https://sidestore.io/)**, **[AltStore](https://altstore.io/)**, **[Sideloadly](https://sideloadly.io/)**, or **[TrollStore](https://github.com/opa334/TrollStore)** (free Apple ID signing refreshes every 7 days via SideStore/AltStore/Sideloadly; TrollStore installs permanently on compatible iOS versions). If you have your own Apple Developer certificate and provisioning profile, you can also sign locally via `nsh package --target ios --sign <identity> --profile <file.mobileprovision>`.
 
 ### Quick Start (Local Development)
 

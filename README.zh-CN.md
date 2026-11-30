@@ -139,15 +139,16 @@ flowchart TB
 | **Windows (`arm64`)** | `NSH-Music-v<ver>-windows-arm64-setup.exe`（Inno Setup 安装器）+ `NSH-Music-v<ver>-windows-arm64-portable.zip` |
 | **Linux (`x86_64`)** | `NSH-Music-v<ver>-linux-x86_64.AppImage` + `NSH-Music-v<ver>-linux-x86_64.tar.gz` |
 | **Linux (`arm64`)** | `NSH-Music-v<ver>-linux-arm64.AppImage` + `NSH-Music-v<ver>-linux-arm64.tar.gz` |
+| **iOS (`arm64`)** | `NSH-Music-v<ver>-ios-arm64-unsigned.ipa`（未签名；支持 SideStore / AltStore / Sideloadly / TrollStore 免费自签侧载） |
 | **Android** | `NSH-Music-v<ver>-android-arm64-v8a.apk` + `NSH-Music-v<ver>-android-universal.apk`（`arm64-v8a` + `x86_64`） |
 | **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap`（基于 `nsh-platform-harmonyos 0.7` + `ohpm-rs` + `@ohos-rs/arkdown`） |
 
 ### CI 与多平台自动发布流水线
 
 - **持续集成（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）**：自动运行 `cargo fmt --all -- --check`，在 **macOS / Linux / Windows** 三端执行零警告 `cargo clippy --workspace --all-targets --locked -- -D warnings` 与单元测试，并在 **HarmonyOS (`aarch64-unknown-linux-ohos`)** 上执行跨平台 `clippy` 静态检查。
-- **多平台自动发布（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）自动构建以上全部 7 组目标产物并发布 GitHub Release（含 `SHA256SUMS.txt`）；同时支持在 Actions 页面通过 `workflow_dispatch` 按单平台或全矩阵手动触发构建。
-- **零签名密钥要求**：公开 CI 流水线无需配置任何签名 Secrets——Android 使用 `nsh` 内置密钥签名并输出可直接安装的 `.apk`，macOS 采用 ad-hoc 签名，HarmonyOS 输出未签名 `.hap`（真机安装请通过本地 DevEco Studio 配置签名）。
-- **iOS 说明**：非越狱 iOS 真机无法安装未签名 `.ipa`（`nsh package --target ios` 需同时提供 Apple Developer 证书与描述文件），因此默认不包含在公开 CI 流水线中，请按需在本地配置签名后构建。
+- **多平台自动发布（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）自动构建以上全部 8 组目标产物并发布 GitHub Release（含 `SHA256SUMS.txt`）；同时支持在 Actions 页面通过 `workflow_dispatch` 按单平台或全矩阵手动触发构建。
+- **零签名密钥要求**：公开 CI 流水线无需配置任何签名 Secrets——Android 使用 `nsh` 内置密钥签名并输出可直接安装的 `.apk`，macOS 采用 ad-hoc 签名，iOS 输出未签名 `.ipa`，HarmonyOS 输出未签名 `.hap`（真机安装请通过本地 DevEco Studio 配置签名）。
+- **iOS 免费侧载安装**：`NSH-Music-v<ver>-ios-arm64-unsigned.ipa` 采用未签名构建以实现公开 CI 零付费 Apple Developer 密钥，支持通过 **[SideStore](https://sidestore.io/)**、**[AltStore](https://altstore.io/)**、**[Sideloadly](https://sideloadly.io/)** 或 **[TrollStore](https://github.com/opa334/TrollStore)** 免费自签安装（个人免费 Apple ID 通过 SideStore / AltStore / Sideloadly 安装每 7 天续签一次；支持 TrollStore 的 iOS 版本可永久免续签安装）。如拥有个人 Apple Developer 证书与描述文件，也可在本地运行 `nsh package --target ios --sign <identity> --profile <file.mobileprovision>` 进行正式签名打包。
 
 ### 本地开发与构建命令
 

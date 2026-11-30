@@ -1896,10 +1896,15 @@ pub(crate) fn detail_hero_custom_subtitle(
     } else {
         radius::XL
     };
+    let effective_art_radius = art_radius.min(art_size * 0.5);
     let hero_uri = sized_artwork_url(&image_url, ARTWORK_SIZE_HERO);
     let is_phone = form.is_phone();
     let art_box = Elevated::elevation(
-        artwork_box(hero_uri, seed, art_size, art_radius),
+        view()
+            .size(px(art_size))
+            .flex_shrink_0()
+            .rounded(px(effective_art_radius))
+            .child(artwork_box(hero_uri, seed, art_size, art_radius)),
         if is_phone {
             Elevation::Subtle
         } else {

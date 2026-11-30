@@ -30,6 +30,50 @@ use crate::{
 
 /// Max combined width of the Desktop cover + right pane (`npMaxWidth = 1280`).
 const NP_MAX_WIDTH: f32 = 1280.0;
+const DESKTOP_TOP_BAR_MIN_H: f32 = 44.0;
+const DESKTOP_TAB_BAR_H: f32 = 30.0;
+const DESKTOP_COVER_MIN: f32 = 160.0;
+const DESKTOP_COVER_MAX: f32 = 420.0;
+/// Intrinsic vertical height of below-cover left-column controls on Desktop:
+/// mode pills (24) + title/artist meta (58) + scrubber (20) + scrubber meta (20)
+/// + transport (46) + volume bar (28) + safety buffer (8) = 204pt.
+const DESKTOP_CONTROLS_BASE_H: f32 = 204.0;
+
+const PAD_LANDSCAPE_COVER_MIN: f32 = 132.0;
+const PAD_LANDSCAPE_COVER_MAX: f32 = 240.0;
+/// Intrinsic vertical height of below-cover left-column touch controls on Pad Landscape:
+/// mode pills (44) + title/artist meta (54) + touch scrubber (44) + scrubber meta (20)
+/// + touch transport (52) + touch volume bar (44) + safety buffer (6) = 264pt.
+const PAD_LANDSCAPE_CONTROLS_BASE_H: f32 = 264.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DesktopSplitMetrics {
+    cover_size: f32,
+    col_width: f32,
+    col_gap: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+    pills_mt: f32,
+    meta_mt: f32,
+    meta_mb: f32,
+    transport_mt: f32,
+    transport_mb: f32,
+    allow_scroll: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PadLandscapeMetrics {
+    cover_size: f32,
+    col_width: f32,
+    outer_gap: f32,
+    inner_gap: f32,
+    pad_top: f32,
+    allow_scroll: bool,
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhoneSection {
@@ -112,10 +156,98 @@ fn desktop_side_pad_x() -> f32 {
     ((w - NP_MAX_WIDTH) * 0.5).max(72.0)
 }
 
-fn desktop_cover_size() -> f32 {
-    let win = window();
-    let side = (win.width.0 * 0.36).min(440.0);
-    side.min(win.height.0 - 436.0).clamp(260.0, 420.0)
+fn desktop_top_bar_h() -> f32 {
+    title_bar()
+        .top
+        .0
+        .max(safe_area().top.0)
+        .max(DESKTOP_TOP_BAR_MIN_H)
+}
+
+fn compute_desktop_split_metrics(
+    win_w: f32,
+    win_h: f32,
+    top_chrome_h: f32,
+    safe_bottom: f32,
+) -> DesktopSplitMetrics {
+    // Available vertical height strictly below the floating tab row and above the bottom safe area.
+    let avail_h = (win_h - top_chrome_h - safe_bottom).max(0.0);
+    // Smoothly tighten vertical spacing below ~760pt window height (`avail_h ~ 686pt`)
+    // down to ~580pt window height (`avail_h ~ 506pt`) so compact windows keep generous
+    // breathing room below the floating tab row and above the bottom window edge.
+    let t = ((avail_h - 506.0) / 180.0).clamp(0.0, 1.0);
+
+    let pad_top = lerp_f32(12.0, 20.0, t).round();
+    let pad_bottom_extra = lerp_f32(14.0, 36.0, t).round();
+    let pad_bottom = safe_bottom + pad_bottom_extra;
+    let pills_mt = lerp_f32(6.0, 12.0, t).round();
+    let meta_mt = lerp_f32(10.0, 20.0, t).round();
+    let meta_mb = lerp_f32(8.0, 14.0, t).round();
+    let transport_mt = lerp_f32(8.0, 14.0, t).round();
+    let transport_mb = lerp_f32(8.0, 14.0, t).round();
+    let breathing_h = lerp_f32(4.0, 16.0, t).round();
+
+    let margins_h = pills_mt + meta_mt + meta_mb + transport_mt + transport_mb;
+    let body_pad_h = pad_top + pad_bottom_extra;
+    let raw_cover_h = avail_h - body_pad_h - margins_h - DESKTOP_CONTROLS_BASE_H - breathing_h;
+    let side_w = (win_w * 0.36).min(440.0);
+
+    let cover_size = side_w
+        .min(raw_cover_h)
+        .clamp(DESKTOP_COVER_MIN, DESKTOP_COVER_MAX)
+        .floor();
+    let col_width = cover_size.max(264.0);
+    let col_gap = lerp_f32(48.0, 72.0, ((win_w - 900.0) / 300.0).clamp(0.0, 1.0)).round();
+    let allow_scroll = raw_cover_h < DESKTOP_COVER_MIN;
+
+    DesktopSplitMetrics {
+        cover_size,
+        col_width,
+        col_gap,
+        pad_top,
+        pad_bottom,
+        pills_mt,
+        meta_mt,
+        meta_mb,
+        transport_mt,
+        transport_mb,
+        allow_scroll,
+    }
+}
+
+fn compute_pad_landscape_metrics(
+    win_w: f32,
+    win_h: f32,
+    top_inset: f32,
+    bottom_inset: f32,
+) -> PadLandscapeMetrics {
+    // Pad stage chrome: pt(top_inset + 10) + top_bar(44) + gap(12) + pb(bottom_inset + 14) = 80 + insets.
+    let avail_h = (win_h - top_inset - bottom_inset - 80.0).max(0.0);
+    let t = ((avail_h - 460.0) / 140.0).clamp(0.0, 1.0);
+
+    let outer_gap = lerp_f32(4.0, 12.0, t).round();
+    let inner_gap = lerp_f32(2.0, 10.0, t).round();
+    let pad_top = lerp_f32(4.0, 8.0, t).round();
+    let breathing_h = lerp_f32(4.0, 10.0, t).round();
+    let gaps_h = outer_gap * 2.0 + inner_gap * 4.0 + pad_top;
+
+    let raw_cover_h = avail_h - gaps_h - PAD_LANDSCAPE_CONTROLS_BASE_H - breathing_h;
+    let width_cap = (win_w * 0.28).clamp(160.0, PAD_LANDSCAPE_COVER_MAX);
+    let cover_size = width_cap
+        .min(raw_cover_h)
+        .clamp(PAD_LANDSCAPE_COVER_MIN, PAD_LANDSCAPE_COVER_MAX)
+        .floor();
+    let col_width = (win_w * 0.30).clamp(260.0, 300.0).max(cover_size).floor();
+    let allow_scroll = raw_cover_h < PAD_LANDSCAPE_COVER_MIN;
+
+    PadLandscapeMetrics {
+        cover_size,
+        col_width,
+        outer_gap,
+        inner_gap,
+        pad_top,
+        allow_scroll,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -133,6 +265,7 @@ fn stage_viewport(
         .flex_1()
         .w_full()
         .min_h(px(0.0))
+        .overflow_hidden()
         .child(dynamic(move || {
             let kind = layout_kind.get();
             untracked(|| match kind {
@@ -164,7 +297,8 @@ fn desktop_stage(store: AppStore, form: DeviceForm) -> View {
         .child(
             view()
                 .w_full()
-                .h(move || px(title_bar().top.0.max(safe_area().top.0).max(44.0)))
+                .flex_shrink_0()
+                .h(move || px(desktop_top_bar_h()))
                 .pl(move || px(title_bar().left.0.max(safe_area().left.0) + 12.0))
                 .pr(move || px(title_bar().right.0.max(safe_area().right.0) + 12.0))
                 .items_center()
@@ -182,10 +316,12 @@ fn desktop_stage(store: AppStore, form: DeviceForm) -> View {
         // Single left-aligned floating tab row aligned with the cover's left edge
         .child(
             view()
+                .test_id("np-desktop-tab-bar")
                 .w_full()
+                .flex_shrink_0()
                 .pl(move || px(desktop_side_pad_x().max(safe_area().left.0 + 16.0)))
                 .pr(move || px(desktop_side_pad_x().max(safe_area().right.0 + 16.0)))
-                .h(px(30.0))
+                .h(px(DESKTOP_TAB_BAR_H))
                 .flex_row()
                 .items_center()
                 .gap_1p5()
@@ -209,8 +345,59 @@ fn desktop_stage(store: AppStore, form: DeviceForm) -> View {
 }
 
 fn desktop_split_body(store: AppStore, form: DeviceForm) -> View {
-    let cover_size = desktop_cover_size();
-    let col_w = cover_size.max(280.0);
+    let metrics = computed(move || {
+        let win = window();
+        let top_chrome_h = desktop_top_bar_h() + DESKTOP_TAB_BAR_H;
+        let safe_bottom = safe_area().bottom.0;
+        compute_desktop_split_metrics(win.width.0, win.height.0, top_chrome_h, safe_bottom)
+    });
+    let cover_size = computed(move || metrics.get().cover_size);
+    let allow_scroll = computed(move || metrics.get().allow_scroll);
+
+    let build_left_content = move || {
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .items_start()
+            .child(retro::retro_centerpiece(store, cover_size))
+            // Unobtrusive Cover / Vinyl / Cassette selector tucked right below centerpiece
+            .child(
+                view()
+                    .w(move || px(metrics.get().cover_size.max(196.0)))
+                    .mt(move || px(metrics.get().pills_mt))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(compact_mode_pills(store, false)),
+            )
+            // Title + clickable artist links + Like + lazy `···` menu
+            .child(
+                view()
+                    .w_full()
+                    .mt(move || px(metrics.get().meta_mt))
+                    .mb(move || px(metrics.get().meta_mb))
+                    .child(track_meta_row(store, form, false)),
+            )
+            // Scrubber + elapsed / Lossless badge / remaining (or Buffering…)
+            .child(stage_scrubber_bar(store, false))
+            .child(scrubber_meta_row(store))
+            // Borderless white transport controls
+            .child(
+                view()
+                    .w_full()
+                    .mt(move || px(metrics.get().transport_mt))
+                    .mb(move || px(metrics.get().transport_mb))
+                    .items_center()
+                    .child(stage_transport(store, form, 28.0, true)),
+            )
+            // Slim 180pt volume slider (no `%` noise)
+            .child(
+                view()
+                    .w_full()
+                    .items_center()
+                    .child(volume_bar(store, form, 180.0)),
+            )
+    };
 
     view()
         .flex_1()
@@ -218,55 +405,39 @@ fn desktop_split_body(store: AppStore, form: DeviceForm) -> View {
         .min_h(px(0.0))
         .pl(move || px(desktop_side_pad_x().max(safe_area().left.0 + 16.0)))
         .pr(move || px(desktop_side_pad_x().max(safe_area().right.0 + 16.0)))
-        .pt(px(20.0))
-        .pb(move || px(safe_area().bottom.0 + 40.0))
+        .pt(move || px(metrics.get().pad_top))
+        .pb(move || px(metrics.get().pad_bottom))
         .flex_row()
         .items_stretch()
-        .gap(px(72.0))
-        // Left column: centerpiece + subtle mode pills + track info + scrubber/lossless + transport + volume
+        .gap(move || px(metrics.get().col_gap))
+        // Left column: centerpiece + subtle mode pills + track info + scrubber/lossless + transport + volume.
+        // Uses symmetric flex_1 spacers (safe centering) so extra space centers vertically while
+        // tight heights clamp cleanly to the top padding and NEVER push upward onto the tab row.
         .child(
             view()
-                .w(px(col_w))
+                .w(move || px(metrics.get().col_width))
+                .h_full()
+                .min_h(px(0.0))
                 .flex_shrink_0()
-                .justify_center()
-                .items_start()
-                .child(retro::retro_centerpiece(store, cover_size))
-                // Unobtrusive Cover / Vinyl / Cassette selector tucked right below centerpiece
                 .child(
-                    view()
-                        .w_full()
-                        .mt_3()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(compact_mode_pills(store, false)),
-                )
-                // Title + clickable artist links + Like + lazy `···` menu
-                .child(
-                    view()
-                        .w_full()
-                        .mt_5()
-                        .mb_4()
-                        .child(track_meta_row(store, form, false)),
-                )
-                // Scrubber + elapsed / Lossless badge / remaining (or Buffering…)
-                .child(stage_scrubber_bar(store, false))
-                .child(scrubber_meta_row(store))
-                // Borderless white transport controls
-                .child(
-                    view()
-                        .w_full()
-                        .mt_3p5()
-                        .mb_4()
-                        .items_center()
-                        .child(stage_transport(store, form, 28.0, true)),
-                )
-                // Slim 180pt volume slider (no `%` noise)
-                .child(
-                    view()
-                        .w_full()
-                        .items_center()
-                        .child(volume_bar(store, form, 180.0)),
+                    when(allow_scroll, move || {
+                        scroll()
+                            .scrollbar(false)
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .child(build_left_content())
+                    })
+                    .otherwise(move || {
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .items_start()
+                            .child(view().flex_1().min_h(px(0.0)))
+                            .child(build_left_content())
+                            .child(view().flex_1().min_h(px(0.0)))
+                    }),
                 ),
         )
         // Right pane: COMPLETELY BORDERLESS floating directly over the fog backdrop
@@ -311,7 +482,9 @@ fn pad_stage(store: AppStore, form: DeviceForm, landscape: bool) -> View {
         // Minimalist top bar: 44pt dismiss chevron + floating tabs (+ Stage Style menu)
         .child(
             view()
+                .test_id("np-pad-top-bar")
                 .w_full()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -350,31 +523,68 @@ fn pad_stage(store: AppStore, form: DeviceForm, landscape: bool) -> View {
 }
 
 fn pad_landscape_split_body(store: AppStore, form: DeviceForm) -> View {
+    let metrics = computed(move || {
+        let win = window();
+        let sa = safe_area();
+        let bottom_inset = keyboard_height().0.max(sa.bottom.0);
+        compute_pad_landscape_metrics(win.width.0, win.height.0, sa.top.0, bottom_inset)
+    });
+    let cover_size = computed(move || metrics.get().cover_size);
+    let allow_scroll = computed(move || metrics.get().allow_scroll);
+
+    let build_left_content = move || {
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap(move || px(metrics.get().outer_gap))
+            .child(retro::retro_centerpiece(store, cover_size))
+            .child(compact_mode_pills(store, true))
+            .child(
+                view()
+                    .w_full()
+                    .gap(move || px(metrics.get().inner_gap))
+                    .child(track_meta_row(store, form, false))
+                    .child(stage_scrubber_bar(store, false))
+                    .child(scrubber_meta_row(store))
+                    .child(stage_transport(store, form, 26.0, true))
+                    .child(volume_bar(store, form, 180.0)),
+            )
+    };
+
     view()
         .flex_1()
         .w_full()
         .min_h(px(0.0))
+        .pt(move || px(metrics.get().pad_top))
         .flex_row()
         .items_stretch()
         .gap_8()
         .child(
             view()
-                .w(px(300.0))
+                .w(move || px(metrics.get().col_width))
+                .h_full()
+                .min_h(px(0.0))
                 .flex_shrink_0()
-                .justify_center()
-                .items_center()
-                .gap_3()
-                .child(retro::retro_centerpiece(store, 240.0))
-                .child(compact_mode_pills(store, true))
                 .child(
-                    view()
-                        .w_full()
-                        .gap_2p5()
-                        .child(track_meta_row(store, form, false))
-                        .child(stage_scrubber_bar(store, false))
-                        .child(scrubber_meta_row(store))
-                        .child(stage_transport(store, form, 26.0, true))
-                        .child(volume_bar(store, form, 180.0)),
+                    when(allow_scroll, move || {
+                        scroll()
+                            .scrollbar(false)
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .child(build_left_content())
+                    })
+                    .otherwise(move || {
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .items_center()
+                            .child(view().flex_1().min_h(px(0.0)))
+                            .child(build_left_content())
+                            .child(view().flex_1().min_h(px(0.0)))
+                    }),
                 ),
         )
         // Borderless right pane
@@ -549,13 +759,7 @@ fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
                             .items_center()
                             .justify_center()
                             .gap_2p5()
-                            .child(dynamic(move || {
-                                let sz = cover_size_memo.get();
-                                untracked(|| {
-                                    retro::retro_centerpiece(store, sz)
-                                        .key(format!("np-phone-art-{}", sz as i32))
-                                })
-                            }))
+                            .child(retro::retro_centerpiece(store, cover_size_memo))
                             .child(compact_mode_pills(store, true)),
 
                         PhoneSection::Lyrics => view()
@@ -2086,6 +2290,7 @@ fn volume_bar(store: AppStore, form: DeviceForm, slider_w: f32) -> View {
     let mute_size = if touch { 44.0 } else { 28.0 };
 
     view()
+        .test_id("np-volume-bar")
         .flex_row()
         .items_center()
         .justify_center()
@@ -2309,4 +2514,84 @@ fn stage_toggle_icon(
                 theme::np_fg().opacity(0.45)
             }
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_split_metrics_fit_vertical_budget_across_heights() {
+        for (w, h, expect_scroll) in [
+            (1440.0, 900.0, false),
+            (1280.0, 800.0, false),
+            (1100.0, 680.0, false),
+            (1100.0, 660.0, false),
+            (1024.0, 620.0, false),
+            (960.0, 560.0, false),
+            (960.0, 460.0, true),
+        ] {
+            let m = compute_desktop_split_metrics(w, h, 74.0, 0.0);
+            assert!(
+                (DESKTOP_COVER_MIN..=DESKTOP_COVER_MAX).contains(&m.cover_size),
+                "{w}x{h}: cover_size {:.1} outside [{DESKTOP_COVER_MIN}, {DESKTOP_COVER_MAX}]",
+                m.cover_size
+            );
+            assert!(
+                m.pad_top >= 12.0,
+                "{w}x{h}: pad_top {:.1} must preserve hover-scale clearance",
+                m.pad_top
+            );
+            assert_eq!(m.allow_scroll, expect_scroll, "{w}x{h} allow_scroll");
+            if !expect_scroll {
+                let total_h = 74.0
+                    + m.pad_top
+                    + m.pad_bottom
+                    + m.cover_size
+                    + m.pills_mt
+                    + m.meta_mt
+                    + m.meta_mb
+                    + m.transport_mt
+                    + m.transport_mb
+                    + DESKTOP_CONTROLS_BASE_H;
+                assert!(
+                    total_h <= h,
+                    "{w}x{h}: budgeted total height {total_h:.1} exceeds viewport {h:.1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pad_landscape_metrics_fit_compact_and_ime_heights() {
+        for (w, h, bottom_inset, expect_scroll) in [
+            (1024.0, 768.0, 0.0, false),
+            (860.0, 600.0, 0.0, false),
+            (1024.0, 768.0, 300.0, true),
+        ] {
+            let m = compute_pad_landscape_metrics(w, h, 0.0, bottom_inset);
+            assert!(
+                (PAD_LANDSCAPE_COVER_MIN..=PAD_LANDSCAPE_COVER_MAX).contains(&m.cover_size),
+                "{w}x{h} (ime={bottom_inset}): cover_size {:.1} out of range",
+                m.cover_size
+            );
+            assert_eq!(
+                m.allow_scroll, expect_scroll,
+                "{w}x{h} (ime={bottom_inset}) allow_scroll"
+            );
+            if !expect_scroll {
+                let total_h = 80.0
+                    + bottom_inset
+                    + m.pad_top
+                    + m.cover_size
+                    + m.outer_gap * 2.0
+                    + m.inner_gap * 4.0
+                    + PAD_LANDSCAPE_CONTROLS_BASE_H;
+                assert!(
+                    total_h <= h,
+                    "{w}x{h}: pad landscape total {total_h:.1} exceeds {h:.1}"
+                );
+            }
+        }
+    }
 }
