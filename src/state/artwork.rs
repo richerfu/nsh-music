@@ -86,12 +86,13 @@ impl ArtworkLoader {
         Self::new(base.join("artwork-cache"))
     }
 
-    /// Expands `{size}`, `{w}`, `{h}` placeholders in an artwork template URL.
+    /// Expands `{size}`, `{w}`, `{h}` placeholders (both literal and percent-encoded
+    /// `%7Bsize%7D` / `%7bsize%7d` variants) in an artwork template URL.
     pub fn resolve_template(url: &str, size_px: u32) -> String {
         let s = size_px.to_string();
-        url.replace("{size}", &s)
-            .replace("{w}", &s)
-            .replace("{h}", &s)
+        let out = replace_template_token(url, "size", &s);
+        let out = replace_template_token(&out, "w", &s);
+        replace_template_token(&out, "h", &s)
     }
 
     /// Returns the local cache directory.
@@ -520,6 +521,20 @@ fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     (h, s, v)
 }
 
+fn replace_template_token(input: &str, token: &str, value: &str) -> String {
+    let literal = format!("{{{token}}}");
+    let mut out = input.replace(&literal, value);
+    for open in ["%7B", "%7b"] {
+        for close in ["%7D", "%7d"] {
+            let encoded = format!("{open}{token}{close}");
+            if out.contains(&encoded) {
+                out = out.replace(&encoded, value);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -601,5 +616,26 @@ mod tests {
         assert_eq!(remaining, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_template_expands_literal_and_percent_encoded_placeholders() {
+        let qishui = "https://p3-luna.douyinpic.com/img/tos-cn-v-2774c002/oAHeIMIGA4eCCeCA5r8F1h0I7AL9ZmKisxEeYA~tplv-b829550vbb-resize:%7Bsize%7D:%7Bsize%7D.png";
+        assert_eq!(
+            super::ArtworkLoader::resolve_template(qishui, 400),
+            "https://p3-luna.douyinpic.com/img/tos-cn-v-2774c002/oAHeIMIGA4eCCeCA5r8F1h0I7AL9ZmKisxEeYA~tplv-b829550vbb-resize:400:400.png"
+        );
+
+        let mixed = "https://cdn.example.com/%7bsize%7D/%7Bsize%7d/%7bw%7d/%7Bh%7D.jpg";
+        assert_eq!(
+            super::ArtworkLoader::resolve_template(mixed, 300),
+            "https://cdn.example.com/300/300/300/300.jpg"
+        );
+
+        let literal = "https://cdn.example.com/{size}/{w}x{h}.webp";
+        assert_eq!(
+            super::ArtworkLoader::resolve_template(literal, 600),
+            "https://cdn.example.com/600/600x600.webp"
+        );
     }
 }

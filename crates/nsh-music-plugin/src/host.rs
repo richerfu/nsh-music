@@ -3167,37 +3167,89 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   };
 
   if (typeof globalThis.URLSearchParams !== "function") {
+    function decodeFormComponent(s) {
+      const plus = String(s).replace(/\+/g, " ");
+      try {
+        return decodeURIComponent(plus);
+      } catch {
+        return plus;
+      }
+    }
+    function encodeFormComponent(s) {
+      return encodeURIComponent(String(s))
+        .replace(/%20/g, "+")
+        .replace(/[!'\(\)~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+    }
+
     class URLSearchParams {
       constructor(init) {
-        this._entries = [];
-        if (typeof init === "string") {
+        Object.defineProperty(this, "_entries", {
+          value: [],
+          writable: true,
+          enumerable: false,
+          configurable: false,
+        });
+        Object.defineProperty(this, "_onChange", {
+          value: null,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+        if (init === undefined || init === null) return;
+        if (init instanceof URLSearchParams) {
+          for (const [k, v] of init._entries) {
+            this._entries.push([k, v]);
+          }
+        } else if (typeof init === "string") {
           const raw = init.startsWith("?") ? init.slice(1) : init;
           if (raw) {
             for (const part of raw.split("&")) {
               if (!part) continue;
               const idx = part.indexOf("=");
-              const k = decodeURIComponent((idx >= 0 ? part.slice(0, idx) : part).replace(/\+/g, " "));
-              const v = decodeURIComponent((idx >= 0 ? part.slice(idx + 1) : "").replace(/\+/g, " "));
+              const k = decodeFormComponent(idx >= 0 ? part.slice(0, idx) : part);
+              const v = decodeFormComponent(idx >= 0 ? part.slice(idx + 1) : "");
               this._entries.push([k, v]);
             }
           }
-        } else if (Array.isArray(init)) {
+        } else if (typeof init === "object" && typeof init[Symbol.iterator] === "function") {
           for (const pair of init) {
-            if (Array.isArray(pair) && pair.length >= 2) {
-              this._entries.push([String(pair[0]), String(pair[1])]);
+            if (pair == null || typeof pair[Symbol.iterator] !== "function") {
+              throw new TypeError("URLSearchParams sequence entry must be an iterable pair");
             }
+            const tuple = Array.from(pair);
+            if (tuple.length !== 2) {
+              throw new TypeError("URLSearchParams sequence entry must have exactly 2 elements");
+            }
+            this._entries.push([String(tuple[0]), String(tuple[1])]);
           }
-        } else if (init && typeof init === "object") {
+        } else if (typeof init === "object") {
           for (const [k, v] of Object.entries(init)) {
             this._entries.push([String(k), String(v)]);
           }
         }
       }
-      append(k, v) { this._entries.push([String(k), String(v)]); }
+      append(k, v) {
+        this._entries.push([String(k), String(v)]);
+        if (this._onChange) this._onChange();
+      }
       set(k, v) {
         k = String(k);
-        this._entries = this._entries.filter(([ek]) => ek !== k);
-        this._entries.push([k, String(v)]);
+        v = String(v);
+        let replaced = false;
+        const next = [];
+        for (const pair of this._entries) {
+          if (pair[0] === k) {
+            if (!replaced) {
+              next.push([k, v]);
+              replaced = true;
+            }
+          } else {
+            next.push(pair);
+          }
+        }
+        if (!replaced) next.push([k, v]);
+        this._entries = next;
+        if (this._onChange) this._onChange();
       }
       get(k) {
         const hit = this._entries.find(([ek]) => ek === String(k));
@@ -3206,9 +3258,28 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
       getAll(k) {
         return this._entries.filter(([ek]) => ek === String(k)).map(([, v]) => v);
       }
-      has(k) { return this._entries.some(([ek]) => ek === String(k)); }
-      delete(k) { this._entries = this._entries.filter(([ek]) => ek !== String(k)); }
-      sort() { this._entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); }
+      has(k, v) {
+        const key = String(k);
+        if (arguments.length >= 2 && v !== undefined) {
+          const val = String(v);
+          return this._entries.some(([ek, ev]) => ek === key && ev === val);
+        }
+        return this._entries.some(([ek]) => ek === key);
+      }
+      delete(k, v) {
+        const key = String(k);
+        if (arguments.length >= 2 && v !== undefined) {
+          const val = String(v);
+          this._entries = this._entries.filter(([ek, ev]) => !(ek === key && ev === val));
+        } else {
+          this._entries = this._entries.filter(([ek]) => ek !== key);
+        }
+        if (this._onChange) this._onChange();
+      }
+      sort() {
+        this._entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        if (this._onChange) this._onChange();
+      }
       keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
       values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
       entries() { return this._entries[Symbol.iterator](); }
@@ -3217,7 +3288,7 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
       [Symbol.iterator]() { return this.entries(); }
       toString() {
         return this._entries
-          .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v))
+          .map(([k, v]) => encodeFormComponent(k) + "=" + encodeFormComponent(v))
           .join("&");
       }
     }
@@ -3238,16 +3309,24 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         this.pathname = parts.pathname;
         this.hash = parts.hash;
         this._search = parts.search;
-        this.searchParams = new globalThis.URLSearchParams(parts.search);
+        this._searchDirty = false;
+        this._bindSearchParams(parts.search);
+      }
+      _bindSearchParams(rawSearch) {
+        const sp = new globalThis.URLSearchParams(rawSearch);
+        sp._onChange = () => { this._searchDirty = true; };
+        this.searchParams = sp;
       }
       get search() {
+        if (!this._searchDirty) return this._search;
         const q = this.searchParams.toString();
         return q ? "?" + q : "";
       }
       set search(val) {
         const s = String(val ?? "");
         this._search = s.startsWith("?") ? s : (s ? "?" + s : "");
-        this.searchParams = new globalThis.URLSearchParams(this._search);
+        this._searchDirty = false;
+        this._bindSearchParams(this._search);
       }
       get href() {
         const auth = this.username ? (this.password ? `${this.username}:${this.password}@` : `${this.username}@`) : "";
@@ -4707,5 +4786,106 @@ mod tests {
         assert_eq!(result["uuid1Valid"], true);
         assert_eq!(result["uuid2Valid"], true);
         assert_eq!(result["uuidsDistinct"], true);
+    }
+
+    #[test]
+    fn url_search_params_clones_instances_iterables_sets_in_place_and_encodes_whatwg() {
+        let script = r#"
+            // 1. Cloning an existing URLSearchParams with repeated keys (exact Qishui collectionList + requestJSON pattern).
+            const base = new URLSearchParams({ aid: "386088", cursor: "old", count: "20" });
+            const query = new URLSearchParams({ cursor: "", count: "50" });
+            query.append("item_types", "album");
+            query.append("item_types", "playlist");
+
+            const supplied = new URLSearchParams(query);
+            for (const name of new Set(supplied.keys())) base.delete(name);
+            for (const [name, value] of supplied) base.append(name, value);
+            base.sort();
+            const qishuiMerged = base.toString();
+
+            // Mutating the clone must not mutate the source.
+            supplied.set("count", "99");
+            const sourceCountUnchanged = query.get("count") === "50";
+
+            // 2. Constructing from Map and custom iterable.
+            const fromMap = new URLSearchParams(new Map([["k1", "v1"], ["k2", "v2"]]));
+            const customIterable = {
+                *[Symbol.iterator]() {
+                    yield ["tag", "alpha"];
+                    yield ["tag", "beta"];
+                }
+            };
+            const fromIter = new URLSearchParams(customIterable);
+
+            // 3. Internal `_entries` must never be enumerable via Object.keys / Object.entries.
+            const ownKeys = Object.keys(new URLSearchParams("a=1&b=2"));
+            const ownEntries = Object.entries(new URLSearchParams("a=1&b=2"));
+
+            // 4. `set()` replaces first matching key in-place and removes later duplicates.
+            const ordered = new URLSearchParams("a=1&b=2&a=3&c=4");
+            ordered.set("a", "9");
+            ordered.set("d", "5");
+
+            // 5. WHATWG application/x-www-form-urlencoded encoding & `+` decoding.
+            const encoded = new URLSearchParams({
+                q: "hello world! 'test' (ok)~*.-_",
+                plus: "a+b",
+            }).toString();
+            const decoded = new URLSearchParams("?q=hello+world%21+%27ok%27&bad=%ZZ");
+
+            // 6. URL preserves original query encoding until searchParams mutates, then reflects updates.
+            const u = new URL("https://api.example.com/p?x=a%20b&y=1");
+            const hrefBeforeMut = u.href;
+            u.searchParams.set("x", "a b");
+            const hrefAfterMut = u.href;
+
+            return {
+                qishuiMerged,
+                hasEntriesLeak: qishuiMerged.includes("_entries"),
+                itemTypes: base.getAll("item_types"),
+                sourceCountUnchanged,
+                fromMapStr: fromMap.toString(),
+                fromIterAll: fromIter.getAll("tag"),
+                ownKeysLen: ownKeys.length,
+                ownEntriesLen: ownEntries.length,
+                orderedStr: ordered.toString(),
+                encoded,
+                decodedQ: decoded.get("q"),
+                decodedBad: decoded.get("bad"),
+                hrefBeforeMut,
+                hrefAfterMut,
+            };
+        "#;
+
+        let result = run_js_with_host("url-search-params", script);
+        assert_eq!(result["hasEntriesLeak"], false);
+        assert_eq!(
+            result["qishuiMerged"],
+            "aid=386088&count=50&cursor=&item_types=album&item_types=playlist"
+        );
+        assert_eq!(
+            result["itemTypes"],
+            serde_json::json!(["album", "playlist"])
+        );
+        assert_eq!(result["sourceCountUnchanged"], true);
+        assert_eq!(result["fromMapStr"], "k1=v1&k2=v2");
+        assert_eq!(result["fromIterAll"], serde_json::json!(["alpha", "beta"]));
+        assert_eq!(result["ownKeysLen"], 0);
+        assert_eq!(result["ownEntriesLen"], 0);
+        assert_eq!(result["orderedStr"], "a=9&b=2&c=4&d=5");
+        assert_eq!(
+            result["encoded"],
+            "q=hello+world%21+%27test%27+%28ok%29%7E*.-_&plus=a%2Bb"
+        );
+        assert_eq!(result["decodedQ"], "hello world! 'ok'");
+        assert_eq!(result["decodedBad"], "%ZZ");
+        assert_eq!(
+            result["hrefBeforeMut"],
+            "https://api.example.com/p?x=a%20b&y=1"
+        );
+        assert_eq!(
+            result["hrefAfterMut"],
+            "https://api.example.com/p?x=a+b&y=1"
+        );
     }
 }
