@@ -92,6 +92,13 @@ pub(crate) fn is_lossless_track(track: &Track) -> bool {
         || lower.ends_with(".aif")
 }
 
+fn is_settings_route(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Settings | Route::SettingsDetail(_) | Route::Plugins
+    )
+}
+
 /// Renders the currently active route from `store.route` adapted to `form`.
 pub fn render_route(store: AppStore, form: DeviceForm) -> View {
     provide_context(PagesOwner(Owner::current()));
@@ -102,6 +109,13 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
         .min_h(px(0.0))
         .child(dynamic(move || {
             let route = store.route.get();
+            // Track `source_gen` for non-Settings routes so switching sources cleanly remounts
+            // same-route views (e.g. `Home -> Home`), resetting native `page_scroll` offsets and
+            // component-local signals without disturbing Settings/Plugins screens.
+            let remount_key = (!is_settings_route(&route)).then(|| {
+                let source_gen = store.source_gen.get();
+                format!("src-{source_gen}-{route:?}")
+            });
             untracked(move || {
                 if store.page_scrolled.get_untracked() {
                     store.page_scrolled.set(false);
@@ -127,7 +141,10 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
                     }
                     Route::Plugins => settings::settings_page(store, form, true),
                 };
-                page_view.into_element()
+                match remount_key {
+                    Some(key) => page_view.key(key).into_element(),
+                    None => page_view.into_element(),
+                }
             })
         }))
 }
@@ -441,6 +458,7 @@ fn source_switcher_modal(store: AppStore) -> View {
                 button()
                     .test_id(&format!("source-switcher-item-{source_id}"))
                     .on_press(move || {
+                        dismiss_keyboard();
                         store.select_source(&source_id_press);
                         store.close_modal();
                     })

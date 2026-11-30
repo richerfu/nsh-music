@@ -62,8 +62,12 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
         }
 
         store.search_loading.set(true);
+        let source_gen = store.source_gen.get_untracked();
         spawn(async move {
             timer(Duration::from_millis(260)).await;
+            if store.source_gen.get_untracked() != source_gen {
+                return;
+            }
             if !composing.get_untracked() && draft.with_untracked(|cur| cur == &q) {
                 store.search(&q);
             }

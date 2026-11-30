@@ -3379,3 +3379,387 @@ fn search_bar_clear_icons_clear_focused_inputs_suggestions_and_results() {
         Some("")
     );
 }
+
+fn write_fixture_switch_plugin(
+    dir: &Path,
+    wav_path: &Path,
+    id: &str,
+    name: &str,
+    home_track: &str,
+    chart_track: &str,
+    lyric_line: &str,
+) {
+    fs::write(
+        dir.join("plugin.json"),
+        format!(
+            r#"{{
+                "id": "{id}",
+                "name": "{name}",
+                "version": "1.0.0",
+                "author": "Verifier Suite",
+                "description": "Source-switch reset fixture plugin",
+                "main": "index.js",
+                "navigation": [
+                    {{ "title": "Top Charts", "page": "charts", "icon": "compass" }}
+                ],
+                "permissions": {{}}
+            }}"#
+        ),
+    )
+    .expect("write fixture switch plugin.json");
+
+    let wav_escaped = wav_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let js = format!(
+        r#"
+const WAV_PATH = "{wav_escaped}";
+
+const HOME_TRACK = {{
+    id: "{id}-home-1",
+    name: "{home_track}",
+    artists: [{{ id: "{id}-ar-1", name: "{name} Artist" }}],
+    album: {{ id: "{id}-al-1", name: "{name} Album" }},
+    duration: 15000
+}};
+
+const CHART_TRACK = {{
+    id: "{id}-chart-1",
+    name: "{chart_track}",
+    artists: [{{ id: "{id}-ar-2", name: "{name} Charts" }}],
+    album: {{ id: "{id}-al-2", name: "{name} Top" }},
+    duration: 15000
+}};
+
+export async function home() {{
+    return {{
+        title: "{name} Home",
+        sections: [
+            {{
+                title: "Featured",
+                tracks: [HOME_TRACK]
+            }}
+        ]
+    }};
+}}
+
+export async function browse(arg) {{
+    const page = typeof arg === "string" ? arg : (arg && arg.page) || "";
+    if (page === "charts") {{
+        return {{
+            title: "Top Charts",
+            sections: [
+                {{
+                    title: "Chart Hits",
+                    tracks: [CHART_TRACK]
+                }}
+            ]
+        }};
+    }}
+    return home();
+}}
+
+export async function suggest(arg) {{
+    const q = typeof arg === "string" ? arg : (arg && arg.query) || "";
+    if (!q.trim()) {{
+        return [];
+    }}
+    return ["{home_track}", "{chart_track}"];
+}}
+
+export async function search() {{
+    return {{
+        tracks: [HOME_TRACK, CHART_TRACK],
+        more: false
+    }};
+}}
+
+export async function lyrics() {{
+    return {{
+        lrc: "[00:00.10]{lyric_line}\n"
+    }};
+}}
+
+export async function comments() {{
+    return {{
+        comments: [
+            {{
+                id: "{id}-c1",
+                author: "Listener",
+                text: "{name} comment",
+                likes: 5,
+                time: 1730000000
+            }}
+        ],
+        total: 1,
+        more: false
+    }};
+}}
+
+export async function stream() {{
+    return {{ url: WAV_PATH, type: "audio/wav" }};
+}}
+"#
+    );
+    fs::write(dir.join("index.js"), js).expect("write fixture switch index.js");
+}
+
+#[test]
+fn switching_music_source_clears_browsing_category_search_playback_and_now_playing() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let music_dir = guard.make_temp_dir("src-switch-local-wav");
+    write_fixture_local_wavs(&music_dir);
+    let media_dir = guard.make_temp_dir("src-switch-media");
+    let wav_path = media_dir.join("fixture.wav");
+    write_minimal_wav(&wav_path);
+
+    let plugin_a_dir = guard.make_temp_dir("src-switch-plugin-a");
+    write_fixture_switch_plugin(
+        &plugin_a_dir,
+        &wav_path,
+        "fixture-switch-a",
+        "Fixture Switch A",
+        "Alpha Home Track",
+        "Alpha Chart Hit",
+        "Alpha synced lyric",
+    );
+    let plugin_b_dir = guard.make_temp_dir("src-switch-plugin-b");
+    write_fixture_switch_plugin(
+        &plugin_b_dir,
+        &wav_path,
+        "fixture-switch-b",
+        "Fixture Switch B",
+        "Beta Home Track",
+        "Beta Chart Hit",
+        "Beta synced lyric",
+    );
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    // Seed Local Music so same-route Home -> Home switch later has observable local tracks.
+    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.press("role:button[添加音乐文件夹]").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
+        .unwrap();
+
+    // Install both fixture plugins via Settings -> Plugins.
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    for dir in [&plugin_a_dir, &plugin_b_dir] {
+        app.wait_for("id:plugins-btn-github").unwrap();
+        app.press("id:plugins-btn-github").unwrap();
+        app.wait_for("id:install-plugin-input").unwrap();
+        app.type_text("id:install-plugin-input", &dir.to_string_lossy())
+            .unwrap();
+        app.press("id:install-plugin-submit").unwrap();
+        app.wait_for("id:confirm-plugin-install-btn").unwrap();
+        app.press("id:confirm-plugin-install-btn").unwrap();
+        app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
+            .unwrap();
+    }
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+
+    // 1. Switch to Source A (`fixture-switch-a`), drill into Browse category (`Top Charts`),
+    //    start playback, and populate sidebar search query + suggestions.
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("id:source-switcher-item-fixture-switch-a")
+        .unwrap();
+    app.press("id:source-switcher-item-fixture-switch-a")
+        .unwrap();
+    app.wait_for_gone("id:source-switcher-item-fixture-switch-a", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Alpha Home Track")
+        .unwrap();
+
+    app.wait_for("id:desktop-sidebar >> role:button[Top Charts]")
+        .unwrap();
+    app.press("id:desktop-sidebar >> role:button[Top Charts]")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Alpha Chart Hit")
+        .unwrap();
+    assert!(
+        app.screen().enabled("id:desktop-back-btn").unwrap(),
+        "navigating into Browse category must record history (`nav_history.len() > 1`)"
+    );
+
+    app.press("id:desktop-main-viewport >> text:Alpha Chart Hit >> nth=0")
+        .unwrap();
+    app.wait_for("id:player-bar >> text:Alpha Chart Hit")
+        .unwrap();
+
+    app.type_text("id:desktop-search-input", "Alpha").unwrap();
+    app.wait_for("id:desktop-search-clear").unwrap();
+    app.wait_for("id:desktop-search-suggestions").unwrap();
+    // Dismiss suggestion popover via its close button while keeping `search_query = "Alpha"`.
+    app.press("id:desktop-search-suggestions >> label:关闭")
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+
+    // 2. Re-selecting Source A (already active) MUST be a strict no-op.
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("id:source-switcher-item-fixture-switch-a")
+        .unwrap();
+    app.press("id:source-switcher-item-fixture-switch-a")
+        .unwrap();
+    app.wait_for_gone("id:source-switcher-item-fixture-switch-a", GONE_TIMEOUT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:desktop-main-viewport >> text:Alpha Chart Hit")
+            .unwrap(),
+        "re-selecting the same source must NOT reset the active Browse category"
+    );
+    assert!(
+        app.screen().enabled("id:desktop-back-btn").unwrap(),
+        "re-selecting the same source must preserve navigation history"
+    );
+    assert!(
+        app.screen()
+            .matches("id:player-bar >> text:Alpha Chart Hit")
+            .unwrap(),
+        "re-selecting the same source must NOT stop active playback"
+    );
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("Alpha"),
+        "re-selecting the same source must preserve search query"
+    );
+
+    // 3. Open Now Playing overlay on Source A (with synced lyrics rendered) AND switch to Source B
+    //    via the Desktop Settings window -> verifies full reset of route, history, playback,
+    //    Now Playing overlay, lyrics, and search state.
+    if app
+        .screen()
+        .matches("id:desktop-search-suggestions")
+        .unwrap()
+    {
+        app.press("id:desktop-search-suggestions >> label:关闭")
+            .unwrap();
+        app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+            .unwrap();
+    }
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:settings-detail-pane >> role:button[切换音乐源]")
+        .unwrap();
+
+    app.press("id:desktop-now-playing-trigger").unwrap();
+    app.wait_for("id:now-playing-overlay >> text:Alpha Chart Hit")
+        .unwrap();
+    app.wait_for("id:now-playing-overlay >> text:Alpha synced lyric")
+        .unwrap();
+
+    // Switch to Source B (`fixture-switch-b` is the only non-active plugin card with `切换音乐源`).
+    app.press("id:settings-detail-pane >> role:button[切换音乐源]")
+        .unwrap();
+
+    // Now Playing overlay must close immediately on source switch.
+    app.wait_for_gone("id:now-playing-overlay", GONE_TIMEOUT)
+        .unwrap();
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+
+    // Main window must reset to Source B's Home (NOT stuck on Source A's `Top Charts` category).
+    app.wait_for("id:desktop-main-viewport >> text:Beta Home Track")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:desktop-main-viewport >> text:Alpha Chart Hit")
+            .unwrap(),
+        "Source A category track must be cleared after switching to Source B"
+    );
+    assert!(
+        !app.screen().enabled("id:desktop-back-btn").unwrap(),
+        "navigation back history must be cleared on source switch"
+    );
+    assert!(
+        !app.screen().enabled("id:desktop-forward-btn").unwrap(),
+        "navigation forward history must be cleared on source switch"
+    );
+
+    // Playback & player bar must be cleared to idle (`未在播放`).
+    app.wait_for("id:player-bar >> text:未在播放").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:player-bar >> text:Alpha Chart Hit")
+            .unwrap(),
+        "previous source track must be cleared from player bar"
+    );
+
+    // Search query, clear button, and suggestions must be cleared.
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some(""),
+        "search query must be cleared on source switch"
+    );
+    assert!(
+        !app.screen().matches("id:desktop-search-clear").unwrap(),
+        "search clear button must hide once query is cleared"
+    );
+    assert!(
+        !app.screen()
+            .matches("id:desktop-search-suggestions")
+            .unwrap(),
+        "search suggestions popover must stay closed after source switch"
+    );
+
+    // 4. Same-route `Home -> Home` switch (`fixture-switch-b` -> `local`):
+    //    active playback stops/clears, open search suggestions close, and Home remounts cleanly.
+    app.press("id:desktop-main-viewport >> role:button[播放全部] >> nth=0")
+        .unwrap();
+    app.wait_for("id:player-bar >> text:Beta Home Track")
+        .unwrap();
+    app.type_text("id:desktop-search-input", "Beta").unwrap();
+    app.wait_for("id:desktop-search-suggestions").unwrap();
+
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("id:source-switcher-item-local").unwrap();
+    app.press("id:source-switcher-item-local").unwrap();
+    app.wait_for_gone("id:source-switcher-item-local", GONE_TIMEOUT)
+        .unwrap();
+
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some(""),
+        "switching source while suggestions popover is open must clear query"
+    );
+    app.wait_for("id:player-bar >> text:未在播放").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:desktop-main-viewport >> text:Beta Home Track")
+            .unwrap(),
+        "same-route Home -> Home switch must cleanly remount with new source data"
+    );
+
+    // 5. Pending search debounce timer (< 260ms) from previous source must NOT fire after switching.
+    app.press("id:nav-search").unwrap();
+    app.wait_for("id:search-page-input").unwrap();
+    app.type_text("id:search-page-input", "Beta").unwrap();
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("id:source-switcher-item-fixture-switch-b")
+        .unwrap();
+    app.press("id:source-switcher-item-fixture-switch-b")
+        .unwrap();
+    app.wait_for_gone("id:source-switcher-item-fixture-switch-b", GONE_TIMEOUT)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    app.wait_for("id:desktop-main-viewport >> text:Beta Home Track")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some(""),
+        "stale search debounce timer must not repopulate query or navigate after source switch"
+    );
+}
