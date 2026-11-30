@@ -436,6 +436,19 @@ impl PluginSource {
         self.host_ctx.set_mobile_virtual_compat(enabled);
     }
 
+    /// Returns the active per-plugin network proxy configuration.
+    pub fn proxy(&self) -> nsh_music_core::settings::PluginProxyConfig {
+        self.host_ctx.proxy_config()
+    }
+
+    /// Updates this plugin's network proxy configuration live and rebuilds its HTTP clients.
+    pub fn set_proxy(
+        &self,
+        proxy: nsh_music_core::settings::PluginProxyConfig,
+    ) -> Result<(), String> {
+        self.host_ctx.set_proxy(proxy)
+    }
+
     /// Returns the most recent process/runtime invocation error recorded for this plugin, if any.
     pub fn runtime_error(&self) -> Option<String> {
         self.host_ctx.last_runtime_error()
@@ -818,7 +831,7 @@ impl PluginSource {
 
         let cookie = self.host_ctx.cookie_value();
         let resolved = match resolve_youtube_stream_blocking(
-            self.host_ctx.http_client().clone(),
+            self.host_ctx.http_client(),
             &video_id,
             cookie.as_deref(),
             self.host_ctx.is_mobile(),
@@ -883,7 +896,10 @@ impl PluginSource {
             "http://127.0.0.1:0/".to_owned(),
         ];
 
-        let vhandle = match VirtualFfmpegShim::spawn(&ffmpeg_args) {
+        let vhandle = match VirtualFfmpegShim::spawn_with_proxy(
+            &ffmpeg_args,
+            Some(self.host_ctx.proxy_config()),
+        ) {
             Ok(h) => h,
             Err(e) => return Err(format!("VirtualFfmpegShim spawn failed: {e}")),
         };
@@ -1482,6 +1498,10 @@ impl MusicSource for PluginSource {
                 }
                 None => Err(orig_err),
             };
+        }
+
+        if let Ok(ref mut info) = resolved {
+            info.proxy = Some(self.host_ctx.proxy_config());
         }
 
         match &resolved {

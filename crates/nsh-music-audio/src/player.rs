@@ -144,7 +144,7 @@ pub type StateChangeCallback = Arc<dyn Fn(&PlaybackSnapshot) + Send + Sync>;
 enum EngineCommand {
     PlayTrack {
         track: Track,
-        explicit_stream: Option<StreamInfo>,
+        explicit_stream: Option<Box<StreamInfo>>,
         epoch: u64,
     },
     PlayQueue {
@@ -585,6 +585,11 @@ impl AudioEngine {
         self.inner.cache.clear()
     }
 
+    /// Clears in-memory pre-resolved stream URLs (e.g. after a plugin proxy changes).
+    pub fn clear_resolved_stream_cache(&self) {
+        clear_resolved_stream_cache(&self.inner.resolved_stream_cache);
+    }
+
     /// Updates the LRU cache byte ceiling and evicts older entries if over limit.
     pub fn set_cache_max_bytes(&self, max_bytes: u64) -> AudioResult<usize> {
         self.inner.cache.set_max_bytes(max_bytes)
@@ -686,7 +691,7 @@ impl AudioEngine {
         let epoch = self.bump_epoch();
         let _ = self.inner.cmd_tx.send(EngineCommand::PlayTrack {
             track,
-            explicit_stream: Some(stream),
+            explicit_stream: Some(Box::new(stream)),
             epoch,
         });
     }
@@ -1029,7 +1034,7 @@ impl EngineActor {
                 self.snapshot.queue = vec![track];
                 self.snapshot.current_index = Some(0);
                 self.rebuild_shuffle_order(Some(0));
-                self.load_current_track(explicit_stream);
+                self.load_current_track(explicit_stream.map(|s| *s));
             }
             EngineCommand::PlayQueue {
                 tracks,
@@ -1580,7 +1585,7 @@ impl EngineActor {
                 Some(cached_info.media_type.as_str())
             };
             let meta = stream_meta_from_info(&cached_info);
-            match open_decoder_with_key(
+            match crate::decoder::open_decoder_with_key_and_proxy(
                 &self.cache,
                 &cached_info.url,
                 headers,
@@ -1589,6 +1594,7 @@ impl EngineActor {
                 self.config.decoder_preference,
                 Some(lk.as_str()),
                 Some(meta),
+                cached_info.proxy.as_ref(),
             ) {
                 Ok(dec) => {
                     log::info!(
@@ -1677,7 +1683,7 @@ impl EngineActor {
                 .as_ref()
                 .map(|_| stream_meta_from_info(&stream_info));
 
-            let open_res = open_decoder_with_key(
+            let open_res = crate::decoder::open_decoder_with_key_and_proxy(
                 &self.cache,
                 &stream_info.url,
                 headers,
@@ -1686,6 +1692,7 @@ impl EngineActor {
                 self.config.decoder_preference,
                 logical_key.as_deref(),
                 meta,
+                stream_info.proxy.as_ref(),
             );
             if self.is_epoch_stale(load_epoch) {
                 return;
@@ -2296,7 +2303,14 @@ impl EngineActor {
                     log.push((info.url.clone(), headers.clone()));
                 }
                 cache
-                    .prefetch_with_key_async(info.url, headers, None, logical_key, Some(meta))
+                    .prefetch_with_key_async_with_proxy(
+                        info.url,
+                        headers,
+                        None,
+                        logical_key,
+                        Some(meta),
+                        info.proxy,
+                    )
                     .await
             });
             self.active_prefetch = Some((prefetch_key_owned, handle));

@@ -1226,10 +1226,46 @@ pub fn artwork_box(
     let glyph = (size_pt * 0.42).clamp(16.0, 56.0);
     let effective_radius = corner_radius.min(size_pt * 0.5);
     let fallback_inset_radius = (effective_radius - 1.0).max(0.0);
-    let has_img = {
+
+    let effective_uri = {
         let uri_rx = uri_rx.clone();
-        computed(move || !uri_rx.get().is_empty())
+        let seed_for_fx = seed;
+        let maybe_store = use_context::<crate::state::AppStore>();
+        if let Some(store) = maybe_store {
+            let proxied_uri = signal(SharedString::default());
+            let req_gen = stored(0u64);
+            let target_px = (size_pt.round().max(64.0) as u32).min(600);
+            effect(move || {
+                let raw = uri_rx.get();
+                let my_gen = req_gen.with(|g| {
+                    *g = g.wrapping_add(1);
+                    *g
+                });
+                let proxy = store.active_plugin_proxy();
+                if !proxy.is_system() && (raw.starts_with("http://") || raw.starts_with("https://"))
+                {
+                    proxied_uri.set(SharedString::default());
+                    store.resolve_proxied_image_uri(
+                        &raw,
+                        &seed_for_fx,
+                        target_px,
+                        move |resolved| {
+                            if req_gen.with(|g| *g == my_gen) {
+                                proxied_uri.set(resolved);
+                            }
+                        },
+                    );
+                } else {
+                    proxied_uri.set(raw);
+                }
+            });
+            computed(move || proxied_uri.get())
+        } else {
+            computed(move || uri_rx.get())
+        }
     };
+
+    let has_img = computed(move || !effective_uri.get().is_empty());
 
     view()
         .size(px(size_pt))
@@ -1261,8 +1297,7 @@ pub fn artwork_box(
         .child(when(
             move || has_img.get(),
             move || {
-                let uri_rx = uri_rx.clone();
-                image(move || uri_rx.get())
+                image(move || effective_uri.get())
                     .object_fit(ResizeMode::Cover)
                     .absolute()
                     .inset_0()

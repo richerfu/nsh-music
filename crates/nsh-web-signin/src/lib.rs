@@ -24,6 +24,9 @@
 
 pub mod cookies;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_proxy;
+
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -105,6 +108,8 @@ pub struct WebSignInOptions {
     pub user_agent: Option<String>,
     pub incognito: bool,
     pub timeout_ms: u64,
+    /// Optional per-plugin proxy URL (`http://`, `https://`, `socks5://`, or `direct://`).
+    pub proxy: Option<String>,
 }
 
 /// Outcome returned when a WebView sign-in session completes or is cancelled.
@@ -447,6 +452,7 @@ pub struct JsWebSignInOptions {
     pub user_agent: Option<String>,
     pub incognito: Option<bool>,
     pub timeout_ms: Option<u32>,
+    pub proxy: Option<String>,
 }
 
 /// JS-facing outcome object resolved by `WebSignIn.open(options)`.
@@ -487,6 +493,7 @@ impl WebSignIn {
             user_agent: options.user_agent,
             incognito: options.incognito.unwrap_or(true),
             timeout_ms: u64::from(options.timeout_ms.unwrap_or(0)),
+            proxy: options.proxy,
         };
         let outcome = crate::open(req).await.map_err(|err| err.to_string())?;
         Ok(JsWebSignInOutcome {

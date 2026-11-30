@@ -695,6 +695,7 @@ impl AppStore {
                     user_agent: req.user_agent.clone(),
                     incognito: true,
                     timeout_ms: req.timeout_ms,
+                    proxy: req.proxy.clone(),
                 };
                 match nsh_web_signin::open_blocking(native_opts) {
                     Ok(outcome) => {
@@ -763,6 +764,7 @@ impl AppStore {
             })));
         }
         plugin_mgr.set_mobile_virtual_compat(settings.mobile_virtual_compat);
+        plugin_mgr.set_plugin_proxies(&settings.plugin_proxies);
         let _ = plugin_mgr.load_all();
 
         let mut audio_cfg = AudioEngineConfig {
@@ -2099,6 +2101,97 @@ impl AppStore {
                 }
                 Ok(Err(e)) => store.toasts.error(e.to_string()),
                 Err(e) => store.toasts.error(e.to_string()),
+            }
+        });
+    }
+
+    /// Returns the configured network proxy for `plugin_id` (defaults to `System`).
+    pub fn plugin_proxy(&self, plugin_id: &str) -> nsh_music_core::settings::PluginProxyConfig {
+        self.settings.with(|s| s.plugin_proxy(plugin_id))
+    }
+
+    /// Returns the configured network proxy for the currently active music source.
+    pub fn active_plugin_proxy(&self) -> nsh_music_core::settings::PluginProxyConfig {
+        let id = self.active_source_id.get();
+        if id.is_empty() || id == LocalMusicSource::SOURCE_ID {
+            nsh_music_core::settings::PluginProxyConfig::default()
+        } else {
+            self.plugin_proxy(&id)
+        }
+    }
+
+    /// Validates, persists, and applies a per-plugin network proxy live without restarting.
+    pub fn set_plugin_proxy(
+        &self,
+        plugin_id: &str,
+        proxy: nsh_music_core::settings::PluginProxyConfig,
+    ) -> Result<(), String> {
+        proxy.validate()?;
+        self.plugin_mgr
+            .with(|m| m.set_plugin_proxy(plugin_id, proxy.clone()))?;
+        self.settings.update(|s| {
+            s.set_plugin_proxy(plugin_id, proxy);
+        });
+        self.persist_settings();
+        self.audio.with(|a| a.clear_resolved_stream_cache());
+        self.invalidate_browse_cache();
+        self.invalidate_source_snapshot(plugin_id);
+        Ok(())
+    }
+
+    /// Tests connectivity through `proxy` off the UI thread and invokes `on_done` with latency (ms).
+    pub fn test_plugin_proxy(
+        &self,
+        proxy: nsh_music_core::settings::PluginProxyConfig,
+        on_done: impl FnOnce(Result<u64, String>) + 'static,
+    ) {
+        self.spawn_app(async move {
+            let res = blocking(move || {
+                nsh_music_plugin::test_plugin_proxy(&proxy, "https://www.gstatic.com/generate_204")
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err.to_string()),
+            };
+            on_done(outcome);
+        });
+    }
+
+    /// Resolves a remote UI image URL through the active plugin's configured proxy and caches it
+    /// to a local `file://` URI so native `image(...)` widgets never bypass per-plugin proxies.
+    pub fn resolve_proxied_image_uri(
+        &self,
+        raw_url: &str,
+        seed: &str,
+        size_px: u32,
+        on_resolved: impl FnOnce(SharedString) + 'static,
+    ) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = ArtworkLoader::resolve_template(trimmed, size_px);
+        if let Some(hit) = self.artwork.with(|l| l.cached(&expanded, size_px)) {
+            on_resolved(hit.uri);
+            return;
+        }
+        let source_id = self.active_source_id.get_untracked();
+        let proxy = self.settings.with_untracked(|s| s.plugin_proxy(&source_id));
+        let src = self.source_by_id(&source_id);
+        let headers = src.request_headers_for(&expanded, RequestKind::Image);
+        let loader = self.artwork.get();
+        let url_owned = expanded;
+        let seed_owned = seed.to_owned();
+        self.spawn_app(async move {
+            let resolved = background(async move {
+                loader
+                    .load_with_proxy(&url_owned, size_px, &seed_owned, &headers, Some(&proxy))
+                    .await
+            })
+            .await;
+            if let Ok(art) = resolved {
+                on_resolved(art.uri);
             }
         });
     }
@@ -4031,6 +4124,11 @@ impl AppStore {
             let src_dl = store.source_by_id(&source_id);
             let url = stream.url.clone();
             let stream_headers = stream.headers.clone();
+            let stream_proxy = stream.proxy.clone().unwrap_or_else(|| {
+                store
+                    .settings
+                    .with_untracked(|s| s.plugin_proxy(&source_id))
+            });
             let cached_path = store.audio.with(|a| a.cache().get_cached_path(&url));
             let write_res = blocking(move || -> Result<(), String> {
                 if let Some(cached) = cached_path
@@ -4057,10 +4155,19 @@ impl AppStore {
                     .build()
                     .map_err(|e| e.to_string())?;
                 rt.block_on(async move {
-                    let client = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::limited(5))
-                        .build()
-                        .map_err(|e| e.to_string())?;
+                    let mut builder =
+                        reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5));
+                    if stream_proxy.is_direct() {
+                        builder = builder.no_proxy();
+                    } else if let Some(proxy_url) = stream_proxy.to_proxy_url()? {
+                        let p = reqwest::Proxy::all(&proxy_url)
+                            .map_err(|e| e.to_string())?
+                            .no_proxy(reqwest::NoProxy::from_string(
+                                nsh_music_core::settings::LOOPBACK_NO_PROXY,
+                            ));
+                        builder = builder.no_proxy().proxy(p);
+                    }
+                    let client = builder.build().map_err(|e| e.to_string())?;
                     let mut req = client.get(&url);
                     for (k, v) in hdrs {
                         req = req.header(k, v);
@@ -5060,13 +5167,17 @@ impl AppStore {
         if !artwork_resolved_sync {
             let src = self.source_by_id(&track.source);
             let headers = src.request_headers_for(&raw_cover, RequestKind::Image);
+            let proxy = self.settings.with_untracked(|s| s.plugin_proxy(&source_id));
             let loader = self.artwork.get();
             let store = *self;
 
             self.spawn_app(async move {
-                let resolved =
-                    background(async move { loader.load(&raw_cover, 600, &seed, &headers).await })
-                        .await;
+                let resolved = background(async move {
+                    loader
+                        .load_with_proxy(&raw_cover, 600, &seed, &headers, Some(&proxy))
+                        .await
+                })
+                .await;
                 if let Ok(art) = resolved
                     && store.playback_gen.with(|g| *g == pb_gen)
                     && store

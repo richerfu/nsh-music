@@ -93,6 +93,11 @@ struct GtkWebKitApi {
     webkit_network_session_new_ephemeral: unsafe extern "C" fn() -> *mut c_void,
     webkit_network_session_get_default: unsafe extern "C" fn() -> *mut c_void,
     webkit_network_session_get_cookie_manager: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    webkit_network_proxy_settings_new:
+        Option<unsafe extern "C" fn(*const c_char, *const *const c_char) -> *mut c_void>,
+    webkit_network_proxy_settings_free: Option<unsafe extern "C" fn(*mut c_void)>,
+    webkit_network_session_set_proxy_settings:
+        Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_void)>,
     webkit_cookie_manager_get_cookies: unsafe extern "C" fn(
         *mut c_void,
         *const c_char,
@@ -204,6 +209,18 @@ fn api() -> Option<&'static GtkWebKitApi> {
                 webkit,
                 c"webkit_network_session_get_cookie_manager",
             )?,
+            webkit_network_proxy_settings_new: load_sym(
+                webkit,
+                c"webkit_network_proxy_settings_new",
+            ),
+            webkit_network_proxy_settings_free: load_sym(
+                webkit,
+                c"webkit_network_proxy_settings_free",
+            ),
+            webkit_network_session_set_proxy_settings: load_sym(
+                webkit,
+                c"webkit_network_session_set_proxy_settings",
+            ),
             webkit_cookie_manager_get_cookies: load_sym(
                 webkit,
                 c"webkit_cookie_manager_get_cookies",
@@ -424,6 +441,13 @@ fn open_on_gtk_thread(
             "failed to create WebKitNetworkSession".into(),
         ));
     }
+
+    apply_network_proxy(
+        a,
+        network_session,
+        options.proxy.as_deref(),
+        options.incognito,
+    );
 
     let cookie_manager = unsafe { (a.webkit_network_session_get_cookie_manager)(network_session) };
     let web_view = if options.incognito {
@@ -998,6 +1022,65 @@ unsafe extern "C" fn on_delete_cookie_finished(
     }
     if ctx.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
         let _ = ctx.tx.try_send(true);
+    }
+}
+
+fn apply_network_proxy(
+    a: &'static GtkWebKitApi,
+    network_session: *mut c_void,
+    proxy: Option<&str>,
+    incognito: bool,
+) {
+    const WEBKIT_NETWORK_PROXY_MODE_DEFAULT: c_int = 0;
+    const WEBKIT_NETWORK_PROXY_MODE_NO_PROXY: c_int = 1;
+    const WEBKIT_NETWORK_PROXY_MODE_CUSTOM: c_int = 2;
+
+    let Some(set_proxy) = a.webkit_network_session_set_proxy_settings else {
+        return;
+    };
+    let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        if !incognito {
+            unsafe {
+                set_proxy(
+                    network_session,
+                    WEBKIT_NETWORK_PROXY_MODE_DEFAULT,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        return;
+    };
+    if raw.eq_ignore_ascii_case("direct://") {
+        unsafe {
+            set_proxy(
+                network_session,
+                WEBKIT_NETWORK_PROXY_MODE_NO_PROXY,
+                std::ptr::null_mut(),
+            );
+        }
+        return;
+    }
+    let (Some(new_settings), Some(free_settings)) = (
+        a.webkit_network_proxy_settings_new,
+        a.webkit_network_proxy_settings_free,
+    ) else {
+        return;
+    };
+    let Ok(uri_c) = CString::new(raw) else {
+        return;
+    };
+    let ignore_hosts: [*const c_char; 4] = [
+        c"localhost".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        c"::1".as_ptr(),
+        std::ptr::null(),
+    ];
+    unsafe {
+        let settings = new_settings(uri_c.as_ptr(), ignore_hosts.as_ptr());
+        if !settings.is_null() {
+            set_proxy(network_session, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, settings);
+            free_settings(settings);
+        }
     }
 }
 

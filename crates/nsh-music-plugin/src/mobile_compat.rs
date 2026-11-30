@@ -118,14 +118,18 @@ impl VirtualProcessShim for FfmpegVirtualShim {
         opts: &SpawnOptions,
         ctx: &HostContext,
     ) -> VirtualSpawnResult {
-        if !ctx.is_mobile()
+        let proxy = ctx.proxy_config();
+        // System `ffmpeg` (libavformat) does not support SOCKS5 proxies natively; route through
+        // our in-process `VirtualFfmpegShim` (backed by reqwest + socks5h) whenever SOCKS5 is active.
+        if !proxy.is_socks5()
+            && !ctx.is_mobile()
             && ctx.is_granted()
             && ctx.manifest.allows_process(&ctx.plugin_dir, cmd)
             && (ffmpeg_requests_transcoding(args) || is_ffmpeg_protocol_help_probe(args))
             && let Some(real_ffmpeg) = resolve_real_ffmpeg(cmd)
         {
             let real_cmd = real_ffmpeg.to_string_lossy().into_owned();
-            let effective_opts = with_default_cwd(opts, &ctx.plugin_dir);
+            let effective_opts = ctx.with_proxy_env(with_default_cwd(opts, &ctx.plugin_dir));
             match ExternalProcessHandle::spawn(&real_cmd, args, &effective_opts) {
                 Ok(handle) => {
                     return Ok(Some((
@@ -142,7 +146,7 @@ impl VirtualProcessShim for FfmpegVirtualShim {
             }
         }
 
-        let vhandle = VirtualFfmpegShim::spawn(args)
+        let vhandle = VirtualFfmpegShim::spawn_with_proxy(args, Some(proxy))
             .map_err(|e| Err(format!("VirtualFfmpegShim failed: {e}")))?;
         Ok(Some((
             true,
@@ -178,6 +182,7 @@ pub(crate) fn with_default_cwd(opts: &SpawnOptions, plugin_dir: &Path) -> SpawnO
             .clone()
             .or_else(|| Some(plugin_dir.to_string_lossy().into_owned())),
         env: opts.env.clone(),
+        remove_env: opts.remove_env.clone(),
     }
 }
 

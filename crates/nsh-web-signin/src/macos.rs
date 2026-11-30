@@ -460,6 +460,11 @@ fn open_on_main_thread(
         }
     };
     if let Some(ds) = data_store {
+        crate::apple_proxy::apply_data_store_proxy(
+            &ds,
+            options.proxy.as_deref(),
+            options.incognito,
+        );
         unsafe {
             let _: () = msg_send![&config, setWebsiteDataStore: &*ds];
         }

@@ -361,6 +361,9 @@ pub struct StreamInfo {
     pub peak: f64,
     pub gain: f64,
     pub headers: std::collections::HashMap<String, String>,
+    /// Optional per-plugin network proxy attached by the plugin runtime for audio streaming/download.
+    #[serde(skip)]
+    pub proxy: Option<crate::settings::PluginProxyConfig>,
 }
 
 /// Track lyrics payload returned by a source.

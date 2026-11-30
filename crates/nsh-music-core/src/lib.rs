@@ -24,5 +24,8 @@ pub use model::{
     StreamInfo, Track, TrackPage,
 };
 pub use session::{MAX_RECENT_SEARCHES, PlaybackSession, SessionError};
-pub use settings::{AppSettings, MAX_CROSSFADE_MS, SettingsError, ThemeMode};
+pub use settings::{
+    AppSettings, MAX_CROSSFADE_MS, PluginProxyConfig, PluginProxyMode, PluginProxyProtocol,
+    SettingsError, ThemeMode,
+};
 pub use source::{MusicSource, PluginCompatLevel, RequestKind, SignInPromptCallback, SourceCompat};
