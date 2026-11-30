@@ -17,12 +17,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2_2, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Settings2,
+    ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings2,
 };
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    GetCookiesCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
-    take_pwstr,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -139,6 +139,44 @@ fn user_data_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("nsh-web-signin");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+fn user_data_dir_for_proxy(proxy: Option<&str>) -> PathBuf {
+    let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return user_data_dir();
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let dir = std::env::temp_dir().join(format!("nsh-web-signin-p-{hash:016x}"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn build_proxy_browser_args(proxy: Option<&str>) -> Option<String> {
+    let raw = proxy.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.eq_ignore_ascii_case("direct://") {
+        return Some("--no-proxy-server".to_owned());
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "socks5" | "socks5h" => 1080,
+        _ => 80,
+    };
+    let port = parsed.port().unwrap_or(default_port);
+    let proxy_scheme = if scheme == "socks5h" {
+        "socks5"
+    } else {
+        scheme.as_str()
+    };
+    Some(format!(
+        "--proxy-server={proxy_scheme}://{host}:{port} --proxy-bypass-list=localhost;127.0.0.1;[::1]"
+    ))
 }
 
 fn ensure_window_class() {
@@ -352,7 +390,22 @@ fn run_popup_sta(
         let _ = SetTimer(Some(hwnd), TIMEOUT_TIMER_ID, session.timeout_ms, None);
     }
 
-    let data_dir_h = HSTRING::from(user_data_dir().to_string_lossy().as_ref());
+    let proxy_ref = options.proxy.as_deref();
+    let data_dir_h = HSTRING::from(
+        user_data_dir_for_proxy(proxy_ref)
+            .to_string_lossy()
+            .as_ref(),
+    );
+    let env_opts: Option<ICoreWebView2EnvironmentOptions> =
+        build_proxy_browser_args(proxy_ref).map(|args| {
+            let opts: ICoreWebView2EnvironmentOptions =
+                CoreWebView2EnvironmentOptions::default().into();
+            let _ = unsafe { opts.SetAdditionalBrowserArguments(&HSTRING::from(args.as_str())) };
+            opts
+        });
+    let env_opts_ptr = env_opts
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |o| o.as_raw());
     let session_env = Rc::clone(&session);
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |hr, env: Option<ICoreWebView2Environment>| {
@@ -385,7 +438,7 @@ fn run_popup_sta(
         create_environment(
             PCWSTR::null(),
             PCWSTR(data_dir_h.as_ptr()),
-            std::ptr::null_mut(),
+            env_opts_ptr,
             env_handler.as_raw(),
         )
     };
