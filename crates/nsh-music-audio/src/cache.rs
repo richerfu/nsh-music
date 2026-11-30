@@ -459,6 +459,7 @@ impl AudioCache {
         Ok(cache)
     }
 
+    #[cfg(test)]
     fn client_for_url(&self, url: &Url) -> &Client {
         if is_loopback_url(url) {
             &self.inner.loopback_client

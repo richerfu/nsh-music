@@ -1242,8 +1242,7 @@ pub fn artwork_box(
                     *g
                 });
                 let proxy = store.active_plugin_proxy();
-                if !proxy.is_system()
-                    && (raw.starts_with("http://") || raw.starts_with("https://"))
+                if !proxy.is_system() && (raw.starts_with("http://") || raw.starts_with("https://"))
                 {
                     proxied_uri.set(SharedString::default());
                     store.resolve_proxied_image_uri(

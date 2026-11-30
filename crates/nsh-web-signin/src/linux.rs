@@ -442,7 +442,12 @@ fn open_on_gtk_thread(
         ));
     }
 
-    apply_network_proxy(a, network_session, options.proxy.as_deref(), options.incognito);
+    apply_network_proxy(
+        a,
+        network_session,
+        options.proxy.as_deref(),
+        options.incognito,
+    );
 
     let cookie_manager = unsafe { (a.webkit_network_session_get_cookie_manager)(network_session) };
     let web_view = if options.incognito {

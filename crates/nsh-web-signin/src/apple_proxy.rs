@@ -11,8 +11,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{msg_send, sel};
 
 type NwEndpointCreateHost = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
-type NwProxyConfigCreateHttpConnect =
-    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type NwProxyConfigCreateHttpConnect = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
 type NwProxyConfigCreateSocksV5 = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type NwTlsCreateOptions = unsafe extern "C" fn() -> *mut c_void;
 type NwProxyConfigSetAuth = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
@@ -64,14 +63,9 @@ fn percent_decode(raw: &str) -> String {
 }
 
 /// Applies an optional per-plugin proxy URL to a `WKWebsiteDataStore` on macOS 14+ / iOS 17+.
-pub(crate) fn apply_data_store_proxy(
-    data_store: &AnyObject,
-    proxy: Option<&str>,
-    incognito: bool,
-) {
-    let supports: Bool = unsafe {
-        msg_send![data_store, respondsToSelector: sel!(setProxyConfigurations:)]
-    };
+pub(crate) fn apply_data_store_proxy(data_store: &AnyObject, proxy: Option<&str>, incognito: bool) {
+    let supports: Bool =
+        unsafe { msg_send![data_store, respondsToSelector: sel!(setProxyConfigurations:)] };
     if !supports.as_bool() {
         if proxy.is_some() {
             log::warn!(

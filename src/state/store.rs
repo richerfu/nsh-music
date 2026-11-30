@@ -3860,10 +3860,11 @@ impl AppStore {
             let src_dl = store.source_by_id(&source_id);
             let url = stream.url.clone();
             let stream_headers = stream.headers.clone();
-            let stream_proxy = stream
-                .proxy
-                .clone()
-                .unwrap_or_else(|| store.settings.with_untracked(|s| s.plugin_proxy(&source_id)));
+            let stream_proxy = stream.proxy.clone().unwrap_or_else(|| {
+                store
+                    .settings
+                    .with_untracked(|s| s.plugin_proxy(&source_id))
+            });
             let cached_path = store.audio.with(|a| a.cache().get_cached_path(&url));
             let write_res = blocking(move || -> Result<(), String> {
                 if let Some(cached) = cached_path
@@ -3890,8 +3891,8 @@ impl AppStore {
                     .build()
                     .map_err(|e| e.to_string())?;
                 rt.block_on(async move {
-                    let mut builder = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::limited(5));
+                    let mut builder =
+                        reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5));
                     if stream_proxy.is_direct() {
                         builder = builder.no_proxy();
                     } else if let Some(proxy_url) = stream_proxy.to_proxy_url()? {

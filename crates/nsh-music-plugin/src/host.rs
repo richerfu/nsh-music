@@ -923,21 +923,22 @@ impl HostContext {
 
         let header_resolver = RequestHeadersResolver::new(manifest.request_headers.clone());
 
-        let (proxy_cfg, http_client, no_redirect_client) =
-            match build_host_http_clients(&options.proxy) {
-                Ok((c, nr)) => (options.proxy, c, nr),
-                Err(err) => {
-                    log::warn!(
-                        target: "nsh_music_plugin",
-                        "invalid initial proxy for plugin `{}` ({err}); falling back to system proxy",
-                        manifest.id
-                    );
-                    let fallback = PluginProxyConfig::default();
-                    let (c, nr) = build_host_http_clients(&fallback)
-                        .unwrap_or_else(|_| (reqwest::Client::new(), reqwest::Client::new()));
-                    (fallback, c, nr)
-                }
-            };
+        let (proxy_cfg, http_client, no_redirect_client) = match build_host_http_clients(
+            &options.proxy,
+        ) {
+            Ok((c, nr)) => (options.proxy, c, nr),
+            Err(err) => {
+                log::warn!(
+                    target: "nsh_music_plugin",
+                    "invalid initial proxy for plugin `{}` ({err}); falling back to system proxy",
+                    manifest.id
+                );
+                let fallback = PluginProxyConfig::default();
+                let (c, nr) = build_host_http_clients(&fallback)
+                    .unwrap_or_else(|_| (reqwest::Client::new(), reqwest::Client::new()));
+                (fallback, c, nr)
+            }
+        };
 
         let is_mobile = options.is_mobile_override.unwrap_or_else(detect_is_mobile);
         let platform = options
@@ -991,10 +992,7 @@ impl HostContext {
     }
 
     pub fn proxy_config(&self) -> PluginProxyConfig {
-        self.proxy
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.proxy.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn set_proxy(&self, proxy: PluginProxyConfig) -> Result<(), String> {
@@ -1030,7 +1028,9 @@ impl HostContext {
             }
         } else if let Ok(Some(url)) = proxy.to_proxy_url() {
             for &key in PROXY_ENV_KEYS {
-                opts.env.entry(key.to_owned()).or_insert_with(|| url.clone());
+                opts.env
+                    .entry(key.to_owned())
+                    .or_insert_with(|| url.clone());
             }
             for no_key in ["NO_PROXY", "no_proxy"] {
                 opts.env

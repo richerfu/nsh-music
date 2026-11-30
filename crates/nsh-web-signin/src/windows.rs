@@ -396,8 +396,8 @@ fn run_popup_sta(
             .to_string_lossy()
             .as_ref(),
     );
-    let env_opts: Option<ICoreWebView2EnvironmentOptions> =
-        build_proxy_browser_args(proxy_ref).map(|args| {
+    let env_opts: Option<ICoreWebView2EnvironmentOptions> = build_proxy_browser_args(proxy_ref)
+        .map(|args| {
             let opts: ICoreWebView2EnvironmentOptions =
                 CoreWebView2EnvironmentOptions::default().into();
             let _ = unsafe { opts.SetAdditionalBrowserArguments(&HSTRING::from(args.as_str())) };

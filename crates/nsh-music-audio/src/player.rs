@@ -142,7 +142,7 @@ pub type StateChangeCallback = Arc<dyn Fn(&PlaybackSnapshot) + Send + Sync>;
 enum EngineCommand {
     PlayTrack {
         track: Track,
-        explicit_stream: Option<StreamInfo>,
+        explicit_stream: Option<Box<StreamInfo>>,
     },
     PlayQueue {
         tracks: Vec<Track>,
@@ -656,7 +656,7 @@ impl AudioEngine {
     pub fn play_stream(&self, track: Track, stream: StreamInfo) {
         let _ = self.inner.cmd_tx.send(EngineCommand::PlayTrack {
             track,
-            explicit_stream: Some(stream),
+            explicit_stream: Some(Box::new(stream)),
         });
     }
 
@@ -983,7 +983,7 @@ impl EngineActor {
                 self.snapshot.queue = vec![track];
                 self.snapshot.current_index = Some(0);
                 self.rebuild_shuffle_order(Some(0));
-                self.load_current_track(explicit_stream);
+                self.load_current_track(explicit_stream.map(|s| *s));
             }
             EngineCommand::PlayQueue {
                 tracks,

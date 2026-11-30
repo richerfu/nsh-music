@@ -3559,18 +3559,12 @@ pub fn plugin_config_modal(store: AppStore, plugin_id: String) -> View {
         .child(render_plugin_proxy_section(store, form, plugin_id.clone()));
 
     if defs.is_empty() {
-        container = container.child(
-            view()
-                .w_full()
-                .flex_row()
-                .justify_end()
-                .child(ghost_button(
-                    move || store.t("common.close"),
-                    move || {
-                        store.close_modal();
-                    },
-                )),
-        );
+        container = container.child(view().w_full().flex_row().justify_end().child(ghost_button(
+            move || store.t("common.close"),
+            move || {
+                store.close_modal();
+            },
+        )));
         return container;
     }
 
@@ -3582,7 +3576,9 @@ pub fn plugin_config_modal(store: AppStore, plugin_id: String) -> View {
 fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
     use nsh_music_core::settings::{PluginProxyConfig, PluginProxyMode, PluginProxyProtocol};
 
-    let initial = store.settings.with_untracked(|s| s.plugin_proxy(&plugin_id));
+    let initial = store
+        .settings
+        .with_untracked(|s| s.plugin_proxy(&plugin_id));
     let mode = signal(initial.mode);
     let protocol = signal(initial.protocol);
     let host = signal(initial.host);
@@ -3739,7 +3735,11 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
                 );
 
             let host_port_row = if is_phone {
-                view().w_full().gap_2p5().child(host_field).child(port_field)
+                view()
+                    .w_full()
+                    .gap_2p5()
+                    .child(host_field)
+                    .child(port_field)
             } else {
                 view()
                     .w_full()
@@ -3786,7 +3786,11 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
                 );
 
             let auth_row = if is_phone {
-                view().w_full().gap_2p5().child(user_field).child(pass_field)
+                view()
+                    .w_full()
+                    .gap_2p5()
+                    .child(user_field)
+                    .child(pass_field)
             } else {
                 view()
                     .w_full()
@@ -3826,11 +3830,8 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
                 })
                 .child(
                     text(move || {
-                        test_status.with(|s| {
-                            s.as_ref()
-                                .map(|(_, msg)| msg.clone())
-                                .unwrap_or_default()
-                        })
+                        test_status
+                            .with(|s| s.as_ref().map(|(_, msg)| msg.clone()).unwrap_or_default())
                     })
                     .text_size(px(font_size::CAPTION))
                     .text_color(move || {
