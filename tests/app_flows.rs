@@ -451,7 +451,7 @@ fn start_viewport_with_env(
     config.environment = env;
 
     let mut app = Headless::start(config).expect("headless nsh-music engine starts");
-    app.wait_for("id:nsh-music-root")
+    app.wait_for_within("id:nsh-music-root", Duration::from_secs(15))
         .expect("root container mounts");
     app
 }
@@ -3205,4 +3205,177 @@ fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
             );
         }
     }
+}
+
+#[test]
+fn search_bar_clear_icons_clear_focused_inputs_suggestions_and_results() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let plugin_dir = guard.make_temp_dir("search-clear-plugin");
+    write_fixture_js_plugin(&plugin_dir);
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    // Install & select the JS plugin (supports `suggest` + `search`) so the
+    // floating suggestions popover opens while typing in the sidebar search bar.
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:plugins-btn-github").unwrap();
+    app.press("id:plugins-btn-github").unwrap();
+    app.wait_for("id:install-plugin-input").unwrap();
+    app.type_text("id:install-plugin-input", &plugin_dir.to_string_lossy())
+        .unwrap();
+    app.press("id:install-plugin-submit").unwrap();
+    app.wait_for("id:confirm-plugin-install-btn").unwrap();
+    app.press("id:confirm-plugin-install-btn").unwrap();
+    app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
+        .unwrap();
+
+    // 1. Settings search bar clear icon clears focused `settings-search-input`.
+    app.wait_for("id:settings-search-input").unwrap();
+    app.type_text("id:settings-search-input", "cache").unwrap();
+    app.wait_for("id:settings-search-clear").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:settings-search-input").unwrap(),
+        Some("cache")
+    );
+    app.press("id:settings-search-clear").unwrap();
+    app.wait_for_gone("id:settings-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:settings-search-input").unwrap(),
+        Some("")
+    );
+
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+
+    // Switch active source to Fixture Wave Music.
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("Fixture Wave Music").unwrap();
+    app.press("role:button[/Fixture Wave Music/]").unwrap();
+    app.wait_for("Signal Drift").unwrap();
+
+    // 2. Desktop sidebar search bar: type while focused -> suggestions popover opens ->
+    // clicking `desktop-search-clear` MUST NOT be swallowed by the suggestions overlay
+    // and must clear the input, hide the clear icon, and dismiss suggestions.
+    app.type_text("id:desktop-search-input", "Signal").unwrap();
+    app.wait_for("id:desktop-search-suggestions").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.wait_for("id:desktop-search-clear").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("Signal")
+    );
+    let (_, clear_y, clear_w, clear_h) = node_bounds(&app, "desktop-search-clear").unwrap();
+    let (_, pop_y, _, _) = node_bounds(&app, "desktop-search-suggestions").unwrap();
+    assert!(
+        clear_w >= 18.0 && clear_h >= 18.0 && clear_y + clear_h <= pop_y,
+        "desktop-search-clear ({clear_w:.1}x{clear_h:.1}, bottom={:.1}) must sit cleanly above suggestions ({pop_y:.1})",
+        clear_y + clear_h
+    );
+
+    app.press("id:desktop-search-clear").unwrap();
+    app.wait_for_gone("id:desktop-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("")
+    );
+
+    // 3. Sidebar clear icon also clears active Search page results & synced `search-page-input`.
+    app.type_text("id:desktop-search-input", "Signal").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.press("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:search-page-input").unwrap();
+    app.wait_for("id:search-page-clear").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:“Signal Drift”")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:search-page-input").unwrap(),
+        Some("Signal Drift")
+    );
+
+    app.press("id:desktop-search-clear").unwrap();
+    app.wait_for_gone("id:desktop-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:search-page-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone(
+        "id:desktop-main-viewport >> text:“Signal Drift”",
+        GONE_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("")
+    );
+    assert_eq!(
+        app.screen().input_text("id:search-page-input").unwrap(),
+        Some("")
+    );
+
+    // 4. Desktop Search page input: typing in `search-page-input` must NOT pop open the
+    // sidebar suggestions overlay/scrim over the Search page, and clicking `search-page-clear`
+    // while focused must clear both inputs and results cleanly.
+    app.type_text("id:search-page-input", "Signal").unwrap();
+    app.wait_for("id:search-page-clear").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:“Signal”")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:desktop-search-suggestions")
+            .unwrap(),
+        "typing in Desktop search-page-input must not mount blocking sidebar suggestions scrim"
+    );
+    assert_eq!(
+        app.screen().input_text("id:search-page-input").unwrap(),
+        Some("Signal")
+    );
+
+    app.press("id:search-page-clear").unwrap();
+    app.wait_for_gone("id:search-page-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:desktop-main-viewport >> text:“Signal”", GONE_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:search-page-input").unwrap(),
+        Some("")
+    );
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("")
+    );
+
+    // 5. Phone Search page clear icon clears focused `search-page-input`.
+    drop(app);
+    let mut phone = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    phone.wait_for("id:phone-search-btn").unwrap();
+    phone.press("id:phone-search-btn").unwrap();
+    phone.wait_for("id:search-page-input").unwrap();
+    phone.type_text("id:search-page-input", "Signal").unwrap();
+    phone.wait_for("id:search-page-clear").unwrap();
+    assert_eq!(
+        phone.screen().input_text("id:search-page-input").unwrap(),
+        Some("Signal")
+    );
+    phone.press("id:search-page-clear").unwrap();
+    phone
+        .wait_for_gone("id:search-page-clear", GONE_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        phone.screen().input_text("id:search-page-input").unwrap(),
+        Some("")
+    );
 }

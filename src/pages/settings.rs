@@ -695,14 +695,17 @@ fn settings_search_field(store: AppStore, filter_query: Signal<String>, touch_si
                         .flex_row()
                         .items_center()
                         .flex_shrink_0()
-                        .child(icon_button_sized(
-                            Icon::Close,
-                            if touch_sized { 32.0 } else { 22.0 },
-                            13.0,
-                            theme::muted_fg,
-                            move || store.t("common.close"),
-                            move || filter_query.set(String::new()),
-                        ))
+                        .child(
+                            icon_button_sized(
+                                Icon::Close,
+                                if touch_sized { 32.0 } else { 22.0 },
+                                13.0,
+                                theme::muted_fg,
+                                move || store.t("common.close"),
+                                move || filter_query.set(String::new()),
+                            )
+                            .test_id("settings-search-clear"),
+                        )
                 },
             )
             .otherwise(move || {

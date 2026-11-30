@@ -162,6 +162,9 @@ pub fn desktop_shell(store: AppStore) -> View {
             view()
                 .absolute()
                 .inset_0()
+                // Let clicks in the uncovered sidebar search header pass through
+                // to `desktop-search-input`, `desktop-search-clear`, and `nav-search`.
+                .pointer_events(PointerEvents::BoxNone)
                 // Click-outside dismiss scrim covering navigation below the search box.
                 .child(
                     view()
@@ -1135,7 +1138,7 @@ fn sidebar_search_area(
                         12.0,
                         theme::muted_fg,
                         move || store.t("common.close"),
-                        move || store.update_search_query(String::new()),
+                        move || store.clear_search(),
                     )
                     .test_id("desktop-search-clear")
                 }))

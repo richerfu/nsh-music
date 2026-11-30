@@ -55,10 +55,9 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
             return;
         }
         last_synced.replace(q.clone());
-        store.update_search_query(q.clone());
+        store.update_search_query_opts(q.clone(), !form.is_desktop());
 
         if q.trim().is_empty() {
-            store.search("");
             return;
         }
 
@@ -74,7 +73,13 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
     // External update to `store.search_query` -> mirror into draft cleanly.
     effect(move || {
         let external = store.search_query.get();
-        if !composing.get_untracked() && last_synced.with(|prev| prev != &external) {
+        if (external.is_empty() || !composing.get_untracked())
+            && (last_synced.with(|prev| prev != &external)
+                || draft.with_untracked(|cur| cur != &external))
+        {
+            if external.is_empty() {
+                composing.set(false);
+            }
             last_synced.replace(external.clone());
             draft.set(external);
         }
@@ -137,6 +142,11 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     .element_ref(&input_ref)
                     .value(move || draft.get())
                     .on_change(move |val: &str| draft.set(val.to_owned()))
+                    .on_focus(move || {
+                        if form.is_desktop() {
+                            store.search_suggest_open.set(false);
+                        }
+                    })
                     .placeholder(move || store.t("search.placeholder").to_string())
                     .placeholder_color(|| color(theme::muted_fg()))
                     .caret_color(|| color(theme::primary()))
@@ -183,20 +193,22 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                             .flex_row()
                             .items_center()
                             .flex_shrink_0()
-                            .child(icon_button_sized(
-                                Icon::Close,
-                                if is_phone { 28.0 } else { 26.0 },
-                                if is_phone { 14.0 } else { 13.0 },
-                                theme::muted_fg,
-                                move || store.t("common.close"),
-                                move || {
-                                    composing.set(false);
-                                    last_synced.replace(String::new());
-                                    draft.set(String::new());
-                                    store.update_search_query(String::new());
-                                    store.search("");
-                                },
-                            ))
+                            .child(
+                                icon_button_sized(
+                                    Icon::Close,
+                                    if is_phone { 28.0 } else { 26.0 },
+                                    if is_phone { 14.0 } else { 13.0 },
+                                    theme::muted_fg,
+                                    move || store.t("common.close"),
+                                    move || {
+                                        composing.set(false);
+                                        last_synced.replace(String::new());
+                                        draft.set(String::new());
+                                        store.clear_search();
+                                    },
+                                )
+                                .test_id("search-page-clear"),
+                            )
                     },
                 )
                 .otherwise(move || {
