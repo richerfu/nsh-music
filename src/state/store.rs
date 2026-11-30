@@ -569,6 +569,7 @@ pub struct AppStore {
     pending_remote_quit: Stored<Arc<AtomicBool>>,
     signing_in_source_id: Stored<Option<String>>,
     search_suggest_gen: Stored<u64>,
+    search_gen: Stored<u64>,
     browse_cache: Stored<HashMap<(String, String), Browse>>,
     browse_req_gen: Stored<u64>,
     lyrics_cache: Stored<BoundedCache<(String, String), CachedLyricsValue>>,
@@ -975,6 +976,7 @@ impl AppStore {
             pending_remote_quit: stored(pending_remote_quit),
             signing_in_source_id: stored(None),
             search_suggest_gen: stored(0),
+            search_gen: stored(0),
             browse_cache: stored(HashMap::new()),
             browse_req_gen: stored(0),
             lyrics_cache: stored(BoundedCache::new(LYRICS_MEM_CACHE_MAX)),
@@ -3018,14 +3020,29 @@ impl AppStore {
     // -------------------------------------------------------------------------
 
     pub fn update_search_query(&self, query: String) {
+        self.update_search_query_opts(query, true);
+    }
+
+    pub fn update_search_query_opts(&self, query: String, open_suggestions: bool) {
         self.search_query.set(query.clone());
         let next_gen = self.search_suggest_gen.with(|g| {
-            *g += 1;
+            *g = g.wrapping_add(1);
             *g
         });
 
         let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() || !self.active_can("suggest") {
+        if trimmed.is_empty() {
+            self.search_gen.with(|g| *g = g.wrapping_add(1));
+            batch(|| {
+                self.search_suggestions.set(Vec::new());
+                self.search_suggest_open.set(false);
+                self.search_results.set(SearchResult::default());
+                self.search_loading.set(false);
+                self.search_loading_more.set(false);
+            });
+            return;
+        }
+        if !open_suggestions || !self.active_can("suggest") {
             batch(|| {
                 self.search_suggestions.set(Vec::new());
                 self.search_suggest_open.set(false);
@@ -3056,17 +3073,39 @@ impl AppStore {
         });
     }
 
+    /// Clears the active search query, suggestions popover, loading flags, and
+    /// results, invalidating any in-flight search or suggestion requests.
+    pub fn clear_search(&self) {
+        self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
+        self.search_gen.with(|g| *g = g.wrapping_add(1));
+        batch(|| {
+            self.search_query.set(String::new());
+            self.search_suggestions.set(Vec::new());
+            self.search_suggest_open.set(false);
+            self.search_results.set(SearchResult::default());
+            self.search_loading.set(false);
+            self.search_loading_more.set(false);
+        });
+    }
+
     pub fn search(&self, query: &str) {
         let trimmed = query.trim().to_owned();
         self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
+        let req_gen = self.search_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
         batch(|| {
             self.search_query.set(trimmed.clone());
             self.search_suggest_open.set(false);
             self.search_loading_more.set(false);
         });
         if trimmed.is_empty() {
-            self.search_results.set(SearchResult::default());
-            self.search_loading.set(false);
+            batch(|| {
+                self.search_suggestions.set(Vec::new());
+                self.search_results.set(SearchResult::default());
+                self.search_loading.set(false);
+            });
             return;
         }
 
@@ -3084,7 +3123,9 @@ impl AppStore {
         let store = *self;
         self.spawn_app(async move {
             let res = blocking(move || src.search(&trimmed, kind, 0)).await;
-            if store.active_source_id.get_untracked() != source_id {
+            if store.active_source_id.get_untracked() != source_id
+                || store.search_gen.with(|g| *g != req_gen)
+            {
                 return;
             }
             store.search_loading.set(false);
@@ -5613,6 +5654,7 @@ impl AppStore {
             pending_remote_quit: stored(pending_remote_quit),
             signing_in_source_id: stored(None),
             search_suggest_gen: stored(0),
+            search_gen: stored(0),
             browse_cache: stored(HashMap::new()),
             browse_req_gen: stored(0),
             lyrics_cache: stored(BoundedCache::new(LYRICS_MEM_CACHE_MAX)),
