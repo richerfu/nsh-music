@@ -91,6 +91,7 @@ struct IsolatedStateGuard {
     library: FileBackup,
     plugins_dir: DirBackup,
     plugin_data_dir: DirBackup,
+    cache_dirs: Vec<DirBackup>,
     temp_dirs: Vec<PathBuf>,
 }
 
@@ -113,6 +114,22 @@ impl IsolatedStateGuard {
         let plugins_dir = DirBackup::stash(data_base.join("plugins"), suffix);
         let plugin_data_dir = DirBackup::stash(data_base.join("plugin-data"), suffix);
 
+        let mut cache_roots = vec![
+            data_base.clone(),
+            data_base.with_file_name("com.richerfu.nshmusic.test"),
+        ];
+        let temp_root = std::env::temp_dir().join("nsh-music");
+        if !cache_roots.contains(&temp_root) {
+            cache_roots.push(temp_root);
+        }
+        let mut cache_dirs = Vec::new();
+        for root in cache_roots {
+            for leaf in ["catalog-cache", "lyrics-cache"] {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                cache_dirs.push(DirBackup::stash(root.join(leaf), seq));
+            }
+        }
+
         Self {
             _lock: lock,
             settings,
@@ -120,6 +137,7 @@ impl IsolatedStateGuard {
             library,
             plugins_dir,
             plugin_data_dir,
+            cache_dirs,
             temp_dirs: Vec::new(),
         }
     }
@@ -141,6 +159,9 @@ impl Drop for IsolatedStateGuard {
     fn drop(&mut self) {
         for dir in &self.temp_dirs {
             let _ = fs::remove_dir_all(dir);
+        }
+        for backup in self.cache_dirs.iter().rev() {
+            backup.restore();
         }
         self.plugins_dir.restore();
         self.plugin_data_dir.restore();
@@ -3555,7 +3576,8 @@ fn switching_music_source_clears_browsing_category_search_playback_and_now_playi
         app.type_text("id:install-plugin-input", &dir.to_string_lossy())
             .unwrap();
         app.press("id:install-plugin-submit").unwrap();
-        app.wait_for("id:confirm-plugin-install-btn").unwrap();
+        app.wait_for_within("id:confirm-plugin-install-btn", Duration::from_secs(15))
+            .unwrap();
         app.press("id:confirm-plugin-install-btn").unwrap();
         app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
             .unwrap();

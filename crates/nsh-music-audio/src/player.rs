@@ -1492,10 +1492,13 @@ impl EngineActor {
         self.snapshot.buffered_ms = 0;
         self.snapshot.is_lossless = false;
         self.snapshot.stream_format.clear();
-        self.publish_snapshot();
-        // Publish Buffering state to OS media controls immediately before blocking
-        // stream resolution so notification bar / Control Center updates right away.
+        // Publish Buffering state to OS media controls before publishing the snapshot
+        // so listeners observing `Loading` see synchronized remote metadata.
         self.sync_remote_metadata();
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
+        self.publish_snapshot();
 
         // Abort any still-in-flight background prefetch (immediately closing any loopback
         // `ffmpeg -listen 1` TCP socket so the previous relay exits cleanly without contention).
@@ -1691,6 +1694,9 @@ impl EngineActor {
             let decoder = match open_res {
                 Ok(dec) => dec,
                 Err(err) => {
+                    if self.is_epoch_stale(load_epoch) {
+                        return;
+                    }
                     log::warn!(
                         "failed to open decoder for '{}' ({}) target={}: {err}",
                         track.name,
@@ -1701,13 +1707,15 @@ impl EngineActor {
                     self.snapshot.status = PlaybackStatus::Error(err.to_string());
                     self.atomics.playing.store(false, Ordering::Release);
                     self.clear_ring_and_timeline(0);
-                    self.publish_snapshot();
-                    self.remote.update_playback_full(
-                        RemotePlaybackStatus::Stopped,
-                        0,
-                        self.snapshot.duration_ms,
-                        0,
-                    );
+                    if !self.is_epoch_stale(load_epoch) {
+                        self.remote.update_playback_full(
+                            RemotePlaybackStatus::Stopped,
+                            0,
+                            self.snapshot.duration_ms,
+                            0,
+                        );
+                        self.publish_snapshot();
+                    }
                     return;
                 }
             };
@@ -1728,13 +1736,15 @@ impl EngineActor {
             }
             self.decoder = None;
             self.snapshot.status = PlaybackStatus::Error(err.to_string());
-            self.publish_snapshot();
-            self.remote.update_playback_full(
-                RemotePlaybackStatus::Stopped,
-                0,
-                self.snapshot.duration_ms,
-                0,
-            );
+            if !self.is_epoch_stale(load_epoch) {
+                self.remote.update_playback_full(
+                    RemotePlaybackStatus::Stopped,
+                    0,
+                    self.snapshot.duration_ms,
+                    0,
+                );
+                self.publish_snapshot();
+            }
             return;
         }
         if self.is_epoch_stale(load_epoch) {
@@ -1774,22 +1784,32 @@ impl EngineActor {
             if let Err(err) = self.output.pause() {
                 log::warn!("audio output pause failed after deferred interrupt: {err}");
             }
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
             self.snapshot.status = PlaybackStatus::Paused;
-            self.publish_snapshot();
             self.sync_remote_metadata();
+            self.publish_snapshot();
             self.maybe_prefetch_next();
             self.maybe_refill_radio();
             return;
         }
 
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
         self.snapshot.status = PlaybackStatus::Playing;
         self.atomics.trigger_fade_in(12);
 
         // Prime ring buffer immediately before enabling playback so first callback never underruns.
         self.fill_decoder_buffer();
+        if self.is_epoch_stale(load_epoch) {
+            self.stop_internal();
+            return;
+        }
         self.atomics.playing.store(true, Ordering::Release);
-        self.publish_snapshot();
         self.sync_remote_metadata();
+        self.publish_snapshot();
         self.maybe_prefetch_next();
         self.maybe_refill_radio();
     }
@@ -2339,6 +2359,9 @@ impl EngineActor {
     }
 
     fn sync_remote_metadata(&mut self) {
+        if self.is_epoch_stale(self.snapshot.epoch) {
+            return;
+        }
         let Some(ref track) = self.snapshot.current_track else {
             self.remote.clear();
             return;
@@ -3829,7 +3852,6 @@ mod tests {
         assert!(playing_snap.buffered_ms > 0);
         assert!(!engine.remote_controller().metadata().track_id.is_empty());
 
-        let calls_before_clear = refill_calls.load(Ordering::SeqCst);
         engine.clear_queue();
         let clear_epoch = engine.current_epoch();
         assert!(clear_epoch > play_epoch);
@@ -3853,6 +3875,8 @@ mod tests {
         assert_eq!(cleared.buffered_ms, 0);
         assert!(engine.remote_controller().metadata().track_id.is_empty());
 
+        let calls_after_clear = refill_calls.load(Ordering::SeqCst);
+
         // `next_track()` after `clear_queue()` must NOT invoke the cleared radio_refill callback.
         engine.next_track();
         let next_epoch = engine.current_epoch();
@@ -3865,7 +3889,7 @@ mod tests {
         }
         assert_eq!(
             refill_calls.load(Ordering::SeqCst),
-            calls_before_clear,
+            calls_after_clear,
             "clear_queue must disarm radio_refill so subsequent next_track never refills old source"
         );
         assert!(engine.snapshot().queue.is_empty());

@@ -6832,6 +6832,7 @@ mod tests {
         });
 
         store.select_source("youtube-music");
+        let switch_epoch = store.audio.with(|a| a.current_epoch());
 
         // Immediate poll must NOT resurrect stale old-source playback while ClearQueue settles.
         store.sync_from_audio_engine();
@@ -6878,6 +6879,20 @@ mod tests {
             store.now_playing_panel.get_untracked(),
             store.preferred_lyrics_panel()
         );
+        assert!(
+            store
+                .audio
+                .with(|a| a.remote_controller().metadata().track_id.is_empty())
+        );
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < settle_deadline {
+            if store.audio.with(|a| a.snapshot().epoch) == switch_epoch {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        store.sync_from_audio_engine();
+        assert!(!store.is_playing.get_untracked());
         assert!(
             store
                 .audio
