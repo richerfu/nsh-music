@@ -148,6 +148,20 @@ impl IntoElement for MediaCard {
         .pointer_events(PointerEvents::None)
         .child(icon(Icon::Disc, 36.0, colors::NP_MUTED).opacity(0.55));
 
+        let resolved_img_sig: Option<Signal<SharedString>> = if has_img
+            && (image_url.starts_with("http://") || image_url.starts_with("https://"))
+            && let Some(store) = use_context::<crate::state::AppStore>()
+            && !store.active_plugin_proxy().is_system()
+        {
+            let sig = signal(SharedString::default());
+            store.resolve_proxied_image_uri(&image_url, &seed, 240, move |uri| {
+                sig.set(uri);
+            });
+            Some(sig)
+        } else {
+            None
+        };
+
         let clip_frame = view()
             .absolute()
             .inset_0()
@@ -156,6 +170,7 @@ impl IntoElement for MediaCard {
             .overflow_hidden()
             .child(fallback)
             .children(has_img.then(|| {
+                let direct_url = image_url;
                 view()
                     .absolute()
                     .inset_0()
@@ -163,14 +178,28 @@ impl IntoElement for MediaCard {
                     .transition_transform()
                     .duration(move || motion::transition_ms(220.0))
                     .group_hover(|s| if reduce_motion() { s } else { s.scale(1.04) })
-                    .child(
-                        image(image_url)
+                    .child(if let Some(sig) = resolved_img_sig {
+                        when(
+                            move || sig.with(|u| !u.is_empty()),
+                            move || {
+                                image(move || sig.get())
+                                    .object_fit(ResizeMode::Cover)
+                                    .size_full()
+                                    .rounded(cover_radius)
+                                    .transition_opacity()
+                                    .duration(move || motion::transition_ms(200.0))
+                            },
+                        )
+                        .into_element()
+                    } else {
+                        image(direct_url)
                             .object_fit(ResizeMode::Cover)
                             .size_full()
                             .rounded(cover_radius)
                             .transition_opacity()
-                            .duration(move || motion::transition_ms(200.0)),
-                    )
+                            .duration(move || motion::transition_ms(200.0))
+                            .into_element()
+                    })
             }))
             .child(
                 view()

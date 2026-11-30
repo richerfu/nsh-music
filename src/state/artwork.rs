@@ -60,6 +60,7 @@ pub struct ResolvedArtwork {
 pub struct ArtworkLoader {
     cache_dir: PathBuf,
     client: reqwest::Client,
+    proxy_clients: Arc<RwLock<HashMap<String, reqwest::Client>>>,
     mem: Arc<RwLock<HashMap<String, ResolvedArtwork>>>,
 }
 
@@ -75,8 +76,47 @@ impl ArtworkLoader {
         Self {
             cache_dir,
             client,
+            proxy_clients: Arc::new(RwLock::new(HashMap::new())),
             mem: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn client_for_proxy(
+        &self,
+        proxy: Option<&nsh_music_core::settings::PluginProxyConfig>,
+    ) -> reqwest::Client {
+        let Some(cfg) = proxy.filter(|p| !p.is_system()) else {
+            return self.client.clone();
+        };
+        let key = cfg.cache_key();
+        if let Ok(guard) = self.proxy_clients.read()
+            && let Some(c) = guard.get(&key)
+        {
+            return c.clone();
+        }
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(8));
+        if cfg.is_direct() {
+            builder = builder.no_proxy();
+        } else if let Ok(Some(url)) = cfg.to_proxy_url()
+            && let Ok(p) = reqwest::Proxy::all(&url)
+        {
+            let p = p.no_proxy(reqwest::NoProxy::from_string(
+                nsh_music_core::settings::LOOPBACK_NO_PROXY,
+            ));
+            builder = builder.no_proxy().proxy(p);
+        } else {
+            return self.client.clone();
+        }
+        let built = builder.build().unwrap_or_else(|_| self.client.clone());
+        if let Ok(mut guard) = self.proxy_clients.write() {
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.insert(key, built.clone());
+        }
+        built
     }
 
     /// Creates an [`ArtworkLoader`] in the platform's default cache/data path.
@@ -158,6 +198,19 @@ impl ArtworkLoader {
         seed: &str,
         headers: &[(String, String)],
     ) -> ResolvedArtwork {
+        self.load_with_proxy(raw_url, size_px, seed, headers, None)
+            .await
+    }
+
+    /// Same as [`Self::load`], routing remote image downloads through `proxy` when configured.
+    pub async fn load_with_proxy(
+        &self,
+        raw_url: &str,
+        size_px: u32,
+        seed: &str,
+        headers: &[(String, String)],
+        proxy: Option<&nsh_music_core::settings::PluginProxyConfig>,
+    ) -> ResolvedArtwork {
         let expanded = Self::resolve_template(raw_url.trim(), size_px);
         let cache_id = cache_key(if expanded.is_empty() { seed } else { &expanded }, size_px);
 
@@ -180,7 +233,7 @@ impl ArtworkLoader {
             return res;
         }
 
-        // Remote HTTP(S) image with plugin requestHeaders
+        // Remote HTTP(S) image with plugin requestHeaders & optional plugin proxy
         if expanded.starts_with("http://") || expanded.starts_with("https://") {
             if let Some(existing) = self.find_cached_file(&cache_id) {
                 let accent = self.read_accent_sidecar(&cache_id).unwrap_or_else(|| {
@@ -196,7 +249,10 @@ impl ArtworkLoader {
                 return res;
             }
 
-            if let Ok(resolved) = self.fetch_and_cache(&expanded, &cache_id, headers).await {
+            if let Ok(resolved) = self
+                .fetch_and_cache(&expanded, &cache_id, headers, proxy)
+                .await
+            {
                 self.remember(cache_id, resolved.clone());
                 return resolved;
             }
@@ -234,8 +290,10 @@ impl ArtworkLoader {
         url: &str,
         cache_id: &str,
         headers: &[(String, String)],
+        proxy: Option<&nsh_music_core::settings::PluginProxyConfig>,
     ) -> Result<ResolvedArtwork, String> {
-        let mut req = self.client.get(url);
+        let client = self.client_for_proxy(proxy);
+        let mut req = client.get(url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
