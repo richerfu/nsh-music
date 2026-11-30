@@ -4,16 +4,9 @@ name: Release
 # - macOS (arm64): drag-to-Applications .dmg + .app.tar.gz
 # - Windows (x86_64, arm64): Inno Setup -setup.exe + portable .zip
 # - Linux (x86_64, arm64): .AppImage + .tar.gz
+# - iOS (arm64): unsigned .ipa for free sideloading (SideStore / AltStore / Sideloadly / TrollStore)
 # - Android: arm64-v8a .apk + universal (arm64-v8a + x86_64) .apk
 # - HarmonyOS (arm64): .hap built via `nsh-platform-harmonyos` 0.7.0 + `ohpm-rs` + `@ohos-rs/arkdown`
-#
-# Note on omitted platform:
-# - iOS is intentionally omitted: `nsh package --target ios` requires BOTH an
-#   Apple Developer code-signing identity (`--sign`, `.p12`) AND a provisioning
-#   profile (`--profile`, `.mobileprovision`) to produce an `.ipa` (without
-#   them it emits only an unsigned `.app`), and iOS `installd` strictly rejects
-#   unsigned `.ipa` installation on non-jailbroken devices without paid Apple
-#   Developer Ad-Hoc (per-UDID), Enterprise, or TestFlight/App Store signing.
 
 on:
   push:
@@ -32,6 +25,7 @@ on:
           - windows-arm64
           - linux-x86_64
           - linux-arm64
+          - ios
           - android
           - harmonyos
       tag:
@@ -104,6 +98,7 @@ jobs:
               {"target": "windows-arm64", "os": "windows-11-arm", "platform": "windows", "arch": "arm64"},
               {"target": "linux-x86_64", "os": "ubuntu-24.04", "platform": "linux", "arch": "x86_64", "appimage_arch": "x86_64"},
               {"target": "linux-arm64", "os": "ubuntu-24.04-arm", "platform": "linux", "arch": "arm64", "appimage_arch": "aarch64"},
+              {"target": "ios", "os": "macos-15", "platform": "ios", "arch": "arm64"},
               {"target": "android", "os": "ubuntu-24.04", "platform": "android", "arch": "multi"},
               {"target": "harmonyos", "os": "ubuntu-24.04", "platform": "harmonyos", "arch": "arm64"},
           ]
@@ -380,6 +375,92 @@ jobs:
           ls -lh release-assets/
 
       # -----------------------------------------------------------------------
+      # iOS packaging (arm64 -> unsigned .ipa for free sideloading)
+      # -----------------------------------------------------------------------
+      - name: Setup iOS Rust target & verify Xcode iPhoneOS SDK
+        if: matrix.platform == 'ios'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+          # Warm up CoreSimulator/simdiskimaged so Xcode 16+ `actool` resolves
+          # an iOS runtime cleanly on macos-15 runners (avoids the lazy-mount
+          # race where `actool` fails with "No available simulator runtimes").
+          has_ios_runtime() {
+            xcrun simctl list runtimes 2>/dev/null | grep -i "iOS" | grep -viq "unavailable"
+          }
+          xcrun simctl list runtimes || true
+          if ! has_ios_runtime; then
+            echo "Waiting briefly for CoreSimulator runtimes to finish mounting..."
+            sleep 5
+            xcrun simctl list runtimes || true
+          fi
+          if ! has_ios_runtime; then
+            echo "Downloading iOS simulator platform required by Xcode actool..."
+            xcodebuild -downloadPlatform iOS
+            xcrun simctl list runtimes || true
+          fi
+
+      - name: Package iOS unsigned IPA (${{ matrix.arch }})
+        if: matrix.platform == 'ios'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # Without --sign / --profile, `nsh package --target ios` compiles the
+          # release aarch64-apple-ios device binary, Info.plist, and Assets.car
+          # into an unsigned `.app` bundle with zero Apple Developer secrets.
+          nsh package --target ios --app-version "${VERSION}" -o .nsh/out -v
+
+          APP_PATH=".nsh/out/NSH Music.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+
+          # Verify Info.plist & Mach-O device binary (arm64 + PLATFORM_IOS, not simulator)
+          plutil -lint "$APP_PATH/Info.plist"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          echo "Verified bundle: id=${BUNDLE_ID} version=${BUNDLE_VER} executable=${EXEC_NAME}"
+          test -x "$APP_PATH/$EXEC_NAME"
+          file "$APP_PATH/$EXEC_NAME"
+          lipo -info "$APP_PATH/$EXEC_NAME" | grep -q "arm64"
+          OTOOL_OUT="$(otool -l "$APP_PATH/$EXEC_NAME")"
+          echo "$OTOOL_OUT" | grep -A6 -E "LC_BUILD_VERSION|LC_VERSION_MIN" || true
+          if ! grep -Eq "platform (2|IOS)($|[[:space:]])" <<< "$OTOOL_OUT"; then
+            echo "::error::Expected iOS device Mach-O (PLATFORM_IOS / platform 2), got non-device binary"
+            exit 1
+          fi
+
+          # Reclaim multi-GB runner build target before IPA staging
+          rm -rf .nsh/rust/target target/aarch64-apple-ios target/debug
+
+          # Pack standard `Payload/NSH Music.app` unsigned .ipa (zero __MACOSX forks)
+          STAGING="$RUNNER_TEMP/ipa-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP_PATH" "$STAGING/Payload/NSH Music.app"
+
+          IPA_OUT="release-assets/NSH-Music-v${VERSION}-ios-${{ matrix.arch }}-unsigned.ipa"
+          rm -f "$IPA_OUT"
+          ditto -c -k --norsrc --keepParent "$STAGING/Payload" "$IPA_OUT"
+          rm -rf "$STAGING"
+
+          test -s "$IPA_OUT"
+          IPA_LISTING="$(unzip -l "$IPA_OUT")"
+          echo "$IPA_LISTING"
+          grep -Fq "Payload/NSH Music.app/Info.plist" <<< "$IPA_LISTING"
+          grep -Fq "Payload/NSH Music.app/${EXEC_NAME}" <<< "$IPA_LISTING"
+          ls -lh release-assets/
+
+      # -----------------------------------------------------------------------
       # Android packaging (arm64-v8a .apk + arm64-v8a,x86_64 universal .apk)
       # -----------------------------------------------------------------------
       - name: Install host libraries for Android packaging
@@ -590,11 +671,57 @@ jobs:
           rm -rf "$PROJ_DIR"
           nsh package --target harmonyos --runtime-os harmonyos --arch arm64 --no-hap -o "$PROJ_DIR" -v
 
-          # 1b. Stage full-bleed opaque app icon (`nsh-platform-harmonyos 0.7.0` only reads
-          # string `nsh.json` `"icon"`, so per-platform object `"icon"` falls back to template SVG).
+          # 1b. Stage HarmonyOS NEXT / PC (`2in1`) layered icon (`layered_image.json` +
+          # 1024x1024 background/foreground in `AppScope/resources/base/media/` ONLY so
+          # `restool` emits zero duplicate-resource warnings and HarmonyOS PC never wraps
+          # a single-layer icon in a white legacy backing plate), keeping `app_icon.png`
+          # for `startWindowIcon`.
+          MEDIA_DIR="$PROJ_DIR/AppScope/resources/base/media"
           grep -q '"\$media:app_icon"' "$PROJ_DIR/AppScope/app.json5"
-          cp assets/app-icon.png "$PROJ_DIR/AppScope/resources/base/media/app_icon.png"
-          rm -f "$PROJ_DIR/AppScope/resources/base/media/app_icon.svg"
+          cp assets/app-icon.png "$MEDIA_DIR/app_icon.png"
+          cp assets/app-icon-android-background.png "$MEDIA_DIR/app_icon_background.png"
+          cp assets/app-icon-android-foreground.png "$MEDIA_DIR/app_icon_foreground.png"
+          rm -f "$MEDIA_DIR/app_icon.svg"
+          python3 - "$PROJ_DIR" <<'PY'
+          import json, pathlib, sys
+
+          proj = pathlib.Path(sys.argv[1])
+          media = proj / "AppScope/resources/base/media"
+          (media / "layered_image.json").write_text(
+              json.dumps(
+                  {
+                      "layered-image": {
+                          "background": "$media:app_icon_background",
+                          "foreground": "$media:app_icon_foreground",
+                      }
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+
+          app_json_path = proj / "AppScope/app.json5"
+          app_cfg = json.loads(app_json_path.read_text(encoding="utf-8"))
+          app_cfg["app"]["icon"] = "$media:layered_image"
+          app_json_path.write_text(json.dumps(app_cfg, indent=2) + "\n", encoding="utf-8")
+
+          mod_json_path = proj / "entry/src/main/module.json5"
+          mod_cfg = json.loads(mod_json_path.read_text(encoding="utf-8"))
+          abilities = mod_cfg["module"].get("abilities", [])
+          assert abilities, "expected at least one ability in module.json5"
+          for ability in abilities:
+              ability["icon"] = "$media:layered_image"
+              assert ability.get("startWindowIcon") == "$media:app_icon", (
+                  f"unexpected startWindowIcon in {ability.get('name')}: {ability.get('startWindowIcon')}"
+              )
+          mod_json_path.write_text(json.dumps(mod_cfg, indent=2) + "\n", encoding="utf-8")
+          PY
+          grep -q '"icon": *"\$media:layered_image"' "$PROJ_DIR/AppScope/app.json5"
+          grep -q '"icon": *"\$media:layered_image"' "$PROJ_DIR/entry/src/main/module.json5"
+          grep -q '"startWindowIcon": *"\$media:app_icon"' "$PROJ_DIR/entry/src/main/module.json5"
+          test -f "$MEDIA_DIR/layered_image.json"
+          test ! -e "$MEDIA_DIR/app_icon.svg"
 
           # 2. Install OHPM workspace/module dependencies via ohpm-rs
           (cd "$PROJ_DIR" && ohpm-rs install --all)
@@ -663,3 +790,9 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*
+          body: |
+            ### Platform Install Notes
+
+            - **iOS (`NSH-Music-v${{ needs.plan.outputs.version }}-ios-arm64-unsigned.ipa`)**: Unsigned build requiring zero Apple Developer secrets. Install for free using **[SideStore](https://sidestore.io/)**, **[AltStore](https://altstore.io/)**, **[Sideloadly](https://sideloadly.io/)**, or **[TrollStore](https://github.com/opa334/TrollStore)** (free Apple ID signing refreshes every 7 days via SideStore / AltStore / Sideloadly; TrollStore installs permanently on compatible iOS versions).
+            - **HarmonyOS (`NSH-Music-v${{ needs.plan.outputs.version }}-harmonyos-arm64.hap`)**: Unsigned `.hap` — sign locally with DevEco Studio to install on real HarmonyOS devices.
+            - **Integrity**: Verify downloads against `SHA256SUMS.txt`.
