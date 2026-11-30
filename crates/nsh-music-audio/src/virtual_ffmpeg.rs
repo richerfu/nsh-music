@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use nsh_music_core::settings::PluginProxyConfig;
 use reqwest::Method;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -11,8 +12,9 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::cache::{
-    MAX_REDIRECTS, RedirectedResponse, build_loopback_no_redirect_client, build_no_redirect_client,
-    io_runtime_handle, is_loopback_url, send_with_preserved_headers,
+    MAX_REDIRECTS, RedirectedResponse, build_loopback_no_redirect_client,
+    build_no_redirect_client_with_proxy, io_runtime_handle, is_loopback_url,
+    send_with_preserved_headers,
 };
 use crate::{AudioError, AudioResult};
 
@@ -478,6 +480,14 @@ impl VirtualFfmpegShim {
 
     /// Executes an intercepted `ffmpeg` invocation in-process and returns a [`VirtualProcessHandle`].
     pub fn spawn(args: &[String]) -> AudioResult<VirtualProcessHandle> {
+        Self::spawn_with_proxy(args, None)
+    }
+
+    /// Executes an intercepted `ffmpeg` invocation in-process using an optional per-plugin proxy.
+    pub fn spawn_with_proxy(
+        args: &[String],
+        proxy: Option<PluginProxyConfig>,
+    ) -> AudioResult<VirtualProcessHandle> {
         match Self::parse_args(args) {
             FfmpegInvocation::ProbeVersion => Ok(VirtualProcessHandle::completed(
                 format!(
@@ -523,13 +533,13 @@ impl VirtualFfmpegShim {
                 String::new(),
                 0,
             )),
-            FfmpegInvocation::HttpRelay(spec) => spawn_http_relay(spec),
+            FfmpegInvocation::HttpRelay(spec) => spawn_http_relay_with_proxy(spec, proxy),
             FfmpegInvocation::StdoutPipe {
                 input_url,
                 headers,
                 format,
                 reconnect,
-            } => spawn_stdout_pipe(input_url, headers, format, reconnect),
+            } => spawn_stdout_pipe(input_url, headers, format, reconnect, proxy),
             FfmpegInvocation::Unsupported { args } => Ok(VirtualProcessHandle::completed(
                 String::new(),
                 format!(
@@ -796,7 +806,10 @@ async fn open_and_classify_initial_upstream(
     })
 }
 
-fn spawn_http_relay(spec: HttpRelaySpec) -> AudioResult<VirtualProcessHandle> {
+fn spawn_http_relay_with_proxy(
+    spec: HttpRelaySpec,
+    proxy: Option<PluginProxyConfig>,
+) -> AudioResult<VirtualProcessHandle> {
     // Perform eager upstream preflight for real remote upstreams so HTTP 403/4xx/HTML/0-byte
     // responses exit with code 1 WITHOUT emitting `Input #0` (allowing plugins like
     // `youtube-music` to fall back to `throughYtdlp(id)`). Keep loopback upstreams lazy so
@@ -805,7 +818,7 @@ fn spawn_http_relay(spec: HttpRelaySpec) -> AudioResult<VirtualProcessHandle> {
         .ok()
         .as_ref()
         .is_some_and(is_loopback_url);
-    spawn_http_relay_inner(spec, eager_preflight)
+    spawn_http_relay_with_timeout_and_proxy(spec, eager_preflight, EAGER_PREFLIGHT_TIMEOUT, proxy)
 }
 
 const EAGER_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -873,17 +886,28 @@ async fn write_all_or_killed(socket: &mut TcpStream, bytes: &[u8], kill_notify: 
     }
 }
 
+#[cfg(test)]
 fn spawn_http_relay_inner(
     spec: HttpRelaySpec,
     eager_preflight: bool,
 ) -> AudioResult<VirtualProcessHandle> {
-    spawn_http_relay_with_timeout(spec, eager_preflight, EAGER_PREFLIGHT_TIMEOUT)
+    spawn_http_relay_with_timeout_and_proxy(spec, eager_preflight, EAGER_PREFLIGHT_TIMEOUT, None)
 }
 
+#[cfg(test)]
 fn spawn_http_relay_with_timeout(
     spec: HttpRelaySpec,
     eager_preflight: bool,
     preflight_timeout: Duration,
+) -> AudioResult<VirtualProcessHandle> {
+    spawn_http_relay_with_timeout_and_proxy(spec, eager_preflight, preflight_timeout, None)
+}
+
+fn spawn_http_relay_with_timeout_and_proxy(
+    spec: HttpRelaySpec,
+    eager_preflight: bool,
+    preflight_timeout: Duration,
+    proxy: Option<PluginProxyConfig>,
 ) -> AudioResult<VirtualProcessHandle> {
     let bind_addr = format!("{}:{}", spec.listen_host, spec.listen_port);
     let rt = io_runtime_handle();
@@ -1002,7 +1026,7 @@ fn spawn_http_relay_with_timeout(
         let client_res = if upstream_is_loopback {
             build_loopback_no_redirect_client(Duration::from_secs(15))
         } else {
-            build_no_redirect_client(Duration::from_secs(15))
+            build_no_redirect_client_with_proxy(Duration::from_secs(15), proxy.as_ref())
         };
         let client = match client_res {
             Ok(c) => c,
@@ -2383,6 +2407,7 @@ fn spawn_stdout_pipe(
     headers: Vec<(String, String)>,
     format: Option<String>,
     _reconnect: bool,
+    proxy: Option<PluginProxyConfig>,
 ) -> AudioResult<VirtualProcessHandle> {
     let fmt = format.unwrap_or_else(|| "audio".to_owned());
     let initial_stderr = format!("Input #0, {fmt}, from '{input_url}':\n  Stream #0:0: Audio\n");
@@ -2391,7 +2416,16 @@ fn spawn_stdout_pipe(
     let kill_notify = Arc::clone(&handle.inner.kill_notify);
 
     io_runtime_handle().spawn(async move {
-        let client = match build_no_redirect_client(Duration::from_secs(15)) {
+        let upstream_is_loopback = Url::parse(&input_url)
+            .ok()
+            .as_ref()
+            .is_some_and(is_loopback_url);
+        let client_res = if upstream_is_loopback {
+            build_loopback_no_redirect_client(Duration::from_secs(15))
+        } else {
+            build_no_redirect_client_with_proxy(Duration::from_secs(15), proxy.as_ref())
+        };
+        let client = match client_res {
             Ok(c) => c,
             Err(err) => {
                 task_handle.append_stderr(&format!("HTTP client error: {err}\n"));

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use nsh_music_audio::virtual_ffmpeg::VirtualProcessHandle;
 use nsh_music_core::model::SignInPrompt;
+use nsh_music_core::settings::{LOOPBACK_NO_PROXY, PROXY_ENV_KEYS, PluginProxyConfig};
 use nsh_music_core::source::SignInPromptCallback;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::{
@@ -76,6 +77,9 @@ pub struct WebSignInRequest {
     pub match_url: Option<String>,
     pub allow_manual_cookie: bool,
     pub timeout_ms: u64,
+    /// Optional per-plugin proxy URL (`http://`, `https://`, `socks5://`, or `direct://`)
+    /// populated by `HostContext` before invoking the native WebView handler.
+    pub proxy: Option<String>,
 }
 
 /// Outcome returned from the native UI WebView / manual cookie sign-in dialog to JS.
@@ -107,6 +111,7 @@ pub struct HostRuntimeOptions {
     pub is_mobile_override: Option<bool>,
     pub platform_override: Option<String>,
     pub mobile_virtual_compat: bool,
+    pub proxy: PluginProxyConfig,
     pub sign_in_prompt: Option<SignInPromptCallback>,
     pub web_sign_in_handler: Option<WebSignInHandler>,
     pub open_url_handler: Option<OpenUrlHandler>,
@@ -119,6 +124,7 @@ impl Default for HostRuntimeOptions {
             is_mobile_override: None,
             platform_override: None,
             mobile_virtual_compat: true,
+            proxy: PluginProxyConfig::default(),
             sign_in_prompt: None,
             web_sign_in_handler: None,
             open_url_handler: None,
@@ -133,6 +139,7 @@ impl std::fmt::Debug for HostRuntimeOptions {
             .field("is_mobile_override", &self.is_mobile_override)
             .field("platform_override", &self.platform_override)
             .field("mobile_virtual_compat", &self.mobile_virtual_compat)
+            .field("proxy", &self.proxy.redacted_display())
             .field("has_sign_in_prompt", &self.sign_in_prompt.is_some())
             .field(
                 "has_web_sign_in_handler",
@@ -186,6 +193,9 @@ impl ExternalProcessHandle {
             .stderr(Stdio::piped());
         if let Some(cwd) = &opts.cwd {
             command.current_dir(cwd);
+        }
+        for k in &opts.remove_env {
+            command.env_remove(k);
         }
         for (k, v) in &opts.env {
             command.env(k, v);
@@ -791,6 +801,7 @@ impl ManagedProcess {
 pub struct SpawnOptions {
     pub cwd: Option<String>,
     pub env: HashMap<String, String>,
+    pub remove_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -826,6 +837,37 @@ struct FetchResponseData {
     bytes: Vec<u8>,
 }
 
+fn build_host_http_clients(
+    proxy: &PluginProxyConfig,
+) -> Result<(reqwest::Client, reqwest::Client), String> {
+    proxy.validate()?;
+    let proxy_url = proxy.to_proxy_url()?;
+    let build_one = |no_redirect: bool| -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent("nsh-music/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Some(Duration::from_secs(30)))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .tcp_nodelay(true)
+            .timeout(Duration::from_secs(120));
+        if no_redirect {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if proxy.is_direct() {
+            builder = builder.no_proxy();
+        } else if let Some(ref url) = proxy_url {
+            let p = reqwest::Proxy::all(url)
+                .map_err(|e| format!("invalid plugin proxy `{}`: {e}", proxy.redacted_display()))?
+                .no_proxy(reqwest::NoProxy::from_string(LOOPBACK_NO_PROXY));
+            builder = builder.no_proxy().proxy(p);
+        }
+        builder
+            .build()
+            .map_err(|e| format!("failed to build plugin HTTP client: {e}"))
+    };
+    Ok((build_one(false)?, build_one(true)?))
+}
+
 /// Shared host state bridged into a plugin's isolated QuickJS VM as `globalThis.host`.
 pub struct HostContext {
     pub plugin_id: String,
@@ -837,8 +879,9 @@ pub struct HostContext {
     locale: RwLock<String>,
     storage: RwLock<HashMap<String, serde_json::Value>>,
     config: RwLock<HashMap<String, String>>,
-    http_client: reqwest::Client,
-    no_redirect_client: reqwest::Client,
+    proxy: RwLock<PluginProxyConfig>,
+    http_client: RwLock<reqwest::Client>,
+    no_redirect_client: RwLock<reqwest::Client>,
     sign_in_prompt: RwLock<Option<SignInPromptCallback>>,
     web_sign_in_handler: RwLock<Option<WebSignInHandler>>,
     open_url_handler: RwLock<Option<OpenUrlHandler>>,
@@ -880,26 +923,21 @@ impl HostContext {
 
         let header_resolver = RequestHeadersResolver::new(manifest.request_headers.clone());
 
-        let http_client = reqwest::Client::builder()
-            .user_agent("nsh-music/0.1")
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Some(Duration::from_secs(30)))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .tcp_nodelay(true)
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let no_redirect_client = reqwest::Client::builder()
-            .user_agent("nsh-music/0.1")
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Some(Duration::from_secs(30)))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .tcp_nodelay(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let (proxy_cfg, http_client, no_redirect_client) =
+            match build_host_http_clients(&options.proxy) {
+                Ok((c, nr)) => (options.proxy, c, nr),
+                Err(err) => {
+                    log::warn!(
+                        target: "nsh_music_plugin",
+                        "invalid initial proxy for plugin `{}` ({err}); falling back to system proxy",
+                        manifest.id
+                    );
+                    let fallback = PluginProxyConfig::default();
+                    let (c, nr) = build_host_http_clients(&fallback)
+                        .unwrap_or_else(|_| (reqwest::Client::new(), reqwest::Client::new()));
+                    (fallback, c, nr)
+                }
+            };
 
         let is_mobile = options.is_mobile_override.unwrap_or_else(detect_is_mobile);
         let platform = options
@@ -918,8 +956,9 @@ impl HostContext {
             locale: RwLock::new(locale),
             storage: RwLock::new(storage),
             config: RwLock::new(config),
-            http_client,
-            no_redirect_client,
+            proxy: RwLock::new(proxy_cfg),
+            http_client: RwLock::new(http_client),
+            no_redirect_client: RwLock::new(no_redirect_client),
             sign_in_prompt: RwLock::new(options.sign_in_prompt),
             web_sign_in_handler: RwLock::new(options.web_sign_in_handler),
             open_url_handler: RwLock::new(options.open_url_handler),
@@ -937,8 +976,69 @@ impl HostContext {
         }
     }
 
-    pub(crate) fn http_client(&self) -> &reqwest::Client {
-        &self.http_client
+    pub(crate) fn http_client(&self) -> reqwest::Client {
+        self.http_client
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    fn no_redirect_http_client(&self) -> reqwest::Client {
+        self.no_redirect_client
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    pub fn proxy_config(&self) -> PluginProxyConfig {
+        self.proxy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_proxy(&self, proxy: PluginProxyConfig) -> Result<(), String> {
+        let (http, no_redirect) = build_host_http_clients(&proxy)?;
+        if let Ok(mut g) = self.http_client.write() {
+            *g = http;
+        }
+        if let Ok(mut g) = self.no_redirect_client.write() {
+            *g = no_redirect;
+        }
+        let display = proxy.redacted_display();
+        if let Ok(mut g) = self.proxy.write() {
+            *g = proxy;
+        }
+        log::info!(
+            target: "nsh_music_plugin",
+            "updated network proxy for plugin `{}`: {display}",
+            self.plugin_id
+        );
+        Ok(())
+    }
+
+    /// Applies this plugin's proxy configuration to desktop external subprocess environment
+    /// variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + `NO_PROXY`, or stripping them in
+    /// `Direct` mode).
+    pub(crate) fn with_proxy_env(&self, mut opts: SpawnOptions) -> SpawnOptions {
+        let proxy = self.proxy_config();
+        if proxy.is_direct() {
+            for &key in PROXY_ENV_KEYS {
+                if !opts.env.contains_key(key) {
+                    opts.remove_env.push(key.to_owned());
+                }
+            }
+        } else if let Ok(Some(url)) = proxy.to_proxy_url() {
+            for &key in PROXY_ENV_KEYS {
+                opts.env.entry(key.to_owned()).or_insert_with(|| url.clone());
+            }
+            for no_key in ["NO_PROXY", "no_proxy"] {
+                opts.env
+                    .entry(no_key.to_owned())
+                    .or_insert_with(|| LOOPBACK_NO_PROXY.to_owned());
+            }
+        }
+        opts
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -1381,8 +1481,8 @@ impl HostContext {
         })?;
 
         let client = match opts.redirect {
-            FetchRedirectMode::Follow => &self.http_client,
-            FetchRedirectMode::Manual | FetchRedirectMode::Error => &self.no_redirect_client,
+            FetchRedirectMode::Follow => self.http_client(),
+            FetchRedirectMode::Manual | FetchRedirectMode::Error => self.no_redirect_http_client(),
         };
 
         // Apply plugin manifest requestHeaders first, then let explicit opts.headers override.
@@ -1585,7 +1685,7 @@ impl HostContext {
             return Err(Err(msg));
         }
 
-        let effective_opts = with_default_cwd(opts, &self.plugin_dir);
+        let effective_opts = self.with_proxy_env(with_default_cwd(opts, &self.plugin_dir));
         let handle = match ExternalProcessHandle::spawn(&resolved_cmd, args, &effective_opts) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1602,7 +1702,10 @@ impl HostContext {
         Ok((id, false, proc))
     }
 
-    fn run_web_sign_in(&self, req: WebSignInRequest) -> Result<WebSignInResult, String> {
+    fn run_web_sign_in(&self, mut req: WebSignInRequest) -> Result<WebSignInResult, String> {
+        if req.proxy.is_none() {
+            req.proxy = self.proxy_config().to_webview_proxy_url().ok().flatten();
+        }
         let handler = self.web_sign_in_handler.read().ok().and_then(|g| g.clone());
 
         if let Some(h) = handler {
@@ -2731,6 +2834,7 @@ fn parse_web_sign_in_req<'js>(
         match_url,
         allow_manual_cookie,
         timeout_ms,
+        proxy: None,
     })
 }
 

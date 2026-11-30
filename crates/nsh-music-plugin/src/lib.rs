@@ -22,12 +22,14 @@ pub(crate) mod yt_ejs;
 pub(crate) mod yt_format_selector;
 pub(crate) mod yt_youtubejs;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use nsh_music_core::model::SettingDef;
+use nsh_music_core::settings::PluginProxyConfig;
 use nsh_music_core::source::{MusicSource, SignInPromptCallback, SourceCompat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -103,6 +105,7 @@ pub struct PluginManager {
     data_dir: PathBuf,
     loaded: RwLock<HashMap<String, Arc<PluginSource>>>,
     load_errors: RwLock<HashMap<String, String>>,
+    plugin_proxies: RwLock<HashMap<String, PluginProxyConfig>>,
     locale: RwLock<String>,
     sign_in_prompt: RwLock<Option<SignInPromptCallback>>,
     web_sign_in_handler: RwLock<Option<WebSignInHandler>>,
@@ -125,6 +128,7 @@ impl PluginManager {
             data_dir,
             loaded: RwLock::new(HashMap::new()),
             load_errors: RwLock::new(HashMap::new()),
+            plugin_proxies: RwLock::new(HashMap::new()),
             locale: RwLock::new("zh-CN".to_owned()),
             sign_in_prompt: RwLock::new(None),
             web_sign_in_handler: RwLock::new(None),
@@ -541,8 +545,64 @@ impl PluginManager {
         }
     }
 
+    /// Applies all saved per-plugin proxy configurations (typically called on startup before `load_all`).
+    pub fn set_plugin_proxies(&self, proxies: &BTreeMap<String, PluginProxyConfig>) {
+        if let Ok(mut guard) = self.plugin_proxies.write() {
+            guard.clear();
+            for (id, cfg) in proxies {
+                if !cfg.is_system() {
+                    guard.insert(id.clone(), cfg.clone());
+                }
+            }
+        }
+        if let Ok(loaded) = self.loaded.read() {
+            for (id, src) in loaded.iter() {
+                let cfg = proxies.get(id).cloned().unwrap_or_default();
+                if let Err(err) = src.set_proxy(cfg) {
+                    log::warn!(
+                        target: "nsh_music_plugin",
+                        "failed to apply saved proxy for plugin `{id}`: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Updates a single plugin's network proxy configuration live (affecting future requests immediately).
+    pub fn set_plugin_proxy(
+        &self,
+        plugin_id: &str,
+        proxy: PluginProxyConfig,
+    ) -> Result<(), String> {
+        proxy.validate()?;
+        if let Some(src) = self.get(plugin_id) {
+            src.set_proxy(proxy.clone())?;
+        }
+        if let Ok(mut guard) = self.plugin_proxies.write() {
+            if proxy.is_system() {
+                guard.remove(plugin_id);
+            } else {
+                guard.insert(plugin_id.to_owned(), proxy);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the effective network proxy configuration for `plugin_id` (defaulting to `System`).
+    pub fn plugin_proxy(&self, plugin_id: &str) -> PluginProxyConfig {
+        self.plugin_proxies
+            .read()
+            .ok()
+            .and_then(|g| g.get(plugin_id).cloned())
+            .unwrap_or_default()
+    }
+
     fn load_from_meta(&self, meta: &InstalledPluginMeta) -> Result<Arc<PluginSource>, PluginError> {
-        match PluginSource::load(&meta.dir, &self.data_dir, self.runtime_options()) {
+        match PluginSource::load(
+            &meta.dir,
+            &self.data_dir,
+            self.runtime_options_for(Some(&meta.id)),
+        ) {
             Ok(source) => {
                 source.set_granted(meta.granted);
                 let arc = Arc::new(source);
@@ -566,11 +626,19 @@ impl PluginManager {
     }
 
     fn runtime_options(&self) -> HostRuntimeOptions {
+        self.runtime_options_for(None)
+    }
+
+    fn runtime_options_for(&self, plugin_id: Option<&str>) -> HostRuntimeOptions {
+        let proxy = plugin_id
+            .map(|id| self.plugin_proxy(id))
+            .unwrap_or_default();
         HostRuntimeOptions {
             locale: Some(self.locale()),
             is_mobile_override: self.is_mobile_override,
             platform_override: None,
             mobile_virtual_compat: self.mobile_virtual_compat(),
+            proxy,
             sign_in_prompt: self.sign_in_prompt.read().ok().and_then(|g| g.clone()),
             web_sign_in_handler: self.web_sign_in_handler.read().ok().and_then(|g| g.clone()),
             open_url_handler: self.open_url_handler.read().ok().and_then(|g| g.clone()),
@@ -582,6 +650,46 @@ impl Drop for PluginManager {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+/// Tests connectivity and measures round-trip latency (in milliseconds) through a plugin proxy.
+pub fn test_plugin_proxy(proxy: &PluginProxyConfig, test_url: &str) -> Result<u64, String> {
+    proxy.validate()?;
+    let mut builder = reqwest::Client::builder()
+        .user_agent("nsh-music/0.1")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12));
+    if proxy.is_direct() {
+        builder = builder.no_proxy();
+    } else if let Some(url) = proxy.to_proxy_url()? {
+        let p = reqwest::Proxy::all(&url)
+            .map_err(|e| format!("invalid proxy `{}`: {e}", proxy.redacted_display()))?
+            .no_proxy(reqwest::NoProxy::from_string(
+                nsh_music_core::settings::LOOPBACK_NO_PROXY,
+            ));
+        builder = builder.no_proxy().proxy(p);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("failed to build test HTTP client: {e}"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to initialize test runtime: {e}"))?;
+    let started = Instant::now();
+    rt.block_on(async move {
+        let resp = client
+            .get(test_url)
+            .send()
+            .await
+            .map_err(|e| format!("proxy connection failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() || status.is_redirection() {
+            Ok(started.elapsed().as_millis() as u64)
+        } else {
+            Err(format!("proxy returned HTTP {}", status.as_u16()))
+        }
+    })
 }
 
 #[cfg(test)]

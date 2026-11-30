@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nsh_music_core::model::Quality;
+use nsh_music_core::settings::{PluginProxyConfig, PluginProxyMode};
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, HeaderMap, HeaderName,
     HeaderValue, LOCATION, RANGE,
@@ -90,20 +91,51 @@ pub struct RedirectedResponse {
 /// `Policy::none()` so redirects are handled manually while preserving custom plugin
 /// `requestHeaders` across cross-host CDNs and reusing DNS/TLS/HTTP2 keep-alive sessions.
 pub fn build_no_redirect_client(connect_timeout: Duration) -> AudioResult<Client> {
-    static SHARED_CLIENTS: OnceLock<Mutex<HashMap<u64, Client>>> = OnceLock::new();
-    let key = connect_timeout.as_millis() as u64;
+    build_no_redirect_client_with_proxy(connect_timeout, None)
+}
+
+/// Builds (or clones from a shared warm connection pool) a `reqwest::Client` configured with
+/// `Policy::none()` and an optional per-plugin [`PluginProxyConfig`] (`System`, `Direct`, or
+/// `Custom` HTTP/HTTPS/SOCKS5).
+pub fn build_no_redirect_client_with_proxy(
+    connect_timeout: Duration,
+    proxy: Option<&PluginProxyConfig>,
+) -> AudioResult<Client> {
+    static SHARED_CLIENTS: OnceLock<Mutex<HashMap<(u64, String), Client>>> = OnceLock::new();
+    let effective_proxy = proxy.cloned().unwrap_or_default();
+    let proxy_key = effective_proxy.cache_key();
+    let key = (connect_timeout.as_millis() as u64, proxy_key);
     let map = SHARED_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = map.lock()
         && let Some(existing) = guard.get(&key)
     {
         return Ok(existing.clone());
     }
-    let built = Client::builder()
+
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .pool_idle_timeout(Some(Duration::from_secs(30)))
         .tcp_keepalive(Some(Duration::from_secs(30)))
-        .tcp_nodelay(true)
+        .tcp_nodelay(true);
+
+    match effective_proxy.mode {
+        PluginProxyMode::System => {}
+        PluginProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        PluginProxyMode::Custom => {
+            let proxy_url = effective_proxy
+                .to_proxy_url()
+                .map_err(|e| AudioError::Http(format!("invalid plugin proxy config: {e}")))?
+                .ok_or_else(|| AudioError::Http("missing custom proxy URL".to_owned()))?;
+            let req_proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| AudioError::Http(format!("invalid proxy URL '{proxy_url}': {e}")))?;
+            builder = builder.no_proxy().proxy(req_proxy);
+        }
+    }
+
+    let built = builder
         .build()
         .map_err(|e| AudioError::Http(format!("failed to build HTTP client: {e}")))?;
     if let Ok(mut guard) = map.lock() {
@@ -379,6 +411,7 @@ struct AudioCacheInner {
     cache_dir: PathBuf,
     max_bytes: AtomicU64,
     chunk_size: usize,
+    connect_timeout: Duration,
     client: Client,
     loopback_client: Client,
     access_seq: AtomicU64,
@@ -414,6 +447,7 @@ impl AudioCache {
                 cache_dir: config.cache_dir,
                 max_bytes: AtomicU64::new(config.max_bytes),
                 chunk_size: config.chunk_size.max(4096),
+                connect_timeout: config.connect_timeout,
                 client,
                 loopback_client,
                 access_seq: AtomicU64::new(1),
@@ -430,6 +464,21 @@ impl AudioCache {
             &self.inner.loopback_client
         } else {
             &self.inner.client
+        }
+    }
+
+    fn client_for_url_with_proxy(
+        &self,
+        url: &Url,
+        proxy: Option<&PluginProxyConfig>,
+    ) -> AudioResult<Client> {
+        if is_loopback_url(url) {
+            return Ok(self.inner.loopback_client.clone());
+        }
+        match proxy {
+            None => Ok(self.inner.client.clone()),
+            Some(cfg) if cfg.is_system() => Ok(self.inner.client.clone()),
+            Some(cfg) => build_no_redirect_client_with_proxy(self.inner.connect_timeout, Some(cfg)),
         }
     }
 
@@ -600,17 +649,28 @@ impl AudioCache {
         headers: &[(String, String)],
         range: Option<(u64, Option<u64>)>,
     ) -> AudioResult<RedirectedResponse> {
+        self.fetch_with_redirects_with_proxy(url, headers, range, None)
+            .await
+    }
+
+    /// Performs an async HTTP GET with manual redirect traversal and optional per-plugin proxy.
+    pub async fn fetch_with_redirects_with_proxy(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        range: Option<(u64, Option<u64>)>,
+        proxy: Option<&PluginProxyConfig>,
+    ) -> AudioResult<RedirectedResponse> {
         let range_hdr = range.map(|(start, end)| match end {
             Some(e) => format!("bytes={start}-{e}"),
             None => format!("bytes={start}-"),
         });
-        let client = Url::parse(url)
-            .ok()
-            .as_ref()
-            .map(|parsed| self.client_for_url(parsed))
-            .unwrap_or(&self.inner.client);
+        let client = match Url::parse(url) {
+            Ok(parsed) => self.client_for_url_with_proxy(&parsed, proxy)?,
+            Err(_) => self.inner.client.clone(),
+        };
         send_with_preserved_headers(
-            client,
+            &client,
             Method::GET,
             url,
             headers,
@@ -627,7 +687,7 @@ impl AudioCache {
         url: &str,
         headers: Vec<(String, String)>,
     ) -> AudioResult<ProgressiveStream> {
-        self.open_progressive_with_key(url, headers, None, None)
+        self.open_progressive_with_key_and_proxy(url, headers, None, None, None)
     }
 
     /// Opens a progressive audio stream with an optional logical `cache_key_override` (e.g.
@@ -642,6 +702,19 @@ impl AudioCache {
         headers: Vec<(String, String)>,
         cache_key_override: Option<&str>,
         meta: Option<CachedStreamMeta>,
+    ) -> AudioResult<ProgressiveStream> {
+        self.open_progressive_with_key_and_proxy(url, headers, cache_key_override, meta, None)
+    }
+
+    /// Opens a progressive audio stream with optional logical cache key, sidecar metadata,
+    /// and per-plugin network proxy routing.
+    pub fn open_progressive_with_key_and_proxy(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+        cache_key_override: Option<&str>,
+        meta: Option<CachedStreamMeta>,
+        proxy: Option<&PluginProxyConfig>,
     ) -> AudioResult<ProgressiveStream> {
         if let Some(local_path) = resolve_local_path(url) {
             let file = File::open(&local_path)?;
@@ -692,7 +765,8 @@ impl AudioCache {
         let part_path = self.part_path_for_key(&key);
 
         let rt = io_runtime_handle();
-        let client = self.client_for_url(&parsed).clone();
+        let client = self.client_for_url_with_proxy(&parsed, proxy)?;
+        let range_client = client.clone();
         let req_url = url.to_owned();
         let req_headers = headers.clone();
 
@@ -848,6 +922,7 @@ impl AudioCache {
 
         Ok(ProgressiveStream::from_remote(RemoteStreamInner {
             cache: self.clone(),
+            client: range_client,
             final_url: redirected.final_url.to_string(),
             headers,
             read_file: Some(read_file),
@@ -888,13 +963,21 @@ impl AudioCache {
         let cache = self.clone();
         io_runtime_handle().spawn(async move {
             cache
-                .prefetch_with_key_async(url, headers, max_prefetch_bytes, cache_key_override, meta)
+                .prefetch_with_key_async_with_proxy(
+                    url,
+                    headers,
+                    max_prefetch_bytes,
+                    cache_key_override,
+                    meta,
+                    None,
+                )
                 .await
         })
     }
 
     /// Async implementation of [`Self::prefetch_with_key`]. Cancellation-safe: aborting the
     /// enclosing task closes the HTTP/loopback socket immediately and cleans up any `.part` file.
+    #[allow(dead_code)]
     pub(crate) async fn prefetch_with_key_async(
         &self,
         url: String,
@@ -902,6 +985,27 @@ impl AudioCache {
         max_prefetch_bytes: Option<usize>,
         cache_key_override: Option<String>,
         meta: Option<CachedStreamMeta>,
+    ) -> AudioResult<PathBuf> {
+        self.prefetch_with_key_async_with_proxy(
+            url,
+            headers,
+            max_prefetch_bytes,
+            cache_key_override,
+            meta,
+            None,
+        )
+        .await
+    }
+
+    /// Async implementation of [`Self::prefetch_with_key`] with optional per-plugin proxy routing.
+    pub(crate) async fn prefetch_with_key_async_with_proxy(
+        &self,
+        url: String,
+        headers: Vec<(String, String)>,
+        max_prefetch_bytes: Option<usize>,
+        cache_key_override: Option<String>,
+        meta: Option<CachedStreamMeta>,
+        proxy: Option<PluginProxyConfig>,
     ) -> AudioResult<PathBuf> {
         if self.max_bytes() == 0 {
             return Err(AudioError::Other("audio disk cache is disabled".into()));
@@ -925,7 +1029,9 @@ impl AudioCache {
         }
 
         let range = max_prefetch_bytes.map(|n| (0u64, Some(n.saturating_sub(1) as u64)));
-        let mut resp = self.fetch_with_redirects(&url, &headers, range).await?;
+        let mut resp = self
+            .fetch_with_redirects_with_proxy(&url, &headers, range, proxy.as_ref())
+            .await?;
         if !resp.status.is_success() {
             return Err(AudioError::Http(format!(
                 "prefetch HTTP {} for {}",
@@ -1231,6 +1337,7 @@ struct RangeWindow {
 
 struct RemoteStreamInner {
     cache: AudioCache,
+    client: Client,
     final_url: String,
     headers: Vec<(String, String)>,
     read_file: Option<File>,
@@ -1271,12 +1378,15 @@ impl RemoteStreamInner {
             None => offset + window_size - 1,
         };
 
-        let client = Url::parse(&self.final_url)
+        let client = if Url::parse(&self.final_url)
             .ok()
             .as_ref()
-            .map(|parsed| self.cache.client_for_url(parsed))
-            .unwrap_or(&self.cache.inner.client)
-            .clone();
+            .is_some_and(is_loopback_url)
+        {
+            self.cache.inner.loopback_client.clone()
+        } else {
+            self.client.clone()
+        };
         let url = self.final_url.clone();
         let headers = self.headers.clone();
         let range_hdr = format!("bytes={offset}-{end}");

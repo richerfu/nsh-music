@@ -3612,6 +3612,7 @@ pub struct VirtualYtdlpShim;
 fn build_effective_http_client(
     default_client: &reqwest::Client,
     parsed: &YtdlpParsedArgs,
+    plugin_proxy: Option<&nsh_music_core::settings::PluginProxyConfig>,
 ) -> Result<reqwest::Client, String> {
     if parsed.proxy.is_none()
         && !parsed.no_check_certificates
@@ -3634,9 +3635,23 @@ fn build_effective_http_client(
         if p.is_empty() || p == "\"\"" || p == "''" {
             builder = builder.no_proxy();
         } else {
-            let proxy =
-                reqwest::Proxy::all(p).map_err(|e| format!("invalid --proxy `{p}`: {e}"))?;
-            builder = builder.proxy(proxy);
+            let proxy = reqwest::Proxy::all(p)
+                .map_err(|e| format!("invalid --proxy `{p}`: {e}"))?
+                .no_proxy(reqwest::NoProxy::from_string(
+                    nsh_music_core::settings::LOOPBACK_NO_PROXY,
+                ));
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    } else if let Some(cfg) = plugin_proxy {
+        if cfg.is_direct() {
+            builder = builder.no_proxy();
+        } else if let Some(url) = cfg.to_proxy_url()? {
+            let proxy = reqwest::Proxy::all(&url)
+                .map_err(|e| format!("invalid plugin proxy: {e}"))?
+                .no_proxy(reqwest::NoProxy::from_string(
+                    nsh_music_core::settings::LOOPBACK_NO_PROXY,
+                ));
+            builder = builder.no_proxy().proxy(proxy);
         }
     }
     builder
@@ -3769,6 +3784,7 @@ impl VirtualYtdlpShim {
             prefer_mobile_aac,
             cache_dir,
             None,
+            None,
         )
     }
 
@@ -3779,6 +3795,7 @@ impl VirtualYtdlpShim {
         prefer_mobile_aac: bool,
         cache_dir: Option<PathBuf>,
         exhausted_tracker: Option<YtdlpExhaustedTracker>,
+        plugin_proxy: Option<nsh_music_core::settings::PluginProxyConfig>,
     ) -> Arc<VirtualPipeHandle> {
         let initial = parse_ytdlp_args(args);
         if initial.is_version {
@@ -3825,14 +3842,16 @@ impl VirtualYtdlpShim {
                     return;
                 };
 
-                let effective_client = match build_effective_http_client(&http_client, &parsed) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        pipe_bg.push_stderr(&format!("ERROR: [youtube] {e}"));
-                        pipe_bg.finish(1);
-                        return;
-                    }
-                };
+                let effective_client =
+                    match build_effective_http_client(&http_client, &parsed, plugin_proxy.as_ref())
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            pipe_bg.push_stderr(&format!("ERROR: [youtube] {e}"));
+                            pipe_bg.finish(1);
+                            return;
+                        }
+                    };
 
                 let cookie = find_header(&parsed.headers, "Cookie")
                     .map(str::to_owned)
@@ -4383,7 +4402,7 @@ impl VirtualProcessShim for YtdlpVirtualShim {
             let resolved_cmd = resolve_relative_command(&ctx.plugin_dir, cmd);
             if let Some(real_ytdlp) = resolve_real_binary(&resolved_cmd, "yt-dlp") {
                 let real_str = real_ytdlp.to_string_lossy().into_owned();
-                let effective_opts = with_default_cwd(opts, &ctx.plugin_dir);
+                let effective_opts = ctx.with_proxy_env(with_default_cwd(opts, &ctx.plugin_dir));
                 match ExternalProcessHandle::spawn(&real_str, args, &effective_opts) {
                     Ok(handle) => {
                         return Ok(Some((
@@ -4403,11 +4422,12 @@ impl VirtualProcessShim for YtdlpVirtualShim {
 
         let pipe = VirtualYtdlpShim::spawn_with_origin_cache_and_tracker(
             args,
-            ctx.http_client().clone(),
+            ctx.http_client(),
             DEFAULT_INNERTUBE_ORIGIN.to_owned(),
             ctx.is_mobile(),
             Some(ctx.data_dir().to_path_buf()),
             Some(ctx.ytdlp_exhausted_tracker()),
+            Some(ctx.proxy_config()),
         );
         Ok(Some((
             true,
