@@ -4107,4 +4107,57 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
         .unwrap();
     app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
         .unwrap();
+
+    // 7. Cross-platform parity: verify the same shared sidebar search history flow on
+    //    Windows & Linux desktop shells (reusing persisted `recent_searches` in session).
+    drop(app);
+    for os in [Os::Windows, Os::Linux] {
+        let mut desktop = start_viewport(1280.0, 800.0, os, Idiom::Desktop);
+        desktop.wait_for("id:desktop-shell").unwrap();
+        desktop.press("id:desktop-search-input").unwrap();
+        desktop
+            .wait_for("id:desktop-search-suggestions >> text:最近搜索")
+            .unwrap();
+        desktop
+            .wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+            .unwrap();
+        desktop
+            .press("id:desktop-search-suggestions-scrim")
+            .unwrap();
+        desktop
+            .wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+            .unwrap();
+        desktop.press("id:desktop-search-input").unwrap();
+        desktop
+            .wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+            .unwrap();
+    }
+
+    // 8. Mobile/tablet parity (Android Phone & iPad): inline `最近搜索` history is always
+    //    restored on the shared Search page after clearing or backspacing to empty.
+    for (w, h, os, idiom, search_btn) in [
+        (
+            390.0,
+            844.0,
+            Os::Android,
+            Idiom::Phone,
+            "id:phone-search-btn",
+        ),
+        (1024.0, 768.0, Os::Ios, Idiom::Pad, "id:pad-nav-search"),
+    ] {
+        let mut mobile = start_viewport(w, h, os, idiom);
+        mobile.wait_for(search_btn).unwrap();
+        mobile.press(search_btn).unwrap();
+        mobile.wait_for("id:search-page-input").unwrap();
+        mobile.wait_for("text:最近搜索").unwrap();
+        mobile.wait_for("text:Signal Drift").unwrap();
+        mobile.type_text("id:search-page-input", "Signal").unwrap();
+        mobile.wait_for("id:search-page-clear").unwrap();
+        mobile.press("id:search-page-clear").unwrap();
+        mobile
+            .wait_for_gone("id:search-page-clear", GONE_TIMEOUT)
+            .unwrap();
+        mobile.wait_for("text:最近搜索").unwrap();
+        mobile.wait_for("text:Signal Drift").unwrap();
+    }
 }

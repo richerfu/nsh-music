@@ -172,7 +172,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                             last_synced.replace(cur.clone());
                             cur
                         };
-                        store.update_search_query(query.clone());
+                        store.update_search_query_opts(query.clone(), !form.is_desktop());
                         store.search(&query);
                     })
                     .flex_1()
