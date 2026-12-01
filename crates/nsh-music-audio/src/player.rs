@@ -57,6 +57,7 @@ impl PlaybackStatus {
 /// Immutable state snapshot published whenever playback, queue, or timeline updates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSnapshot {
+    pub epoch: u64,
     pub status: PlaybackStatus,
     pub current_track: Option<Track>,
     pub queue: Vec<Track>,
@@ -80,6 +81,7 @@ pub struct PlaybackSnapshot {
 impl Default for PlaybackSnapshot {
     fn default() -> Self {
         Self {
+            epoch: 0,
             status: PlaybackStatus::Stopped,
             current_track: None,
             queue: Vec::new(),
@@ -143,18 +145,26 @@ enum EngineCommand {
     PlayTrack {
         track: Track,
         explicit_stream: Option<Box<StreamInfo>>,
+        epoch: u64,
     },
     PlayQueue {
         tracks: Vec<Track>,
         start_index: usize,
+        epoch: u64,
     },
     Play,
     Pause,
     TogglePlay,
-    Stop,
+    Stop {
+        epoch: u64,
+    },
     Seek(u64),
-    Next,
-    Prev,
+    Next {
+        epoch: u64,
+    },
+    Prev {
+        epoch: u64,
+    },
     SetVolume(f32),
     SetMuted(bool),
     ToggleMute,
@@ -172,7 +182,9 @@ enum EngineCommand {
         from: usize,
         to: usize,
     },
-    ClearQueue,
+    ClearQueue {
+        epoch: u64,
+    },
     SetStreamResolver(Option<StreamResolver>),
     SetRadioRefill(Option<RadioRefillCallback>),
     OutputEvent(AudioOutputEvent),
@@ -392,6 +404,7 @@ struct EngineSignals {
     spectrum_tx: watch::Sender<[f32; SPECTRUM_BANDS]>,
     state_callbacks: Mutex<Vec<StateChangeCallback>>,
     atomics: Arc<AudioAtomics>,
+    playback_epoch: Arc<AtomicU64>,
     #[cfg(test)]
     prefetched_targets: Arc<Mutex<Vec<PrefetchTarget>>>,
 }
@@ -475,11 +488,13 @@ impl AudioEngine {
         let (state_tx, _) = watch::channel(initial_snapshot.clone());
         let (spectrum_tx, _) = watch::channel([0.0f32; SPECTRUM_BANDS]);
         let atomics = Arc::new(AudioAtomics::new(&config));
+        let playback_epoch = Arc::new(AtomicU64::new(0));
         let signals = Arc::new(EngineSignals {
             state_tx,
             spectrum_tx,
             state_callbacks: Mutex::new(Vec::new()),
             atomics: Arc::clone(&atomics),
+            playback_epoch: Arc::clone(&playback_epoch),
             #[cfg(test)]
             prefetched_targets: Arc::new(Mutex::new(Vec::new())),
         });
@@ -590,6 +605,23 @@ impl AudioEngine {
         self.inner.signals.state_tx.borrow().clone()
     }
 
+    /// Lock-free monotonic epoch incremented synchronously on every transport
+    /// transition (`play_track`, `play_stream`, `play_queue`, `stop`,
+    /// `clear_queue`, `next_track`, `prev_track`). UI pollers compare
+    /// `snapshot().epoch < current_epoch()` to ignore stale pre-transition
+    /// snapshots while the actor thread finishes an in-flight load.
+    pub fn current_epoch(&self) -> u64 {
+        self.inner.signals.playback_epoch.load(Ordering::Acquire)
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        self.inner
+            .signals
+            .playback_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
     /// Lock-free monotonic counter incremented whenever [`snapshot`](Self::snapshot) changes.
     /// UI pollers can compare this before cloning `PlaybackSnapshot`.
     pub fn snapshot_version(&self) -> u64 {
@@ -646,25 +678,31 @@ impl AudioEngine {
 
     /// Replaces the queue with a single track and begins playing immediately.
     pub fn play_track(&self, track: Track) {
+        let epoch = self.bump_epoch();
         let _ = self.inner.cmd_tx.send(EngineCommand::PlayTrack {
             track,
             explicit_stream: None,
+            epoch,
         });
     }
 
     /// Plays a track using a caller-supplied pre-resolved [`StreamInfo`].
     pub fn play_stream(&self, track: Track, stream: StreamInfo) {
+        let epoch = self.bump_epoch();
         let _ = self.inner.cmd_tx.send(EngineCommand::PlayTrack {
             track,
             explicit_stream: Some(Box::new(stream)),
+            epoch,
         });
     }
 
     /// Replaces the queue with `tracks` and starts playing at `start_index`.
     pub fn play_queue(&self, tracks: Vec<Track>, start_index: usize) {
+        let epoch = self.bump_epoch();
         let _ = self.inner.cmd_tx.send(EngineCommand::PlayQueue {
             tracks,
             start_index,
+            epoch,
         });
     }
 
@@ -681,7 +719,8 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) {
-        let _ = self.inner.cmd_tx.send(EngineCommand::Stop);
+        let epoch = self.bump_epoch();
+        let _ = self.inner.cmd_tx.send(EngineCommand::Stop { epoch });
     }
 
     pub fn seek(&self, position_ms: u64) {
@@ -689,11 +728,13 @@ impl AudioEngine {
     }
 
     pub fn next_track(&self) {
-        let _ = self.inner.cmd_tx.send(EngineCommand::Next);
+        let epoch = self.bump_epoch();
+        let _ = self.inner.cmd_tx.send(EngineCommand::Next { epoch });
     }
 
     pub fn prev_track(&self) {
-        let _ = self.inner.cmd_tx.send(EngineCommand::Prev);
+        let epoch = self.bump_epoch();
+        let _ = self.inner.cmd_tx.send(EngineCommand::Prev { epoch });
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -768,7 +809,8 @@ impl AudioEngine {
     }
 
     pub fn clear_queue(&self) {
-        let _ = self.inner.cmd_tx.send(EngineCommand::ClearQueue);
+        let epoch = self.bump_epoch();
+        let _ = self.inner.cmd_tx.send(EngineCommand::ClearQueue { epoch });
     }
 
     /// Cleanly stops audio output and terminates the engine actor thread.
@@ -971,15 +1013,24 @@ impl EngineActor {
         let _ = self.output.stop();
     }
 
+    fn is_epoch_stale(&self, epoch: u64) -> bool {
+        self.signals.playback_epoch.load(Ordering::Acquire) != epoch
+    }
+
     /// Returns `true` when the engine should shut down.
     fn handle_command(&mut self, cmd: EngineCommand) -> bool {
         match cmd {
             EngineCommand::PlayTrack {
                 track,
                 explicit_stream,
+                epoch,
             } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.snapshot.epoch = epoch;
+                if self.is_epoch_stale(epoch) {
+                    return false;
+                }
                 self.snapshot.queue = vec![track];
                 self.snapshot.current_index = Some(0);
                 self.rebuild_shuffle_order(Some(0));
@@ -988,14 +1039,23 @@ impl EngineActor {
             EngineCommand::PlayQueue {
                 tracks,
                 start_index,
+                epoch,
             } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.snapshot.epoch = epoch;
+                if self.is_epoch_stale(epoch) {
+                    return false;
+                }
                 if tracks.is_empty() {
                     self.stop_internal();
                     self.snapshot.queue.clear();
                     self.snapshot.current_index = None;
                     self.snapshot.current_track = None;
+                    self.snapshot.duration_ms = 0;
+                    self.snapshot.buffered_ms = 0;
+                    self.shuffle_order.clear();
+                    self.shuffle_cursor = 0;
                     self.publish_snapshot();
                 } else {
                     let idx = start_index.min(tracks.len() - 1);
@@ -1042,23 +1102,26 @@ impl EngineActor {
                     self.load_current_track(None);
                 }
             }
-            EngineCommand::Stop => {
+            EngineCommand::Stop { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.snapshot.epoch = epoch;
                 self.stop_internal();
                 self.publish_snapshot();
             }
             EngineCommand::Seek(target_ms) => {
                 self.seek_internal(target_ms);
             }
-            EngineCommand::Next => {
+            EngineCommand::Next { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.snapshot.epoch = epoch;
                 self.advance_next(true);
             }
-            EngineCommand::Prev => {
+            EngineCommand::Prev { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.snapshot.epoch = epoch;
                 self.advance_prev();
             }
             EngineCommand::SetVolume(vol) => {
@@ -1209,11 +1272,17 @@ impl EngineActor {
                     self.publish_snapshot();
                 }
             }
-            EngineCommand::ClearQueue => {
+            EngineCommand::ClearQueue { epoch } => {
+                self.paused_by_interrupt = false;
+                self.pending_pause_after_load = false;
+                self.radio_refill = None;
+                self.snapshot.epoch = epoch;
                 self.stop_internal();
                 self.snapshot.queue.clear();
                 self.snapshot.current_index = None;
                 self.snapshot.current_track = None;
+                self.snapshot.duration_ms = 0;
+                self.snapshot.buffered_ms = 0;
                 self.shuffle_order.clear();
                 self.shuffle_cursor = 0;
                 self.publish_snapshot();
@@ -1391,6 +1460,10 @@ impl EngineActor {
     }
 
     fn load_current_track(&mut self, explicit_stream: Option<StreamInfo>) {
+        let load_epoch = self.snapshot.epoch;
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
         let Some(idx) = self.snapshot.current_index else {
             self.stop_internal();
             self.publish_snapshot();
@@ -1424,10 +1497,13 @@ impl EngineActor {
         self.snapshot.buffered_ms = 0;
         self.snapshot.is_lossless = false;
         self.snapshot.stream_format.clear();
-        self.publish_snapshot();
-        // Publish Buffering state to OS media controls immediately before blocking
-        // stream resolution so notification bar / Control Center updates right away.
+        // Publish Buffering state to OS media controls before publishing the snapshot
+        // so listeners observing `Loading` see synchronized remote metadata.
         self.sync_remote_metadata();
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
+        self.publish_snapshot();
 
         // Abort any still-in-flight background prefetch (immediately closing any loopback
         // `ffmpeg -listen 1` TCP socket so the previous relay exits cleanly without contention).
@@ -1490,6 +1566,9 @@ impl EngineActor {
                     );
                 }
             }
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
         }
 
         // Tier 2: Fresh pre-resolved StreamInfo hit from `maybe_prefetch_next` (0ms, skips
@@ -1537,6 +1616,9 @@ impl EngineActor {
                     evict_resolved_stream(&self.resolved_stream_cache, lk);
                 }
             }
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
         }
 
         // Tier 3: Caller-supplied explicit stream or fresh `stream_resolver` lookup.
@@ -1547,6 +1629,9 @@ impl EngineActor {
                 Some(stream) => Ok(stream),
                 None => self.resolve_track_stream(&track),
             };
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
 
             let stream_info = match resolved {
                 Ok(info) => {
@@ -1598,7 +1683,7 @@ impl EngineActor {
                 .as_ref()
                 .map(|_| stream_meta_from_info(&stream_info));
 
-            let decoder = match crate::decoder::open_decoder_with_key_and_proxy(
+            let open_res = crate::decoder::open_decoder_with_key_and_proxy(
                 &self.cache,
                 &stream_info.url,
                 headers,
@@ -1608,9 +1693,17 @@ impl EngineActor {
                 logical_key.as_deref(),
                 meta,
                 stream_info.proxy.as_ref(),
-            ) {
+            );
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
+
+            let decoder = match open_res {
                 Ok(dec) => dec,
                 Err(err) => {
+                    if self.is_epoch_stale(load_epoch) {
+                        return;
+                    }
                     log::warn!(
                         "failed to open decoder for '{}' ({}) target={}: {err}",
                         track.name,
@@ -1621,33 +1714,47 @@ impl EngineActor {
                     self.snapshot.status = PlaybackStatus::Error(err.to_string());
                     self.atomics.playing.store(false, Ordering::Release);
                     self.clear_ring_and_timeline(0);
-                    self.publish_snapshot();
-                    self.remote.update_playback_full(
-                        RemotePlaybackStatus::Stopped,
-                        0,
-                        self.snapshot.duration_ms,
-                        0,
-                    );
+                    if !self.is_epoch_stale(load_epoch) {
+                        self.remote.update_playback_full(
+                            RemotePlaybackStatus::Stopped,
+                            0,
+                            self.snapshot.duration_ms,
+                            0,
+                        );
+                        self.publish_snapshot();
+                    }
                     return;
                 }
             };
             (stream_info, decoder)
         };
 
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
+
         let spec = decoder.spec();
         if let Err(err) = self.ensure_output_started(OutputConfig {
             sample_rate: spec.sample_rate,
             channels: spec.channels,
         }) {
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
             self.decoder = None;
             self.snapshot.status = PlaybackStatus::Error(err.to_string());
-            self.publish_snapshot();
-            self.remote.update_playback_full(
-                RemotePlaybackStatus::Stopped,
-                0,
-                self.snapshot.duration_ms,
-                0,
-            );
+            if !self.is_epoch_stale(load_epoch) {
+                self.remote.update_playback_full(
+                    RemotePlaybackStatus::Stopped,
+                    0,
+                    self.snapshot.duration_ms,
+                    0,
+                );
+                self.publish_snapshot();
+            }
+            return;
+        }
+        if self.is_epoch_stale(load_epoch) {
             return;
         }
 
@@ -1684,22 +1791,32 @@ impl EngineActor {
             if let Err(err) = self.output.pause() {
                 log::warn!("audio output pause failed after deferred interrupt: {err}");
             }
+            if self.is_epoch_stale(load_epoch) {
+                return;
+            }
             self.snapshot.status = PlaybackStatus::Paused;
-            self.publish_snapshot();
             self.sync_remote_metadata();
+            self.publish_snapshot();
             self.maybe_prefetch_next();
             self.maybe_refill_radio();
             return;
         }
 
+        if self.is_epoch_stale(load_epoch) {
+            return;
+        }
         self.snapshot.status = PlaybackStatus::Playing;
         self.atomics.trigger_fade_in(12);
 
         // Prime ring buffer immediately before enabling playback so first callback never underruns.
         self.fill_decoder_buffer();
+        if self.is_epoch_stale(load_epoch) {
+            self.stop_internal();
+            return;
+        }
         self.atomics.playing.store(true, Ordering::Release);
-        self.publish_snapshot();
         self.sync_remote_metadata();
+        self.publish_snapshot();
         self.maybe_prefetch_next();
         self.maybe_refill_radio();
     }
@@ -2116,7 +2233,10 @@ impl EngineActor {
     }
 
     fn maybe_prefetch_next(&mut self) {
-        if !self.config.prefetch_next || self.cache.max_bytes() == 0 {
+        if !self.config.prefetch_next
+            || self.cache.max_bytes() == 0
+            || self.is_epoch_stale(self.snapshot.epoch)
+        {
             return;
         }
         let Some(next_idx) = self.next_queue_index(false) else {
@@ -2223,11 +2343,15 @@ impl EngineActor {
     }
 
     fn try_refill_radio_now(&mut self) -> bool {
+        let epoch = self.snapshot.epoch;
+        if self.is_epoch_stale(epoch) {
+            return false;
+        }
         let Some(ref refill) = self.radio_refill else {
             return false;
         };
         let fresh = refill(self.snapshot.current_track.as_ref());
-        if fresh.is_empty() {
+        if self.is_epoch_stale(epoch) || fresh.is_empty() {
             return false;
         }
         self.snapshot.queue.extend(fresh);
@@ -2249,6 +2373,9 @@ impl EngineActor {
     }
 
     fn sync_remote_metadata(&mut self) {
+        if self.is_epoch_stale(self.snapshot.epoch) {
+            return;
+        }
         let Some(ref track) = self.snapshot.current_track else {
             self.remote.clear();
             return;
@@ -3665,6 +3792,234 @@ mod tests {
 
         engine.shutdown();
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_queue_resets_radio_refill_duration_buffered_and_advances_epoch() {
+        use super::*;
+        use crate::NullOutput;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-clear-queue-reset-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 4 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        let refill_calls = Arc::new(AtomicUsize::new(0));
+        let refill_calls_cb = Arc::clone(&refill_calls);
+        engine.set_radio_refill(Some(Arc::new(move |_| {
+            refill_calls_cb.fetch_add(1, Ordering::SeqCst);
+            vec![Track {
+                id: "radio-refilled".to_owned(),
+                source: "old-source".to_owned(),
+                name: "Radio Refilled".to_owned(),
+                duration: 12_000,
+                url: "demo://radio-refilled?duration=12000".to_owned(),
+                ..Track::default()
+            }]
+        })));
+
+        let track = Track {
+            id: "radio-seed-1".to_owned(),
+            source: "old-source".to_owned(),
+            name: "Radio Seed".to_owned(),
+            duration: 12_000,
+            url: "demo://radio-seed-1?duration=12000".to_owned(),
+            ..Track::default()
+        };
+        engine.play_track(track);
+        let play_epoch = engine.current_epoch();
+        assert!(play_epoch >= 1);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.epoch == play_epoch && snap.status == PlaybackStatus::Playing {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let playing_snap = engine.snapshot();
+        assert_eq!(playing_snap.status, PlaybackStatus::Playing);
+        assert!(playing_snap.duration_ms > 0);
+        assert!(playing_snap.buffered_ms > 0);
+        assert!(!engine.remote_controller().metadata().track_id.is_empty());
+
+        engine.clear_queue();
+        let clear_epoch = engine.current_epoch();
+        assert!(clear_epoch > play_epoch);
+
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < clear_deadline {
+            let snap = engine.snapshot();
+            if snap.epoch == clear_epoch {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cleared = engine.snapshot();
+        assert_eq!(cleared.epoch, clear_epoch);
+        assert_eq!(cleared.status, PlaybackStatus::Stopped);
+        assert!(cleared.queue.is_empty());
+        assert!(cleared.current_index.is_none());
+        assert!(cleared.current_track.is_none());
+        assert_eq!(cleared.position_ms, 0);
+        assert_eq!(cleared.duration_ms, 0);
+        assert_eq!(cleared.buffered_ms, 0);
+        assert!(engine.remote_controller().metadata().track_id.is_empty());
+
+        let calls_after_clear = refill_calls.load(Ordering::SeqCst);
+
+        // `next_track()` after `clear_queue()` must NOT invoke the cleared radio_refill callback.
+        engine.next_track();
+        let next_epoch = engine.current_epoch();
+        let next_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < next_deadline {
+            if engine.snapshot().epoch == next_epoch {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            refill_calls.load(Ordering::SeqCst),
+            calls_after_clear,
+            "clear_queue must disarm radio_refill so subsequent next_track never refills old source"
+        );
+        assert!(engine.snapshot().queue.is_empty());
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Stopped);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_queue_aborts_in_flight_slow_stream_resolve_without_starting_or_erroring() {
+        use super::*;
+        use crate::NullOutput;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-abort-slow-load-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 4 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        for return_error in [false, true] {
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let release_rx = Mutex::new(release_rx);
+
+            engine.set_stream_resolver(Some(Arc::new(move |track, _quality| {
+                if let Ok(mut tx) = entered_tx.lock()
+                    && let Some(tx) = tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                if let Ok(rx) = release_rx.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                if return_error {
+                    Err(SourceError::Message("stale source stream error".to_owned()))
+                } else {
+                    Ok(StreamInfo {
+                        url: format!("demo://{}?duration=10000", track.id),
+                        media_type: "audio/wav".to_owned(),
+                        ..StreamInfo::default()
+                    })
+                }
+            })));
+
+            let slow_track = Track {
+                id: format!("slow-track-{return_error}"),
+                source: "old-plugin".to_owned(),
+                name: "Slow Track".to_owned(),
+                duration: 10_000,
+                ..Track::default()
+            };
+            engine.play_track(slow_track);
+            let play_epoch = engine.current_epoch();
+
+            // Wait until the actor thread is actively blocked inside `resolve_track_stream`.
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("stream_resolver entered");
+
+            // Switching source calls `clear_queue()` while the old resolver is still blocked.
+            engine.clear_queue();
+            let clear_epoch = engine.current_epoch();
+            assert!(clear_epoch > play_epoch);
+            // Before the actor drains `ClearQueue`, snapshot epoch lags behind `current_epoch()`
+            // so UI pollers know to ignore the stale `Loading` snapshot.
+            assert!(engine.snapshot().epoch < clear_epoch);
+
+            // Unblock the slow resolver; actor must discard its result (Ok or Err) and apply ClearQueue.
+            let _ = release_tx.send(());
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if engine.snapshot().epoch == clear_epoch {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Give the actor a brief extra window to prove playback never transitions afterward.
+            thread::sleep(Duration::from_millis(40));
+
+            let final_snap = engine.snapshot();
+            assert_eq!(final_snap.epoch, clear_epoch);
+            assert_eq!(
+                final_snap.status,
+                PlaybackStatus::Stopped,
+                "aborted slow load (return_error={return_error}) must never enter Playing or Error"
+            );
+            assert!(final_snap.current_track.is_none());
+            assert!(final_snap.queue.is_empty());
+            assert_eq!(final_snap.duration_ms, 0);
+            assert_eq!(final_snap.buffered_ms, 0);
+            assert!(engine.remote_controller().metadata().track_id.is_empty());
+        }
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
