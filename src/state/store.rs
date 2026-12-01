@@ -3370,9 +3370,11 @@ impl AppStore {
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             self.search_gen.with(|g| *g = g.wrapping_add(1));
+            let show_recent =
+                open_suggestions && !self.recent_searches.with_untracked(Vec::is_empty);
             batch(|| {
                 self.search_suggestions.set(Vec::new());
-                self.search_suggest_open.set(false);
+                self.search_suggest_open.set(show_recent);
                 self.search_results.set(SearchResult::default());
                 self.search_loading.set(false);
                 self.search_loading_more.set(false);

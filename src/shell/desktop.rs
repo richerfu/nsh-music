@@ -176,6 +176,11 @@ pub fn desktop_shell(store: AppStore) -> View {
                         .bottom_0()
                         .on_press_down(move |_: &PressEvent| {
                             store.search_suggest_open.set(false);
+                            search_ref.blur();
+                        })
+                        .on_press(move || {
+                            store.search_suggest_open.set(false);
+                            search_ref.blur();
                         }),
                 )
                 // Click-outside dismiss scrim covering the right workspace column.
@@ -188,6 +193,11 @@ pub fn desktop_shell(store: AppStore) -> View {
                         .bottom_0()
                         .on_press_down(move |_: &PressEvent| {
                             store.search_suggest_open.set(false);
+                            search_ref.blur();
+                        })
+                        .on_press(move || {
+                            store.search_suggest_open.set(false);
+                            search_ref.blur();
                         }),
                 )
                 // Floating suggestions popover anchored cleanly beneath `desktop-search-input`.
@@ -197,7 +207,7 @@ pub fn desktop_shell(store: AppStore) -> View {
                         .left(px(10.0))
                         .w(px(SIDEBAR_EXPANDED_W - 20.0))
                         .top(popover_top)
-                        .child(sidebar_suggestions_popover(store)),
+                        .child(sidebar_suggestions_popover(store, search_ref)),
                 )
         }))
 }
@@ -581,6 +591,7 @@ fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
         move |_| {
             store.navigate(Route::Search);
             search_ref.focus();
+            open_sidebar_search_popover(store);
         },
     );
 
@@ -593,6 +604,7 @@ fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
         move |_| {
             store.navigate(Route::Search);
             search_ref.focus();
+            open_sidebar_search_popover(store);
         },
     );
 
@@ -685,6 +697,7 @@ fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
                 store.close_modal();
             } else if store.search_suggest_open.get_untracked() {
                 store.search_suggest_open.set(false);
+                search_ref.blur();
             } else if store.now_playing_open.get_untracked() {
                 store.close_now_playing();
             }
@@ -1062,6 +1075,14 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
         .child(desktop_sidebar_footer(store, collapsed))
 }
 
+fn open_sidebar_search_popover(store: AppStore) {
+    if !store.search_suggestions.with_untracked(Vec::is_empty)
+        || !store.recent_searches.with_untracked(Vec::is_empty)
+    {
+        store.search_suggest_open.set(true);
+    }
+}
+
 fn sidebar_search_area(
     store: AppStore,
     search_ref: ElementRef,
@@ -1091,6 +1112,7 @@ fn sidebar_search_area(
                         .on_press(move || {
                             store.navigate(Route::Search);
                             search_ref.focus();
+                            open_sidebar_search_popover(store);
                         })
                         .size(px(22.0))
                         .flex_shrink_0()
@@ -1109,16 +1131,19 @@ fn sidebar_search_area(
                         .on_change(move |q: &str| {
                             store.update_search_query(q.to_owned());
                         })
+                        .on_press_down(move |_: &PressEvent| {
+                            open_sidebar_search_popover(store);
+                        })
+                        .on_press(move || {
+                            open_sidebar_search_popover(store);
+                        })
                         .on_focus(move || {
-                            if !store.search_suggestions.with_untracked(Vec::is_empty)
-                                || !store.recent_searches.with_untracked(Vec::is_empty)
-                            {
-                                store.search_suggest_open.set(true);
-                            }
+                            open_sidebar_search_popover(store);
                         })
                         .on_submit(move |q: &str| {
                             store.search(q);
                             store.navigate(Route::Search);
+                            search_ref.blur();
                         })
                         .placeholder(move || store.t("nav.search").to_string())
                         .placeholder_color(|| color(theme::muted_fg()))
@@ -1138,7 +1163,10 @@ fn sidebar_search_area(
                         12.0,
                         theme::muted_fg,
                         move || store.t("common.close"),
-                        move || store.clear_search(),
+                        move || {
+                            store.clear_search();
+                            search_ref.blur();
+                        },
                     )
                     .test_id("desktop-search-clear")
                 }))
@@ -1155,7 +1183,7 @@ fn sidebar_search_area(
     })
 }
 
-fn sidebar_suggestions_popover(store: AppStore) -> View {
+fn sidebar_suggestions_popover(store: AppStore, search_ref: ElementRef) -> View {
     Elevated::elevation(
         view()
             .test_id("desktop-search-suggestions")
@@ -1200,7 +1228,10 @@ fn sidebar_suggestions_popover(store: AppStore) -> View {
                                         11.0,
                                         theme::muted_fg,
                                         move || store.t("common.close"),
-                                        move || store.search_suggest_open.set(false),
+                                        move || {
+                                            store.search_suggest_open.set(false);
+                                            search_ref.blur();
+                                        },
                                     )),
                             )
                             .child(each(
@@ -1212,6 +1243,7 @@ fn sidebar_suggestions_popover(store: AppStore) -> View {
                                         .on_press(move || {
                                             store.search(&term);
                                             store.navigate(Route::Search);
+                                            search_ref.blur();
                                         })
                                         .w_full()
                                         .h(px(28.0))
@@ -1284,6 +1316,7 @@ fn sidebar_suggestions_popover(store: AppStore) -> View {
                                         .on_press(move || {
                                             store.search(&term);
                                             store.navigate(Route::Search);
+                                            search_ref.blur();
                                         })
                                         .w_full()
                                         .h(px(28.0))

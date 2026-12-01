@@ -4008,3 +4008,103 @@ fn track_table_lossless_badge_and_header_alignment() {
         );
     }
 }
+
+#[test]
+fn desktop_sidebar_search_focus_shows_recent_history() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let plugin_dir = guard.make_temp_dir("sidebar-search-history-plugin");
+    write_fixture_js_plugin(&plugin_dir);
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    // Install & switch to fixture plugin supporting `suggest` + `search`.
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:plugins-btn-github").unwrap();
+    app.press("id:plugins-btn-github").unwrap();
+    app.wait_for("id:install-plugin-input").unwrap();
+    app.type_text("id:install-plugin-input", &plugin_dir.to_string_lossy())
+        .unwrap();
+    app.press("id:install-plugin-submit").unwrap();
+    app.wait_for("id:confirm-plugin-install-btn").unwrap();
+    app.press("id:confirm-plugin-install-btn").unwrap();
+    app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
+        .unwrap();
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("Fixture Wave Music").unwrap();
+    app.press("role:button[/Fixture Wave Music/]").unwrap();
+    app.wait_for("Signal Drift").unwrap();
+
+    // 1. Run a search so `recent_searches` contains "Signal Drift".
+    app.type_text("id:desktop-search-input", "Signal").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.press("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:“Signal Drift”")
+        .unwrap();
+
+    // 2. Clear via `desktop-search-clear`, then click `desktop-search-input` ->
+    //    floating popover must appear with recent search history ("最近搜索" + "Signal Drift").
+    app.press("id:desktop-search-clear").unwrap();
+    app.wait_for_gone("id:desktop-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+
+    app.press("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-search-suggestions").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
+        .unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+
+    // 3. Dismiss via click-outside scrim, then click `desktop-search-input` again ->
+    //    recent search history must reliably reopen.
+    app.press("id:desktop-search-suggestions-scrim").unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+
+    app.press("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
+        .unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+
+    // 4. Typing shows live suggestions; backspacing/clearing back to empty while focused
+    //    must smoothly fall back to recent search history instead of hiding the popover.
+    app.type_text("id:desktop-search-input", "Signal").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:搜索建议")
+        .unwrap();
+    app.clear("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
+        .unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+
+    // 5. Clicking a recent history item executes the search and dismisses the popover.
+    app.press("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:“Signal Drift”")
+        .unwrap();
+
+    // 6. Clearing then clicking the sidebar magnifying glass (`nav-search`) also opens history.
+    app.press("id:desktop-search-clear").unwrap();
+    app.wait_for_gone("id:desktop-search-clear", GONE_TIMEOUT)
+        .unwrap();
+    app.press("id:nav-search").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
+        .unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:Signal Drift")
+        .unwrap();
+}
