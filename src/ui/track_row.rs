@@ -300,6 +300,8 @@ impl IntoElement for TrackRow {
                     view()
                         .px_1p5()
                         .py_0p5()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.0))
                         .bg(theme::amber_soft)
                         .child(
@@ -313,6 +315,8 @@ impl IntoElement for TrackRow {
                     view()
                         .px_1p5()
                         .py_0p5()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.0))
                         .bg(theme::secondary)
                         .child(

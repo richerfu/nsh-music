@@ -3890,4 +3890,121 @@ fn track_table_lossless_badge_and_header_alignment() {
         (hx_dur - rx_dur).abs() <= 1.5 && (hw_dur - rw_dur).abs() <= 1.5,
         "duration header ({hx_dur:.1}, w={hw_dur:.1}) must align with row duration ({rx_dur:.1}, w={rw_dur:.1})"
     );
+
+    // Cross-platform parity: verify the same shared table & badge layout on Windows Desktop
+    // and iPadOS Pad Landscape (`44pt` touch targets in header & trailing row controls).
+    drop(app);
+    for (label, w, h, os, idiom) in [
+        (
+            "windows-desktop",
+            1000.0,
+            720.0,
+            Os::Windows,
+            Idiom::Desktop,
+        ),
+        ("ios-pad-landscape", 1024.0, 768.0, Os::Ios, Idiom::Pad),
+    ] {
+        let mut target = start_viewport(w, h, os, idiom);
+        target.wait_for("text:Acoustic Sunrise").unwrap();
+        target.wait_for("id:track-header-duration").unwrap();
+        target.wait_for("id:track-row-lossless").unwrap();
+
+        let collect = |id: &str| -> Vec<(f32, f32, f32, f32)> {
+            let mut out: Vec<(f32, f32, f32, f32)> = target
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .filter(|n| !n.hidden && n.test_id.as_deref() == Some(id))
+                .map(|n| {
+                    (
+                        n.bounds.origin.x.0,
+                        n.bounds.origin.y.0,
+                        n.bounds.size.width.0,
+                        n.bounds.size.height.0,
+                    )
+                })
+                .collect();
+            out.sort_by(|a, b| a.1.total_cmp(&b.1));
+            out
+        };
+
+        let t = collect("track-row-title");
+        let b = collect("track-row-lossless");
+        let a = collect("track-row-album");
+        let idx = collect("track-row-index");
+        let dur = collect("track-row-duration");
+        assert!(
+            t.len() >= 2 && b.len() >= 2 && a.len() >= 2,
+            "{label}: expected >=2 rows"
+        );
+
+        for i in 0..2 {
+            let gap = b[i].0 - (t[i].0 + t[i].2);
+            assert!(
+                (3.0..=10.0).contains(&gap),
+                "{label} row {i}: expected 3..=10pt title-to-badge gap, got {gap:.1}pt"
+            );
+            assert!(
+                b[i].0 + b[i].2 <= a[i].0 - 8.0,
+                "{label} row {i}: lossless badge must stay cleanly left of album column"
+            );
+        }
+
+        let (hx_i, _, hw_i, _) = node_bounds(&target, "track-header-index").unwrap();
+        assert!(
+            (hx_i - idx[0].0).abs() <= 1.5 && (hw_i - idx[0].2).abs() <= 1.5,
+            "{label}: index header ({hx_i:.1}, w={hw_i:.1}) must align with row ({:.1}, w={:.1})",
+            idx[0].0,
+            idx[0].2
+        );
+        let (hx_d, _, hw_d, _) = node_bounds(&target, "track-header-duration").unwrap();
+        assert!(
+            (hx_d - dur[0].0).abs() <= 1.5 && (hw_d - dur[0].2).abs() <= 1.5,
+            "{label}: duration header ({hx_d:.1}, w={hw_d:.1}) must align with row ({:.1}, w={:.1})",
+            dur[0].0,
+            dur[0].2
+        );
+    }
+
+    // Android Phone (`390x844`): short title badge stays adjacent to title, and long title
+    // truncates cleanly so the lossless badge remains intact inside the narrow mobile viewport.
+    let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+    phone.wait_for("text:Acoustic Sunrise").unwrap();
+    phone.wait_for("id:track-row-lossless").unwrap();
+    let collect_phone = |id: &str| -> Vec<(f32, f32, f32, f32)> {
+        let mut out: Vec<(f32, f32, f32, f32)> = phone
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter(|n| !n.hidden && n.test_id.as_deref() == Some(id))
+            .map(|n| {
+                (
+                    n.bounds.origin.x.0,
+                    n.bounds.origin.y.0,
+                    n.bounds.size.width.0,
+                    n.bounds.size.height.0,
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out
+    };
+    let pt = collect_phone("track-row-title");
+    let pb = collect_phone("track-row-lossless");
+    assert!(
+        pt.len() >= 2 && pb.len() >= 2,
+        "android-phone: expected >=2 rows"
+    );
+    for i in 0..2 {
+        let gap = pb[i].0 - (pt[i].0 + pt[i].2);
+        assert!(
+            (3.0..=10.0).contains(&gap),
+            "android-phone row {i}: expected 3..=10pt title-to-badge gap, got {gap:.1}pt"
+        );
+        assert!(
+            pb[i].2 >= 20.0 && pb[i].3 >= 12.0 && pb[i].0 + pb[i].2 <= 390.0,
+            "android-phone row {i}: lossless badge must remain intact within viewport (got {:?})",
+            pb[i]
+        );
+    }
 }
