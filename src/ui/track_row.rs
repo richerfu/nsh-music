@@ -300,6 +300,8 @@ impl IntoElement for TrackRow {
                     view()
                         .px_1p5()
                         .py_0p5()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.0))
                         .bg(theme::amber_soft)
                         .child(
@@ -313,6 +315,8 @@ impl IntoElement for TrackRow {
                     view()
                         .px_1p5()
                         .py_0p5()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.0))
                         .bg(theme::secondary)
                         .child(
@@ -330,13 +334,16 @@ impl IntoElement for TrackRow {
             .gap_0p5()
             .child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_center()
+                    .justify_start()
                     .gap_1p5()
                     .min_w(px(0.0))
                     .child(
                         text(title.clone())
-                            .flex_1()
+                            .flex_grow(0.0)
+                            .flex_shrink(1.0)
                             .min_w(px(0.0))
                             .number_of_lines(1)
                             .text_size(move || {
@@ -465,6 +472,7 @@ impl IntoElement for TrackRow {
                     text(duration_text.clone())
                         .tabular_nums()
                         .w(px(44.0))
+                        .text_center()
                         .text_size(px(font_size::CAPTION))
                         .text_color(theme::muted_fg)
                 },

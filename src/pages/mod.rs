@@ -1345,6 +1345,7 @@ pub(crate) fn virtual_track_list(
         let play_title = Rc::clone(&play_action);
 
         let leading_index = view()
+            .test_id("track-row-index")
             .w(px(28.0))
             .flex_shrink_0()
             .items_center()
@@ -1418,7 +1419,9 @@ pub(crate) fn virtual_track_list(
                             .unwrap_or_default()
                     })
                 })
-                .flex_1()
+                .test_id("track-row-title")
+                .flex_grow(0.0)
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .number_of_lines(1)
                 .text_size(px(if form.is_phone() {
@@ -1437,9 +1440,12 @@ pub(crate) fn virtual_track_list(
             )
             .child(when(is_lossless, move || {
                 view()
+                    .test_id("track-row-lossless")
                     .px_1p5()
                     .py_0p5()
                     .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
                     .rounded(px(4.0))
                     .bg(theme::amber_soft)
                     .child(
@@ -1481,6 +1487,7 @@ pub(crate) fn virtual_track_list(
             );
         let album_col = show_album_col.then(|| {
             view()
+                .test_id("track-row-album")
                 .w(px(180.0))
                 .flex_shrink_0()
                 .pr_3()
@@ -1635,8 +1642,10 @@ pub(crate) fn virtual_track_list(
                             .unwrap_or_default()
                     })
                 })
+                .test_id("track-row-duration")
                 .tabular_nums()
                 .w(px(44.0))
+                .text_center()
                 .text_size(px(font_size::CAPTION))
                 .text_color(theme::muted_fg)
             }))
@@ -1710,6 +1719,7 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
     if form.is_phone() {
         return view();
     }
+    let action_btn_w = form.min_touch_target();
     view()
         .w_full()
         .px_2p5()
@@ -1720,11 +1730,18 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
         .items_center()
         .gap_3()
         .child(
-            text("#")
+            view()
+                .test_id("track-header-index")
                 .w(px(28.0))
-                .text_size(px(font_size::MICRO))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::muted_fg),
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    text("#")
+                        .text_size(px(font_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted_fg),
+                ),
         )
         .child(
             text(move || store.t("track.column.title"))
@@ -1743,6 +1760,7 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
             .then(|| {
                 text(move || store.t("track.column.album"))
                     .w(px(180.0))
+                    .flex_shrink_0()
                     .pr_3()
                     .text_size(px(font_size::MICRO))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1750,11 +1768,22 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
             }),
         )
         .child(
-            text(move || store.t("track.column.duration"))
-                .w(px(116.0))
-                .text_size(px(font_size::MICRO))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::muted_fg),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(view().w(px(action_btn_w)))
+                .child(
+                    text(move || store.t("track.column.duration"))
+                        .test_id("track-header-duration")
+                        .w(px(44.0))
+                        .text_center()
+                        .text_size(px(font_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted_fg),
+                )
+                .child(view().w(px(action_btn_w))),
         )
 }
 
