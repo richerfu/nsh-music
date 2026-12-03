@@ -308,6 +308,9 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: std::rc::Rc<dyn
                     MenuItem::new(store.t("menu.about").to_string()).on_select(move || {
                         store.open_settings_window(SettingsSection::About);
                     }),
+                    MenuItem::new(store.t("menu.check_updates").to_string()).on_select(move || {
+                        store.check_app_update(true);
+                    }),
                     MenuItem::separator(),
                     MenuItem::new(store.t("menu.settings").to_string())
                         .shortcut("mod+,")

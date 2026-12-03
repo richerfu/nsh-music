@@ -4161,3 +4161,215 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
         mobile.wait_for("text:Signal Drift").unwrap();
     }
 }
+
+struct UpdateApiEnvGuard {
+    prev: Option<std::ffi::OsString>,
+}
+
+impl UpdateApiEnvGuard {
+    fn set(url: &str) -> Self {
+        let key = nsh_app_music::state::updater::RELEASE_API_ENV;
+        let prev = std::env::var_os(key);
+        // SAFETY: Serialized by `IsolatedStateGuard` (`TEST_STATE_LOCK`) across all tests in this binary.
+        unsafe {
+            std::env::set_var(key, url);
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for UpdateApiEnvGuard {
+    fn drop(&mut self) {
+        let key = nsh_app_music::state::updater::RELEASE_API_ENV;
+        // SAFETY: Serialized by `IsolatedStateGuard` (`TEST_STATE_LOCK`).
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+fn spawn_mock_release_server(
+    tag: &str,
+    notes: &str,
+    expected_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock release server");
+    let addr = listener.local_addr().expect("mock server addr");
+    let base_url = format!("http://{addr}");
+    let ver = tag.trim_start_matches('v');
+    let body = serde_json::json!({
+        "tag_name": tag,
+        "name": format!("NSH Music {tag}"),
+        "body": notes,
+        "html_url": format!("{base_url}/releases/tag/{tag}"),
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": format!("NSH-Music-v{ver}-macos-arm64.app.tar.gz"),
+                "browser_download_url": format!("{base_url}/download/macos.app.tar.gz"),
+                "size": 24_000_000
+            },
+            {
+                "name": format!("NSH-Music-v{ver}-macos-arm64.dmg"),
+                "browser_download_url": format!("{base_url}/download/macos.dmg"),
+                "size": 25_000_000
+            },
+            {
+                "name": format!("NSH-Music-v{ver}-windows-x86_64-setup.exe"),
+                "browser_download_url": format!("{base_url}/download/win-setup.exe"),
+                "size": 16_000_000
+            },
+            {
+                "name": format!("NSH-Music-v{ver}-linux-x86_64.AppImage"),
+                "browser_download_url": format!("{base_url}/download/linux.AppImage"),
+                "size": 23_000_000
+            },
+            {
+                "name": format!("NSH-Music-v{ver}-android-arm64-v8a.apk"),
+                "browser_download_url": format!("{base_url}/download/android.apk"),
+                "size": 67_000_000
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": format!("{base_url}/download/SHA256SUMS.txt"),
+                "size": 512
+            }
+        ]
+    })
+    .to_string();
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    (format!("{base_url}/releases/latest"), handle)
+}
+
+#[test]
+fn app_update_check_flows_across_desktop_pad_and_phone() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. Update-available flow across Desktop, Pad, and Phone (3 checks total).
+    let (api_url, server) =
+        spawn_mock_release_server("v99.0.0", "Added direct desktop self-update.", 3);
+    let _env_guard = UpdateApiEnvGuard::set(&api_url);
+
+    // 1a. Desktop Settings child window -> About -> Check for Updates -> Software Update modal.
+    {
+        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:desktop-shell").unwrap();
+        app.press("id:nav-settings").unwrap();
+        app.wait_for("id:settings-nav-about").unwrap();
+        app.press("id:settings-nav-about").unwrap();
+        app.wait_for("id:about-check-update-btn").unwrap();
+
+        app.press("id:about-check-update-btn").unwrap();
+        app.wait_for("id:app-update-modal").unwrap();
+        app.wait_for("id:app-update-version-badge >> text:/99\\.0\\.0/")
+            .unwrap();
+        app.wait_for("id:app-update-modal >> text:Added direct desktop self-update.")
+            .unwrap();
+        app.wait_for("id:app-update-primary-btn").unwrap();
+
+        // Dismiss modal -> About button keeps the discovered update badge and reopens immediately.
+        app.press("id:app-update-later-btn").unwrap();
+        app.wait_for_gone("id:app-update-modal", GONE_TIMEOUT)
+            .unwrap();
+        app.wait_for("id:about-check-update-btn >> text:/99\\.0\\.0/")
+            .unwrap();
+        app.press("id:about-check-update-btn").unwrap();
+        app.wait_for("id:app-update-modal").unwrap();
+    }
+
+    // 1b. Pad (1024x768) Settings -> About -> touch-sized check button & modal.
+    {
+        let mut pad = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+        pad.wait_for("id:pad-nav-settings").unwrap();
+        pad.press("id:pad-nav-settings").unwrap();
+        pad.wait_for("id:settings-nav-about").unwrap();
+        pad.press("id:settings-nav-about").unwrap();
+        pad.wait_for("id:about-check-update-btn").unwrap();
+        assert!(
+            check_min_touch_targets(&pad, &["about-check-update-btn"]).is_empty(),
+            "Pad about-check-update-btn must meet >= 44pt touch target"
+        );
+        pad.press("id:about-check-update-btn").unwrap();
+        pad.wait_for("id:app-update-modal").unwrap();
+        pad.wait_for("id:app-update-version-badge >> text:/99\\.0\\.0/")
+            .unwrap();
+    }
+
+    // 1c. Phone (390x844, Android) Settings -> About -> bottom sheet modal & Level-1 badge.
+    {
+        let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+        phone.wait_for("id:tab-settings").unwrap();
+        phone.press("id:tab-settings").unwrap();
+        phone.wait_for("id:phone-settings-about").unwrap();
+        phone.press("id:phone-settings-about").unwrap();
+        phone.wait_for("id:about-check-update-btn").unwrap();
+        assert!(
+            check_min_touch_targets(&phone, &["about-check-update-btn"]).is_empty(),
+            "Phone about-check-update-btn must meet >= 44pt touch target"
+        );
+        phone.press("id:about-check-update-btn").unwrap();
+        phone.wait_for("id:app-update-modal").unwrap();
+        phone.wait_for("id:app-update-primary-btn").unwrap();
+        assert!(
+            check_min_touch_targets(&phone, &["app-update-primary-btn", "app-update-later-btn"])
+                .is_empty(),
+            "Phone update modal buttons must meet >= 44pt touch targets"
+        );
+        phone.press("id:app-update-later-btn").unwrap();
+        phone
+            .wait_for_gone("id:app-update-modal", GONE_TIMEOUT)
+            .unwrap();
+        phone.press("id:phone-back-btn").unwrap();
+        phone
+            .wait_for("id:phone-settings-about >> text:/99\\.0\\.0/")
+            .unwrap();
+    }
+
+    drop(_env_guard);
+    let _ = server.join();
+
+    // 2. Up-to-date flow: current version reported -> toast shown, modal stays closed.
+    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let (up_to_date_url, up_to_date_server) =
+        spawn_mock_release_server(&current_tag, "Current release", 1);
+    let _env_guard_2 = UpdateApiEnvGuard::set(&up_to_date_url);
+    {
+        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:desktop-shell").unwrap();
+        app.press("id:nav-settings").unwrap();
+        app.wait_for("id:settings-nav-about").unwrap();
+        app.press("id:settings-nav-about").unwrap();
+        app.wait_for("id:about-check-update-btn").unwrap();
+        app.press("id:about-check-update-btn").unwrap();
+        app.wait_for("text:/当前已是最新版本/").unwrap();
+        assert!(
+            !app.screen().matches("id:app-update-modal").unwrap(),
+            "up-to-date check must not open the update modal"
+        );
+    }
+    drop(_env_guard_2);
+    let _ = up_to_date_server.join();
+}
