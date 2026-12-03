@@ -35,6 +35,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::state::artwork::ArtworkLoader;
+use crate::state::updater::{
+    self, AppUpdateState, RelaunchStrategy, UpdateCheckOutcome, UpdateError, UpdateProgress,
+};
 use crate::ui::{overlays::ToastController, theme};
 
 const LYRICS_MEM_CACHE_MAX: usize = 128;
@@ -417,6 +420,7 @@ pub enum ActiveModal {
         current_name: String,
     },
     SourceSwitcher,
+    AppUpdate,
 }
 
 /// Source entry exposed in source switchers, sidebars, and plugin management.
@@ -540,6 +544,7 @@ pub struct AppStore {
     pub locale: Signal<Locale>,
     pub theme_override: Signal<ThemeMode>,
     pub active_modal: Signal<ActiveModal>,
+    pub app_update_state: Signal<AppUpdateState>,
     pub toasts: ToastController,
 
     // Non-reactive backend handles (`Copy` via `Stored`)
@@ -587,6 +592,7 @@ pub struct AppStore {
     settings_saving: Stored<Arc<AtomicBool>>,
     pending_session_save: Stored<Arc<Mutex<Option<PlaybackSession>>>>,
     session_saving: Stored<Arc<AtomicBool>>,
+    app_update_progress: Stored<Option<Arc<UpdateProgress>>>,
     root_owner: Owner,
 }
 
@@ -972,6 +978,7 @@ impl AppStore {
             locale: signal(initial_locale),
             theme_override: signal(initial_theme),
             active_modal: signal(ActiveModal::None),
+            app_update_state: signal(AppUpdateState::Idle),
             toasts: ToastController::new(),
 
             local: stored(local),
@@ -1018,6 +1025,7 @@ impl AppStore {
             settings_saving: stored(Arc::new(AtomicBool::new(false))),
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
+            app_update_progress: stored(None),
             root_owner: Owner::current(),
         };
 
@@ -1035,6 +1043,17 @@ impl AppStore {
 
         if let Some(track) = store.current_track.get_untracked() {
             store.load_track_extras(&track);
+        }
+
+        // Remove leftover files from a previous desktop self-update (e.g. old Windows `.exe`).
+        std::thread::spawn(updater::cleanup_stale_update_artifacts);
+
+        // Quietly check for a newer app release once on startup in packaged release builds.
+        if updater::should_auto_check_on_startup() {
+            store.spawn_app(async move {
+                timer(Duration::from_secs(4)).await;
+                store.check_app_update(false);
+            });
         }
 
         // Sync playback snapshots & 16-band spectrum from AudioEngine on a 60ms interval.
@@ -4290,6 +4309,13 @@ impl AppStore {
     }
 
     pub fn close_modal(&self) {
+        if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
+            && self
+                .app_update_state
+                .with_untracked(AppUpdateState::is_installing)
+        {
+            return;
+        }
         if matches!(
             self.active_modal.get_untracked(),
             ActiveModal::WebSignIn { .. }
@@ -4297,6 +4323,239 @@ impl AppStore {
             self.cancel_web_sign_in();
         }
         self.active_modal.set(ActiveModal::None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Application update checks & desktop self-update orchestration
+    // -------------------------------------------------------------------------
+
+    /// Checks GitHub Releases for a newer application version.
+    ///
+    /// When `interactive` is `true`, opens [`ActiveModal::AppUpdate`] on a new
+    /// release or surfaces up-to-date / error feedback via toast. When `false`
+    /// (background startup check), network errors are ignored silently and a
+    /// discovered update surfaces passively in Settings → About and via a toast.
+    pub fn check_app_update(&self, interactive: bool) {
+        let current_state = self.app_update_state.get_untracked();
+        match current_state {
+            AppUpdateState::Checking => return,
+            AppUpdateState::Downloading { .. }
+            | AppUpdateState::Installing { .. }
+            | AppUpdateState::ReadyToRestart { .. } => {
+                if interactive {
+                    self.open_modal(ActiveModal::AppUpdate);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        self.app_update_state.set(AppUpdateState::Checking);
+        let store = *self;
+        self.spawn_app(async move {
+            let res = blocking(updater::check_for_updates_blocking).await;
+            match res {
+                Ok(Ok(UpdateCheckOutcome::UpToDate { current_version })) => {
+                    store.app_update_state.set(AppUpdateState::UpToDate {
+                        current_version: current_version.clone(),
+                    });
+                    if interactive {
+                        store.toasts.info(store.t_fmt(
+                            "update.up_to_date",
+                            &[("version", current_version.as_str())],
+                        ));
+                    }
+                }
+                Ok(Ok(UpdateCheckOutcome::Available(info))) => {
+                    let info = *info;
+                    let latest = info.latest_version.clone();
+                    store.app_update_state.set(AppUpdateState::Available(info));
+                    if interactive {
+                        store.open_modal(ActiveModal::AppUpdate);
+                    } else {
+                        store.toasts.info(
+                            store.t_fmt("update.available_toast", &[("version", latest.as_str())]),
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    if interactive {
+                        store.app_update_state.set(AppUpdateState::Failed {
+                            info: None,
+                            message: msg.clone(),
+                        });
+                        store
+                            .toasts
+                            .error(store.t_fmt("update.check_failed", &[("err", msg.as_str())]));
+                    } else {
+                        store.app_update_state.set(AppUpdateState::Idle);
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if interactive {
+                        store.app_update_state.set(AppUpdateState::Failed {
+                            info: None,
+                            message: msg.clone(),
+                        });
+                        store
+                            .toasts
+                            .error(store.t_fmt("update.check_failed", &[("err", msg.as_str())]));
+                    } else {
+                        store.app_update_state.set(AppUpdateState::Idle);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Starts downloading, SHA-256 verifying, and installing a desktop self-update.
+    pub fn start_app_self_update(&self) {
+        let info = match self.app_update_state.get_untracked() {
+            AppUpdateState::Available(info)
+            | AppUpdateState::Failed {
+                info: Some(info), ..
+            } => info,
+            _ => return,
+        };
+        if !info.can_self_update() {
+            self.open_app_update_url(info.primary_external_url().to_owned());
+            return;
+        }
+
+        let progress = Arc::new(UpdateProgress::new(info.asset_size()));
+        self.app_update_progress
+            .with(|slot| *slot = Some(Arc::clone(&progress)));
+        self.app_update_state.set(AppUpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: info.asset_size(),
+        });
+
+        let result_slot: Arc<Mutex<Option<Result<RelaunchStrategy, UpdateError>>>> =
+            Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+
+        let worker_info = info.clone();
+        let worker_progress = Arc::clone(&progress);
+        let worker_result = Arc::clone(&result_slot);
+        let worker_done = Arc::clone(&done_flag);
+
+        std::thread::spawn(move || {
+            let outcome = updater::download_and_install_update(&worker_info, &worker_progress);
+            if let Ok(mut guard) = worker_result.lock() {
+                *guard = Some(outcome);
+            }
+            worker_done.store(true, Ordering::Release);
+        });
+
+        let store = *self;
+        self.spawn_app(async move {
+            let mut last_downloaded = u64::MAX;
+            let mut last_total = None;
+            let mut last_phase = u8::MAX;
+
+            while !done_flag.load(Ordering::Acquire) {
+                let (downloaded, total, phase) = progress.snapshot();
+                if downloaded != last_downloaded || total != last_total || phase != last_phase {
+                    last_downloaded = downloaded;
+                    last_total = total;
+                    last_phase = phase;
+                    if phase == UpdateProgress::PHASE_INSTALLING {
+                        store
+                            .app_update_state
+                            .set(AppUpdateState::Installing { info: info.clone() });
+                    } else {
+                        store.app_update_state.set(AppUpdateState::Downloading {
+                            info: info.clone(),
+                            downloaded,
+                            total,
+                        });
+                    }
+                }
+                timer(Duration::from_millis(80)).await;
+            }
+
+            store.app_update_progress.with(|slot| *slot = None);
+            let outcome = result_slot
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .unwrap_or_else(|| {
+                    Err(UpdateError::Install(
+                        "update worker exited unexpectedly".into(),
+                    ))
+                });
+
+            match outcome {
+                Ok(relaunch) => {
+                    store.app_update_state.set(AppUpdateState::ReadyToRestart {
+                        info: info.clone(),
+                        relaunch: relaunch.clone(),
+                    });
+                    match relaunch {
+                        RelaunchStrategy::WindowsInstallerLaunched => {
+                            store.toasts.info(store.t("update.installer_launched"));
+                        }
+                        RelaunchStrategy::NshRestart | RelaunchStrategy::LinuxAppImage(_) => {
+                            if let Err(err) = updater::trigger_relaunch(&relaunch) {
+                                let msg = err.to_string();
+                                store.toasts.error(
+                                    store.t_fmt("update.install_failed", &[("err", msg.as_str())]),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(UpdateError::Cancelled) => {
+                    store.app_update_state.set(AppUpdateState::Available(info));
+                    store.toasts.info(store.t("update.cancelled"));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    store.app_update_state.set(AppUpdateState::Failed {
+                        info: Some(info),
+                        message: msg.clone(),
+                    });
+                    store
+                        .toasts
+                        .error(store.t_fmt("update.install_failed", &[("err", msg.as_str())]));
+                }
+            }
+        });
+    }
+
+    /// Cancels an active in-progress update download (before atomic installation starts).
+    pub fn cancel_app_update(&self) {
+        self.app_update_progress.with(|slot| {
+            if let Some(progress) = slot.as_ref() {
+                progress.cancel();
+            }
+        });
+    }
+
+    /// Re-triggers post-update application restart if the user is on the ReadyToRestart step.
+    pub fn restart_for_app_update(&self) {
+        if let AppUpdateState::ReadyToRestart { relaunch, .. } =
+            self.app_update_state.get_untracked()
+            && let Err(err) = updater::trigger_relaunch(&relaunch)
+        {
+            let msg = err.to_string();
+            self.toasts
+                .error(self.t_fmt("update.install_failed", &[("err", msg.as_str())]));
+        }
+    }
+
+    /// Opens an update download or GitHub Release URL in the system browser after scheme validation.
+    pub fn open_app_update_url(&self, url: String) {
+        let (_, allow_local_http) = updater::configured_release_api_url();
+        if !updater::is_allowed_update_url(&url, allow_local_http) {
+            return;
+        }
+        self.spawn_app(async move {
+            let _ = nsh_core::element::open_url(url).await;
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -6036,6 +6295,7 @@ impl AppStore {
             locale: signal(Locale::En),
             theme_override: signal(ThemeMode::System),
             active_modal: signal(ActiveModal::None),
+            app_update_state: signal(AppUpdateState::Idle),
             toasts: ToastController::new(),
 
             local: stored(local),
@@ -6082,6 +6342,7 @@ impl AppStore {
             settings_saving: stored(Arc::new(AtomicBool::new(false))),
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
+            app_update_progress: stored(None),
             root_owner: Owner::current(),
         }
     }
