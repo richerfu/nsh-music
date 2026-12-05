@@ -1869,6 +1869,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let srv_wav = wav.clone();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
 
         let srv = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
@@ -1876,6 +1877,10 @@ mod tests {
             let _ = socket.read(&mut buf).await;
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n";
             let _ = socket.write_all(hdr.as_bytes()).await;
+            let _ = socket.flush().await;
+            // Hold body/EOF until pre-EOF `byte_len() == None` is asserted so a fast
+            // loopback drain cannot race ahead and populate `st.total_size`.
+            let _ = release_rx.await;
             let _ = socket.write_all(&srv_wav).await;
             let _ = socket.shutdown().await;
         });
@@ -1894,6 +1899,7 @@ mod tests {
             !stream.is_seekable(),
             "loopback stream without Content-Length must report is_seekable() == false"
         );
+        let _ = release_tx.send(());
         let mut dec = SymphoniaDecoder::open(Box::new(stream), Some("wav"), Some("audio/wav"))
             .expect("open SymphoniaDecoder on unseekable ProgressiveStream");
 
