@@ -524,6 +524,38 @@ pub fn styled_input(value: Signal<String>, placeholder: impl IntoReactive<Shared
         .focus(|s| s.border_color(theme::ring))
 }
 
+/// Controlled multiline text input (auto-growing up to a scrollable ceiling)
+/// for multi-URL lists, pasted scripts, or `textarea` plugin settings.
+pub fn styled_multiline_input(
+    value: Signal<String>,
+    placeholder: impl IntoReactive<SharedString>,
+) -> Input {
+    let ph_rx = placeholder.into_reactive();
+    let min_field_h = move || match theme::detect_device_form() {
+        DeviceForm::Desktop => px(88.0),
+        DeviceForm::Pad { .. } | DeviceForm::Phone => px(96.0),
+    };
+    input()
+        .multiline(true)
+        .value(move || value.get())
+        .on_change(move |next: &str| value.set(next.to_owned()))
+        .placeholder(move || ph_rx.get().to_string())
+        .placeholder_color(|| color(theme::muted_fg()))
+        .caret_color(|| color(theme::primary()))
+        .selection_color(|| color(theme::primary_soft()))
+        .min_h(min_field_h)
+        .max_h(px(220.0))
+        .px_3()
+        .py_2()
+        .text_size(px(font_size::BODY))
+        .text_color(theme::fg)
+        .rounded(px(radius::CONTROL))
+        .bg(theme::card)
+        .border_1()
+        .border_color(theme::input_border)
+        .focus(|s| s.border_color(theme::ring))
+}
+
 /// Controlled toggle switch wrapping `nsh_base::switch` with fully styled
 /// `track_style` and `thumb_style`.
 pub fn styled_switch(

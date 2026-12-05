@@ -19,7 +19,8 @@ use crate::settings::atomic_write_bytes;
 use crate::source::{MusicSource, PluginCompatLevel, SourceCompat};
 
 /// Audio file extensions recognized by the local library scanner.
-pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "ogg", "wav", "opus"];
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] =
+    &["mp3", "flac", "m4a", "ogg", "wav", "opus", "aac"];
 
 const PAGE_SIZE: usize = 20;
 const MAX_SCAN_DEPTH: usize = 16;
@@ -1121,6 +1122,7 @@ fn mime_for_extension(ext: Option<&str>) -> &'static str {
         "ogg" => "audio/ogg",
         "wav" => "audio/wav",
         "opus" => "audio/opus",
+        "aac" => "audio/aac",
         _ => "application/octet-stream",
     }
 }

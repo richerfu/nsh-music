@@ -4373,3 +4373,144 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
     drop(_env_guard_2);
     let _ = up_to_date_server.join();
 }
+
+#[test]
+fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let plugin_dir = guard.make_temp_dir("lx-style-multiline");
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+            "id": "lx-fixture",
+            "name": "LX Fixture",
+            "version": "0.1.0",
+            "main": "index.js",
+            "playback": "stream",
+            "permissions": { "network": ["*"] },
+            "settings": [
+                {
+                    "key": "scriptUrls",
+                    "label": "Source script URLs",
+                    "help": "One or more LX Music custom source .js links, separated by new lines."
+                },
+                {
+                    "key": "script",
+                    "label": "Source script (pasted)",
+                    "help": "Optional. Paste a script here."
+                },
+                {
+                    "key": "platform",
+                    "label": "Catalog",
+                    "help": "wy, tx, or empty for both."
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("index.js"),
+        r#"
+        export async function setSetting({ key, value }) {
+            host.storage.set(`saved:${key}`, String(value || ""));
+        }
+        export async function home() {
+            const urls = host.setting("scriptUrls") || host.storage.get("saved:scriptUrls") || "";
+            return {
+                title: "LX Fixture",
+                sections: [
+                    {
+                        title: urls ? `Loaded: ${urls}` : "No source yet",
+                        tracks: [
+                            {
+                                id: "lx-1",
+                                name: "Mac Verify Song",
+                                artists: [{ id: "a1", name: "Tester" }],
+                                duration: 180000
+                            }
+                        ]
+                    }
+                ]
+            };
+        }
+        export async function stream({ id, quality }) {
+            return { url: "https://example.invalid/" + id + ".flac", type: "flac", quality };
+        }
+        "#,
+    )
+    .unwrap();
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:plugins-btn-github").unwrap();
+
+    app.press("id:plugins-btn-github").unwrap();
+    app.wait_for("id:install-plugin-input").unwrap();
+    app.type_text("id:install-plugin-input", &plugin_dir.to_string_lossy())
+        .unwrap();
+    app.press("id:install-plugin-submit").unwrap();
+    app.wait_for("id:confirm-plugin-install-btn").unwrap();
+    app.press("id:confirm-plugin-install-btn").unwrap();
+    app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
+        .unwrap();
+
+    // Verify multiline inputs (`scriptUrls`, `script`) render taller (>= 84pt) while single-line (`platform`) stays compact (<= 44pt).
+    app.wait_for("id:plugin-setting-lx-fixture-scriptUrls")
+        .unwrap();
+    app.wait_for("id:plugin-setting-lx-fixture-script").unwrap();
+    app.wait_for("id:plugin-setting-lx-fixture-platform")
+        .unwrap();
+
+    let (_, _, urls_w, urls_h) = node_bounds(&app, "plugin-setting-lx-fixture-scriptUrls").unwrap();
+    let (_, _, script_w, script_h) = node_bounds(&app, "plugin-setting-lx-fixture-script").unwrap();
+    let (_, _, plat_w, plat_h) = node_bounds(&app, "plugin-setting-lx-fixture-platform").unwrap();
+    assert!(
+        urls_w >= 160.0 && urls_h >= 84.0,
+        "scriptUrls should render as a multiline input on macOS, got {urls_w}x{urls_h}"
+    );
+    assert!(
+        script_w >= 160.0 && script_h >= 84.0,
+        "script should render as a multiline input on macOS, got {script_w}x{script_h}"
+    );
+    assert!(
+        plat_w >= 160.0 && plat_h <= 44.0,
+        "platform should stay single-line on macOS, got {plat_w}x{plat_h}"
+    );
+
+    // Switch to LX Fixture BEFORE configuring scriptUrls so Home caches `"No source yet"`.
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+    app.press("id:desktop-source-switcher").unwrap();
+    app.wait_for("LX Fixture").unwrap();
+    app.press("role:button[/LX Fixture/]").unwrap();
+    app.wait_for("No source yet").unwrap();
+
+    // Re-open Settings -> Plugins while LX Fixture is active, enter scriptUrls, save inline,
+    // and verify the already-active Home view refreshes automatically without switching sources.
+    app.press("id:nav-settings").unwrap();
+    app.wait_for("id:settings-nav-plugins").unwrap();
+    app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:plugin-setting-lx-fixture-scriptUrls")
+        .unwrap();
+    app.type_text(
+        "id:plugin-setting-lx-fixture-scriptUrls",
+        "https://cdn.example/lx-source.js",
+    )
+    .unwrap();
+    app.wait_for("id:plugin-settings-save-lx-fixture").unwrap();
+    app.press("id:plugin-settings-save-lx-fixture").unwrap();
+    app.wait_for_gone("id:plugin-settings-save-lx-fixture", GONE_TIMEOUT)
+        .unwrap();
+
+    app.press_window_close("settings").unwrap();
+    app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+        .unwrap();
+
+    app.wait_for("Loaded: https://cdn.example/lx-source.js")
+        .unwrap();
+    app.wait_for("Mac Verify Song").unwrap();
+}
