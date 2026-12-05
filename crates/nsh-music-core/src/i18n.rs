@@ -234,8 +234,10 @@ define_translations! {
     "track.copy_title_artists" => ("复制歌名和歌手", "Copy Title and Artists"),
     "track.copy_link" => ("复制链接", "Copy Link"),
     "track.download" => ("下载…", "Download..."),
+    "track.download_local" => ("下载到本地", "Download to Library"),
     "track.downloading" => ("正在下载…", "Downloading..."),
     "track.downloaded" => ("已下载 {name}", "Downloaded {name}"),
+    "track.downloaded_local" => ("已下载「{name}」到本地音乐", "Downloaded \"{name}\" to Local Files"),
     "track.download_failed" => ("下载失败，请稍后再试", "Couldn't download this song"),
     "track.go_to_podcast" => ("前往播客", "Go to Podcast"),
     "library.tracks_count" => ("{count} 首曲目", "{count} tracks"),
@@ -323,6 +325,7 @@ define_translations! {
     "settings.exp.grow_from_cover.desc" => ("打开播放页时从封面位置弹性展开", "Spring-expand Now Playing from the cover artwork"),
     "settings.local_folders" => ("本地音乐文件夹", "Local Music Folders"),
     "settings.local_folders.empty" => ("尚未添加文件夹", "No folders added"),
+    "settings.sandbox_downloads_hint" => ("移动端下载的歌曲会自动保存在应用沙箱中并加入本地音乐：{path}", "Mobile downloads are saved in the app sandbox and added to Local Files automatically: {path}"),
 
     // Plugin manager
     "plugins.title" => ("插件", "Plugins"),

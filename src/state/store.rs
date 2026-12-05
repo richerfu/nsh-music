@@ -3,8 +3,9 @@
 //! `AudioEngine`, and `ArtworkLoader`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use nsh_music_core::{
         SignInPrompt, SourceError, SourceInfo, StageStyle, Station, Track,
     },
     session::PlaybackSession,
-    settings::{AppSettings, ThemeMode},
+    settings::{AppSettings, PluginProxyConfig, ThemeMode},
     source::{MusicSource, RequestKind, SourceCompat},
 };
 use nsh_music_plugin::{
@@ -557,6 +558,7 @@ pub struct AppStore {
     session_path: Stored<PathBuf>,
     lyrics_cache_dir: Stored<PathBuf>,
     catalog_cache_dir: Stored<PathBuf>,
+    downloads_dir: Stored<PathBuf>,
     last_audio_cache_bytes: Stored<u64>,
     last_track_id: Stored<Option<String>>,
     last_played_reported_id: Stored<Option<String>>,
@@ -638,6 +640,15 @@ impl AppStore {
 
         let mut settings = AppSettings::load_from(&settings_path).unwrap_or_default();
         let mut session = PlaybackSession::load_from(&session_path).unwrap_or_default();
+
+        if use_sandbox
+            && sandbox.downloads_dir.is_dir()
+            && std::fs::read_dir(&sandbox.downloads_dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some())
+        {
+            settings.add_local_folder(sandbox.downloads_dir.clone());
+        }
 
         let local = Arc::new(if use_sandbox {
             LocalMusicSource::with_storage(
@@ -842,6 +853,7 @@ impl AppStore {
         };
         let lyrics_cache_dir = sandbox.lyrics_cache_dir.clone();
         let catalog_cache_dir = sandbox.catalog_cache_dir.clone();
+        let downloads_dir = sandbox.downloads_dir.clone();
         let _ = std::fs::create_dir_all(&lyrics_cache_dir);
         let _ = std::fs::create_dir_all(&catalog_cache_dir);
         let initial_cache_bytes = audio.cache_used_bytes();
@@ -990,6 +1002,7 @@ impl AppStore {
             session_path: stored(session_path),
             lyrics_cache_dir: stored(lyrics_cache_dir),
             catalog_cache_dir: stored(catalog_cache_dir),
+            downloads_dir: stored(downloads_dir),
             last_audio_cache_bytes: stored(initial_cache_bytes),
             last_track_id: stored(None),
             last_played_reported_id: stored(None),
@@ -1286,6 +1299,12 @@ impl AppStore {
             target_os = "android",
             target_env = "ohos"
         ))
+    }
+
+    /// Returns the app-private sandbox downloads directory (used for direct
+    /// offline music downloads on mobile platforms).
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.downloads_dir.get()
     }
 
     /// Opens the desktop Settings window (or selects `section` inside Settings) and refreshes stats.
@@ -2090,13 +2109,27 @@ impl AppStore {
         }
     }
 
+    fn refresh_after_plugin_config_change(&self, plugin_id: &str) {
+        self.audio.with(|a| a.clear_resolved_stream_cache());
+        self.invalidate_browse_cache();
+        self.invalidate_source_snapshot(plugin_id);
+        self.refresh_sources();
+        if self.active_source_id.get_untracked() == plugin_id {
+            self.hydrate_active_source_async();
+            if let Route::Browse { page, title } = self.route.get_untracked()
+                && !page.is_empty()
+            {
+                self.load_browse_if_needed(&page, &title);
+            }
+        }
+    }
+
     pub fn reload_plugin(&self, plugin_id: &str) {
         let res = self.plugin_mgr.with(|m| m.reload(plugin_id));
         match res {
             Ok(src) => {
                 let name = src.info().name;
-                self.invalidate_browse_cache();
-                self.refresh_sources();
+                self.refresh_after_plugin_config_change(plugin_id);
                 self.toasts
                     .success(self.t_fmt("plugins.reloaded_fmt", &[("name", &name)]));
             }
@@ -2110,12 +2143,14 @@ impl AppStore {
 
     pub fn set_plugin_setting(&self, plugin_id: &str, key: &str, value: &str) {
         let src = self.source_by_id(plugin_id);
+        let pid_owned = plugin_id.to_owned();
         let key_owned = key.to_owned();
         let val_owned = value.to_owned();
         let store = *self;
         self.spawn_app(async move {
             match blocking(move || src.set_setting(&key_owned, &val_owned)).await {
                 Ok(Ok(())) => {
+                    store.refresh_after_plugin_config_change(&pid_owned);
                     store.toasts.success(store.t("common.save"));
                 }
                 Ok(Err(e)) => store.toasts.error(e.to_string()),
@@ -2152,9 +2187,7 @@ impl AppStore {
             s.set_plugin_proxy(plugin_id, proxy);
         });
         self.persist_settings();
-        self.audio.with(|a| a.clear_resolved_stream_cache());
-        self.invalidate_browse_cache();
-        self.invalidate_source_snapshot(plugin_id);
+        self.refresh_after_plugin_config_change(plugin_id);
         Ok(())
     }
 
@@ -4077,6 +4110,10 @@ impl AppStore {
         if !self.can_download_track(&track) {
             return;
         }
+        if self.is_mobile_runtime() {
+            self.download_track_to_sandbox(track);
+            return;
+        }
         let store = *self;
         let source_id = if track.source.is_empty() {
             self.active_source_id.get_untracked()
@@ -4103,13 +4140,10 @@ impl AppStore {
                     return;
                 };
                 store.toasts.info(downloading_msg);
-                let write_res = blocking(move || -> Result<(), String> {
-                    std::fs::copy(&cached_path, &dest).map_err(|e| e.to_string())?;
-                    Ok(())
-                })
-                .await;
+                let write_res =
+                    blocking(move || copy_file_atomic(&cached_path, &dest).map(|()| dest)).await;
                 match write_res {
-                    Ok(Ok(())) => {
+                    Ok(Ok(_)) => {
                         store
                             .toasts
                             .success(store.t_fmt("track.downloaded", &[("name", &track.name)]));
@@ -4143,69 +4177,27 @@ impl AppStore {
 
             store.toasts.info(downloading_msg);
             let src_dl = store.source_by_id(&source_id);
-            let url = stream.url.clone();
-            let stream_headers = stream.headers.clone();
             let stream_proxy = stream.proxy.clone().unwrap_or_else(|| {
                 store
                     .settings
                     .with_untracked(|s| s.plugin_proxy(&source_id))
             });
-            let cached_path = store.audio.with(|a| a.cache().get_cached_path(&url));
-            let write_res = blocking(move || -> Result<(), String> {
-                if let Some(cached) = cached_path
-                    && cached.is_file()
-                {
-                    std::fs::copy(&cached, &dest).map_err(|e| e.to_string())?;
-                    return Ok(());
-                }
-                if let Some(local_path) = url.strip_prefix("file://") {
-                    std::fs::copy(local_path, &dest).map_err(|e| e.to_string())?;
-                    return Ok(());
-                }
-                let local_p = Path::new(&url);
-                if local_p.exists() && local_p.is_file() {
-                    std::fs::copy(local_p, &dest).map_err(|e| e.to_string())?;
-                    return Ok(());
-                }
-                let mut hdrs = src_dl.request_headers_for(&url, RequestKind::Audio);
-                for (k, v) in stream_headers {
-                    hdrs.push((k, v));
-                }
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                rt.block_on(async move {
-                    let mut builder =
-                        reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5));
-                    if stream_proxy.is_direct() {
-                        builder = builder.no_proxy();
-                    } else if let Some(proxy_url) = stream_proxy.to_proxy_url()? {
-                        let p = reqwest::Proxy::all(&proxy_url)
-                            .map_err(|e| e.to_string())?
-                            .no_proxy(reqwest::NoProxy::from_string(
-                                nsh_music_core::settings::LOOPBACK_NO_PROXY,
-                            ));
-                        builder = builder.no_proxy().proxy(p);
-                    }
-                    let client = builder.build().map_err(|e| e.to_string())?;
-                    let mut req = client.get(&url);
-                    for (k, v) in hdrs {
-                        req = req.header(k, v);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .and_then(|r| r.error_for_status())
-                        .map_err(|e| e.to_string())?;
-                    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())
-                })
+            let cached_url_path = store.audio.with(|a| a.cache().get_cached_path(&stream.url));
+            let track_for_dl = track.clone();
+            let write_res = blocking(move || {
+                download_stream_to_target(
+                    &track_for_dl,
+                    &stream,
+                    src_dl.as_ref(),
+                    &stream_proxy,
+                    cached_url_path.as_deref(),
+                    DownloadDestination::FixedFile(dest),
+                )
             })
             .await;
 
             match write_res {
-                Ok(Ok(())) => {
+                Ok(Ok(_)) => {
                     store
                         .toasts
                         .success(store.t_fmt("track.downloaded", &[("name", &track.name)]));
@@ -4213,6 +4205,92 @@ impl AppStore {
                 _ => {
                     store.toasts.error(store.t("track.download_failed"));
                 }
+            }
+        });
+    }
+
+    /// Downloads `track` directly into the app's sandbox `downloads/` directory
+    /// without prompting for a desktop save dialog, writes a best-effort `.lrc`
+    /// lyrics sidecar, and registers/rescans the folder in `LocalMusicSource`.
+    pub fn download_track_to_sandbox(&self, track: Track) {
+        if !self.can_download_track(&track) {
+            return;
+        }
+        let store = *self;
+        let source_id = if track.source.is_empty() {
+            self.active_source_id.get_untracked()
+        } else {
+            track.source.clone()
+        };
+        let src = self.source_by_id(&source_id);
+        let quality = self.settings.with_untracked(|s| s.audio_quality);
+        let fallback_proxy = self.settings.with_untracked(|s| s.plugin_proxy(&source_id));
+        let downloads_dir = self.downloads_dir();
+        let lyrics_dir = self.lyrics_cache_dir.get();
+        let cached_lrc = self
+            .lyrics_cache
+            .with(|c| c.get(&(source_id.clone(), track.id.clone())))
+            .map(|(_, lrc)| lrc)
+            .filter(|s| !s.trim().is_empty());
+        let audio_cache = self.audio.with(|a| a.cache().clone());
+        let downloading_msg = self.t("track.downloading");
+
+        self.toasts.info(downloading_msg);
+        self.spawn_app(async move {
+            let track_for_dl = track.clone();
+            let dl_dir_bg = downloads_dir.clone();
+            let sid_bg = source_id.clone();
+            let write_res = blocking(move || {
+                download_track_to_sandbox_blocking(
+                    &track_for_dl,
+                    &sid_bg,
+                    src.as_ref(),
+                    quality,
+                    &fallback_proxy,
+                    &audio_cache,
+                    &dl_dir_bg,
+                    &lyrics_dir,
+                    cached_lrc,
+                )
+            })
+            .await;
+
+            match write_res {
+                Ok(Ok(_saved_path)) => {
+                    store.register_sandbox_downloads_and_rescan(downloads_dir);
+                    store
+                        .toasts
+                        .success(store.t_fmt("track.downloaded_local", &[("name", &track.name)]));
+                }
+                _ => {
+                    if source_id != LocalMusicSource::SOURCE_ID {
+                        store.refresh_plugin_summaries();
+                    }
+                    store.toasts.error(store.t("track.download_failed"));
+                }
+            }
+        });
+    }
+
+    fn register_sandbox_downloads_and_rescan(&self, downloads_dir: PathBuf) {
+        let mut added = false;
+        self.settings.update(|s| {
+            let before = s.local_folders.len();
+            s.add_local_folder(downloads_dir.clone());
+            added = s.local_folders.len() != before;
+        });
+        if added {
+            self.persist_settings();
+        }
+        let folders = self.settings.with_untracked(|s| s.local_folders.clone());
+        let local = self.local.get();
+        let store = *self;
+        self.spawn_app(async move {
+            if blocking(move || local.scan_folders(&folders)).await.is_ok()
+                && store.active_source_id.get_untracked() == LocalMusicSource::SOURCE_ID
+            {
+                store.invalidate_browse_cache();
+                store.hydrate_active_source_async();
             }
         });
     }
@@ -6049,19 +6127,30 @@ fn catalog_snapshot_disk_path(dir: &Path, source_id: &str) -> PathBuf {
     dir.join(format!("source_{}.json", &hash[..24]))
 }
 
-fn build_download_save_dialog(
-    track: &Track,
-    ext: &str,
-    title_label: String,
-    btn_label: String,
-) -> SaveDialog {
+static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+enum DownloadDestination {
+    FixedFile(PathBuf),
+    SandboxDir(PathBuf),
+}
+
+fn build_download_filename(track: &Track, ext: &str) -> String {
     let artists = track.artist_names();
     let raw_stem = if artists.is_empty() {
         track.name.clone()
     } else {
         format!("{} - {}", track.name, artists)
     };
-    let suggested = format!("{}.{}", sanitize_filename(&raw_stem), ext);
+    format!("{}.{}", sanitize_filename(&raw_stem), ext)
+}
+
+fn build_download_save_dialog(
+    track: &Track,
+    ext: &str,
+    title_label: String,
+    btn_label: String,
+) -> SaveDialog {
+    let suggested = build_download_filename(track, ext);
 
     let mut dialog = SaveDialog::new()
         .file_name(suggested)
@@ -6077,27 +6166,336 @@ fn build_download_save_dialog(
     dialog
 }
 
-fn infer_audio_ext(media_type: &str, url: &str) -> String {
-    let mt = media_type
+fn make_temp_part_path(parent: &Path, stem_hint: &str) -> PathBuf {
+    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    parent.join(format!(".{stem_hint}.{pid}.{seq}.part"))
+}
+
+fn replace_file_atomically(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if let Err(err) = std::fs::rename(tmp, dest) {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+            if let Err(retry_err) = std::fs::rename(tmp, dest) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(retry_err.to_string());
+            }
+        } else {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_atomic(src: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = make_temp_part_path(parent, "nsh-dl");
+    if let Err(err) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    replace_file_atomically(&tmp, dest)
+}
+
+fn write_text_atomic(dest: &Path, content: &str) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = make_temp_part_path(parent, "nsh-lrc");
+    if let Err(err) = std::fs::write(&tmp, content.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    replace_file_atomically(&tmp, dest)
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn resolve_download_dest(
+    dest_mode: &DownloadDestination,
+    track: &Track,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    match dest_mode {
+        DownloadDestination::FixedFile(path) => Ok(path.clone()),
+        DownloadDestination::SandboxDir(dir) => {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            Ok(dir.join(build_download_filename(track, ext)))
+        }
+    }
+}
+
+fn download_stream_to_target(
+    track: &Track,
+    stream: &nsh_music_core::model::StreamInfo,
+    src_dl: &dyn MusicSource,
+    stream_proxy: &PluginProxyConfig,
+    cached_url_path: Option<&Path>,
+    dest_mode: DownloadDestination,
+) -> Result<PathBuf, String> {
+    let url = stream.url.trim();
+    if url.is_empty() {
+        return Err("empty stream URL".to_owned());
+    }
+
+    if let Some(cached) = cached_url_path
+        && cached.is_file()
+    {
+        let ext = infer_audio_ext(&stream.media_type, url);
+        let dest = resolve_download_dest(&dest_mode, track, &ext)?;
+        copy_file_atomic(cached, &dest)?;
+        return Ok(dest);
+    }
+    if let Some(local_path) = url.strip_prefix("file://") {
+        let local_p = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .unwrap_or_else(|| PathBuf::from(local_path));
+        let ext = infer_audio_ext(&stream.media_type, &local_p.to_string_lossy());
+        let dest = resolve_download_dest(&dest_mode, track, &ext)?;
+        copy_file_atomic(&local_p, &dest)?;
+        return Ok(dest);
+    }
+    let local_p = Path::new(url);
+    if local_p.exists() && local_p.is_file() {
+        let ext = infer_audio_ext(&stream.media_type, url);
+        let dest = resolve_download_dest(&dest_mode, track, &ext)?;
+        copy_file_atomic(local_p, &dest)?;
+        return Ok(dest);
+    }
+
+    let mut hdrs = src_dl.request_headers_for(url, RequestKind::Audio);
+    for (k, v) in &stream.headers {
+        if let Some(existing) = hdrs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.0 = k.clone();
+            existing.1 = v.clone();
+        } else {
+            hdrs.push((k.clone(), v.clone()));
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let client = if is_loopback_http_url(url) {
+            nsh_music_audio::cache::build_loopback_no_redirect_client(Duration::from_secs(15))
+                .map_err(|e| e.to_string())?
+        } else {
+            nsh_music_audio::cache::build_no_redirect_client_with_proxy(
+                Duration::from_secs(15),
+                Some(stream_proxy),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let mut redirected = nsh_music_audio::cache::send_with_preserved_headers(
+            &client,
+            reqwest::Method::GET,
+            url,
+            &hdrs,
+            None,
+            nsh_music_audio::cache::MAX_REDIRECTS,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if !redirected.status.is_success() {
+            return Err(format!(
+                "HTTP {} downloading {}",
+                redirected.status, redirected.final_url
+            ));
+        }
+
+        let ext = infer_audio_ext_opt(&stream.media_type, "")
+            .or_else(|| {
+                redirected
+                    .content_type
+                    .as_deref()
+                    .and_then(|ct| infer_audio_ext_opt(ct, ""))
+            })
+            .or_else(|| infer_audio_ext_opt("", redirected.final_url.as_str()))
+            .or_else(|| infer_audio_ext_opt("", url))
+            .unwrap_or_else(|| "mp3".to_owned());
+
+        let dest = resolve_download_dest(&dest_mode, track, &ext)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let tmp = make_temp_part_path(parent, "nsh-dl");
+
+        let write_res: Result<(), String> = async {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            while let Some(chunk) = redirected
+                .response
+                .chunk()
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                file.write_all(&chunk).map_err(|e| e.to_string())?;
+            }
+            file.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+
+        replace_file_atomically(&tmp, &dest)?;
+        Ok(dest)
+    })
+}
+
+fn save_lyrics_sidecar_best_effort(
+    dest_audio_path: &Path,
+    source_id: &str,
+    track_id: &str,
+    lyrics_dir: &Path,
+    cached_lrc: Option<String>,
+    src: &dyn MusicSource,
+) {
+    let lrc_text = cached_lrc
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let disk_path = lyrics_disk_path(lyrics_dir, source_id, track_id);
+            let bytes = std::fs::read(&disk_path).ok()?;
+            let entry = serde_json::from_slice::<CachedLyricsDiskEntry>(&bytes).ok()?;
+            if !entry.remote_lrc.trim().is_empty() {
+                Some(entry.remote_lrc)
+            } else {
+                let rendered = entry.parsed.to_lrc_string();
+                (!rendered.trim().is_empty()).then_some(rendered)
+            }
+        })
+        .or_else(|| {
+            if !src.can("lyrics") {
+                return None;
+            }
+            let raw = src.lyrics(track_id).ok()?;
+            if !raw.lrc.trim().is_empty() {
+                Some(raw.lrc)
+            } else {
+                let rendered = parse_lyrics(&raw).to_lrc_string();
+                (!rendered.trim().is_empty()).then_some(rendered)
+            }
+        });
+
+    if let Some(lrc) = lrc_text {
+        let sidecar = dest_audio_path.with_extension("lrc");
+        let _ = write_text_atomic(&sidecar, &lrc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_track_to_sandbox_blocking(
+    track: &Track,
+    source_id: &str,
+    src: &dyn MusicSource,
+    quality: Quality,
+    fallback_proxy: &PluginProxyConfig,
+    audio_cache: &nsh_music_audio::AudioCache,
+    downloads_dir: &Path,
+    lyrics_dir: &Path,
+    cached_lrc: Option<String>,
+) -> Result<PathBuf, String> {
+    let dest = if let Some((cached_path, meta)) = audio_cache
+        .get_cached_track(source_id, &track.id, quality)
+        .filter(|(p, _)| p.is_file())
+    {
+        let ext = infer_audio_ext(&meta.media_type, &cached_path.to_string_lossy());
+        let dest = resolve_download_dest(
+            &DownloadDestination::SandboxDir(downloads_dir.to_path_buf()),
+            track,
+            &ext,
+        )?;
+        copy_file_atomic(&cached_path, &dest)?;
+        dest
+    } else {
+        let stream = src.stream(&track.id, quality).map_err(|e| e.to_string())?;
+        let effective_proxy = stream.proxy.as_ref().unwrap_or(fallback_proxy);
+        let cached_url = audio_cache.get_cached_path(&stream.url);
+        download_stream_to_target(
+            track,
+            &stream,
+            src,
+            effective_proxy,
+            cached_url.as_deref(),
+            DownloadDestination::SandboxDir(downloads_dir.to_path_buf()),
+        )?
+    };
+
+    save_lyrics_sidecar_best_effort(&dest, source_id, &track.id, lyrics_dir, cached_lrc, src);
+    Ok(dest)
+}
+
+fn infer_audio_ext_opt(media_type: &str, url: &str) -> Option<String> {
+    let base_mt = media_type
+        .split(';')
+        .next()
+        .unwrap_or(media_type)
         .trim()
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    for ext in ["flac", "m4a", "mp3", "ogg", "opus", "wav", "aac", "alac"] {
-        if mt == ext || mt.ends_with(&format!("/{ext}")) {
-            return ext.to_owned();
+    if !base_mt.is_empty() {
+        let mapped = match base_mt.as_str() {
+            "flac" | "audio/flac" | "audio/x-flac" => Some("flac"),
+            "m4a" | "mp4" | "audio/mp4" | "audio/x-m4a" | "audio/m4a" | "audio/mp4a-latm" => {
+                Some("m4a")
+            }
+            "mp3" | "mpeg" | "audio/mpeg" | "audio/mp3" | "audio/x-mpeg" => Some("mp3"),
+            "ogg" | "oga" | "audio/ogg" | "application/ogg" => Some("ogg"),
+            "opus" | "audio/opus" => Some("opus"),
+            "wav" | "wave" | "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => {
+                Some("wav")
+            }
+            "aac" | "audio/aac" | "audio/aacp" | "audio/x-aac" => Some("aac"),
+            "alac" | "audio/alac" => Some("alac"),
+            _ => None,
+        };
+        if let Some(ext) = mapped {
+            return Some(ext.to_owned());
+        }
+        for ext in ["flac", "m4a", "mp3", "ogg", "opus", "wav", "aac", "alac"] {
+            if base_mt.ends_with(&format!("/{ext}")) {
+                return Some(ext.to_owned());
+            }
         }
     }
-    let path_part = url.split('?').next().unwrap_or(url);
+    let path_part = url.split(['?', '#']).next().unwrap_or(url);
     if let Some((_, ext)) = path_part.rsplit_once('.') {
         let e = ext.to_ascii_lowercase();
         if matches!(
             e.as_str(),
-            "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "aac"
+            "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "aac" | "alac"
         ) {
-            return e;
+            return Some(e);
         }
     }
-    "mp3".to_owned()
+    None
+}
+
+fn infer_audio_ext(media_type: &str, url: &str) -> String {
+    infer_audio_ext_opt(media_type, url).unwrap_or_else(|| "mp3".to_owned())
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -6129,6 +6527,7 @@ struct SandboxPaths {
     artwork_cache_dir: PathBuf,
     lyrics_cache_dir: PathBuf,
     catalog_cache_dir: PathBuf,
+    downloads_dir: PathBuf,
 }
 
 fn sandbox_root_dir() -> PathBuf {
@@ -6161,6 +6560,7 @@ fn sandbox_paths_from_root(root: &Path) -> SandboxPaths {
         artwork_cache_dir: root.join("artwork-cache"),
         lyrics_cache_dir: root.join("lyrics-cache"),
         catalog_cache_dir: root.join("catalog-cache"),
+        downloads_dir: root.join("downloads"),
     }
 }
 
@@ -6307,6 +6707,7 @@ impl AppStore {
             session_path: stored(sandbox.session_path),
             lyrics_cache_dir: stored(sandbox.lyrics_cache_dir),
             catalog_cache_dir: stored(sandbox.catalog_cache_dir),
+            downloads_dir: stored(sandbox.downloads_dir),
             last_audio_cache_bytes: stored(0),
             last_track_id: stored(None),
             last_played_reported_id: stored(None),
@@ -6611,6 +7012,7 @@ mod tests {
             (&paths.artwork_cache_dir, "artwork-cache"),
             (&paths.lyrics_cache_dir, "lyrics-cache"),
             (&paths.catalog_cache_dir, "catalog-cache"),
+            (&paths.downloads_dir, "downloads"),
         ];
         for (path, leaf) in expected {
             assert!(
@@ -7372,5 +7774,213 @@ mod tests {
             nsh_testing::Headless::start(config).expect("headless source switch reset test starts");
         app.wait_for("id:source-switch-reset-test-ok")
             .expect("source switch reset assertions passed");
+    }
+
+    #[test]
+    fn infer_audio_ext_handles_mime_parameters_and_aliases() {
+        assert_eq!(
+            infer_audio_ext("audio/mpeg", "https://cdn.example/stream"),
+            "mp3"
+        );
+        assert_eq!(
+            infer_audio_ext("audio/mp4; codecs=\"mp4a.40.2\"", "https://cdn.example/s"),
+            "m4a"
+        );
+        assert_eq!(infer_audio_ext("audio/x-m4a", ""), "m4a");
+        assert_eq!(infer_audio_ext("audio/x-flac; charset=binary", ""), "flac");
+        assert_eq!(infer_audio_ext("audio/x-wav", ""), "wav");
+        assert_eq!(infer_audio_ext("audio/aac", ""), "aac");
+        assert_eq!(infer_audio_ext("audio/opus", ""), "opus");
+        assert_eq!(
+            infer_audio_ext(
+                "application/octet-stream",
+                "https://cdn.example/track.flac?token=1"
+            ),
+            "flac"
+        );
+        assert_eq!(infer_audio_ext("", "https://cdn.example/no-ext"), "mp3");
+    }
+
+    #[test]
+    fn download_track_to_sandbox_streams_across_redirects_writes_lrc_and_scans_local_library() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn build_minimal_wav() -> Vec<u8> {
+            let sample_rate: u32 = 8000;
+            let num_samples: u32 = 800; // 100ms mono 16-bit PCM
+            let data_bytes = num_samples * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            wav.resize(44 + data_bytes as usize, 0u8);
+            wav
+        }
+
+        let wav_bytes = build_minimal_wav();
+        let wav_expected = wav_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback download server");
+        let port = listener.local_addr().unwrap().port();
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = [0u8; 4096];
+                let n = conn.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let has_referer = req_str.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("referer: https://lx.example/")
+                });
+                if first_line.starts_with("GET /start ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/audio-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /audio-stream ") && has_referer {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/x-wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_bytes.len()
+                    );
+                    let _ = conn.write_all(head.as_bytes());
+                    let _ = conn.write_all(&wav_bytes);
+                } else {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = conn.write_all(resp.as_bytes());
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        struct MockDownloadSource {
+            stream_url: String,
+        }
+        impl MusicSource for MockDownloadSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    id: "lx-mock".into(),
+                    name: "LX Mock".into(),
+                    ..SourceInfo::default()
+                }
+            }
+            fn can(&self, what: &str) -> bool {
+                matches!(what, "stream" | "lyrics")
+            }
+            fn request_headers_for(&self, _url: &str, kind: RequestKind) -> Vec<(String, String)> {
+                if kind == RequestKind::Audio {
+                    vec![("Referer".into(), "https://lx.example/".into())]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn stream(
+                &self,
+                _id: &str,
+                quality: Quality,
+            ) -> Result<nsh_music_core::model::StreamInfo, SourceError> {
+                Ok(nsh_music_core::model::StreamInfo {
+                    url: self.stream_url.clone(),
+                    media_type: String::new(),
+                    quality: quality.as_str().to_owned(),
+                    ..nsh_music_core::model::StreamInfo::default()
+                })
+            }
+            fn lyrics(&self, _id: &str) -> Result<nsh_music_core::model::Lyrics, SourceError> {
+                Ok(nsh_music_core::model::Lyrics {
+                    lrc: "[00:01.00]Sandbox downloaded lyric".into(),
+                    ..nsh_music_core::model::Lyrics::default()
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-sandbox-download-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = sandbox_paths_from_root(&root);
+        let audio_cache =
+            nsh_music_audio::AudioCache::with_dir(paths.audio_cache_dir.clone(), 8 * 1024 * 1024)
+                .expect("init audio cache");
+
+        let src = MockDownloadSource {
+            stream_url: format!("http://127.0.0.1:{port}/start"),
+        };
+        let track = Track {
+            id: "wy:12345".into(),
+            source: "lx-mock".into(),
+            name: "Sunny Day".into(),
+            artists: vec![nsh_music_core::model::Artist {
+                id: "a1".into(),
+                name: "Jay".into(),
+                ..nsh_music_core::model::Artist::default()
+            }],
+            ..Track::default()
+        };
+
+        let saved_path = download_track_to_sandbox_blocking(
+            &track,
+            "lx-mock",
+            &src,
+            Quality::Lossless,
+            &PluginProxyConfig::direct(),
+            &audio_cache,
+            &paths.downloads_dir,
+            &paths.lyrics_cache_dir,
+            None,
+        )
+        .expect("sandbox download succeeds across redirect with preserved Referer");
+
+        assert!(saved_path.starts_with(&paths.downloads_dir));
+        assert_eq!(
+            saved_path.file_name().and_then(|n| n.to_str()),
+            Some("Sunny Day - Jay.wav")
+        );
+        assert_eq!(std::fs::read(&saved_path).unwrap(), wav_expected);
+
+        let sidecar = saved_path.with_extension("lrc");
+        assert!(sidecar.is_file(), "sidecar .lrc must be written");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "[00:01.00]Sandbox downloaded lyric"
+        );
+
+        // No leftover .part files inside sandbox downloads directory.
+        let leftover_parts = std::fs::read_dir(&paths.downloads_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
+            .count();
+        assert_eq!(leftover_parts, 0);
+
+        // LocalMusicSource scans sandbox downloads directory and loads both the track & sidecar lyrics.
+        let local = LocalMusicSource::with_storage(
+            vec![paths.downloads_dir.clone()],
+            paths.local_covers_dir.clone(),
+            Some(paths.local_library_path.clone()),
+        );
+        let tracks = local.all_tracks();
+        assert_eq!(tracks.len(), 1);
+        let scanned_lyrics = local.lyrics(&tracks[0].id).expect("read sidecar lyrics");
+        assert!(scanned_lyrics.lrc.contains("Sandbox downloaded lyric"));
+
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

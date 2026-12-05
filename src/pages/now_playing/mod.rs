@@ -1958,8 +1958,13 @@ fn build_song_more_actions(store: AppStore) -> Vec<ContextMenuAction> {
         );
     }
     if store.can_download_track(&tr) {
+        let dl_label = if store.is_mobile_runtime() {
+            store.t("track.download_local")
+        } else {
+            store.t("track.download")
+        };
         actions.push(
-            ContextMenuAction::new(store.t("track.download"), {
+            ContextMenuAction::new(dl_label, {
                 let t = tr.clone();
                 move || store.download_track(t.clone())
             })

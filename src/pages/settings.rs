@@ -43,8 +43,8 @@ use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
     DeviceForm, Elevated, Elevation, Icon, compat_badge_text, confirm_destructive, empty_state,
     empty_state_with_actions, format_bytes, ghost_button, icon, icon_button_sized, loading_spinner,
-    motion, pill_button, primary_button, styled_input, styled_select, styled_slider, styled_switch,
-    theme,
+    motion, pill_button, primary_button, styled_input, styled_multiline_input, styled_select,
+    styled_slider, styled_switch, theme,
 };
 
 const WEB_SIGN_IN_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
@@ -2132,10 +2132,27 @@ fn local_music_folders_card(store: AppStore, form: DeviceForm) -> View {
         )
         .child(rescan_btn);
 
+    let mobile_sandbox_hint = is_mobile_ui(store, form).then(|| {
+        let dl_path = store.downloads_dir().to_string_lossy().into_owned();
+        text(move || {
+            store.t_fmt(
+                "settings.sandbox_downloads_hint",
+                &[("path", dl_path.as_str())],
+            )
+        })
+        .text_size(px(font_size::CAPTION))
+        .text_color(theme::muted_fg)
+    });
+
     settings_card(
         move || store.t("settings.section.library"),
         Icon::Library,
-        view().w_full().gap_3p5().child(folders_list).child(actions),
+        view()
+            .w_full()
+            .gap_3p5()
+            .child(folders_list)
+            .children(mobile_sandbox_hint)
+            .child(actions),
     )
 }
 
@@ -2771,7 +2788,49 @@ fn compat_badge_meta(store: AppStore, plugin: &PluginSummary) -> (PluginCompatLe
     }
 }
 
-/// Renders typed `SettingDef` controls (`boolean`, `select`, `password`, text)
+/// Determines whether a plugin `SettingDef` should use a multiline text area
+/// (supporting explicit `textarea`/`multiline`/`code`/`script` kinds as well as
+/// upstream `mygo-music` plugins like `lx-source` whose `scriptUrls`/`script`
+/// fields omit `type`).
+fn is_multiline_setting(def: &SettingDef, initial: &str) -> bool {
+    let kind = def.kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "textarea" | "multiline" | "code" | "script") {
+        return true;
+    }
+    if matches!(
+        kind.as_str(),
+        "password" | "secret" | "boolean" | "bool" | "switch" | "select"
+    ) {
+        return false;
+    }
+    if initial.contains('\n') {
+        return true;
+    }
+    let key = def.key.trim().to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "script"
+            | "scripts"
+            | "scripturls"
+            | "script_urls"
+            | "sourceurls"
+            | "source_urls"
+            | "urls"
+            | "rules"
+            | "customscript"
+            | "custom_script"
+    ) {
+        return true;
+    }
+    let help_lower = def.help.to_ascii_lowercase();
+    help_lower.contains("new line")
+        || help_lower.contains("newline")
+        || help_lower.contains("one per line")
+        || def.help.contains("换行")
+        || def.help.contains("每行")
+}
+
+/// Renders typed `SettingDef` controls (`boolean`, `select`, `password`, text, multiline)
 /// with `help` text, clickable `link` via `store.open_external_url`, and
 /// dirty-tracked Save / Discard buttons.
 fn render_typed_settings_form(
@@ -2864,6 +2923,7 @@ fn render_typed_settings_form(
             }
             _ => {
                 let is_secret = matches!(kind_lower.as_str(), "password" | "secret");
+                let is_multiline = !is_secret && is_multiline_setting(&def, &initial);
                 let draft = signal(initial.clone());
                 let saved = signal(initial);
                 text_fields.push(TextFieldState {
@@ -2872,10 +2932,16 @@ fn render_typed_settings_form(
                     saved,
                 });
 
-                let mut input_el = styled_input(draft, label.clone())
-                    .w_full()
-                    .auto_capitalize(AutoCapitalize::None)
-                    .auto_correct(false);
+                let field_tid = format!("plugin-setting-{plugin_id}-{}", def.key);
+                let mut input_el = if is_multiline {
+                    styled_multiline_input(draft, label.clone())
+                } else {
+                    styled_input(draft, label.clone())
+                }
+                .test_id(&field_tid)
+                .w_full()
+                .auto_capitalize(AutoCapitalize::None)
+                .auto_correct(false);
                 if is_secret {
                     input_el = input_el.masked(true);
                 }
@@ -2934,6 +3000,7 @@ fn render_typed_settings_form(
         let fields_save = Rc::clone(&fields_rc);
         let fields_discard = Rc::clone(&fields_rc);
         let pid_save = plugin_id;
+        let save_tid = format!("plugin-settings-save-{pid_save}");
 
         let is_dirty =
             computed(move || fields_dirty.iter().any(|f| f.draft.get() != f.saved.get()));
@@ -3005,6 +3072,7 @@ fn render_typed_settings_form(
                                 move || store.t("common.save_changes"),
                                 save_changes.clone(),
                             )
+                            .test_id(&save_tid)
                             .min_h(min_h),
                         )
                 },
@@ -5030,4 +5098,48 @@ pub fn web_sign_in_modal(
                     .disabled(move || cookie_input.with(|s| s.trim().is_empty())),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_multiline_setting;
+    use nsh_music_core::model::SettingDef;
+
+    #[test]
+    fn multiline_setting_detection_covers_explicit_and_lx_source_fields() {
+        let mk = |key: &str, kind: &str, help: &str| SettingDef {
+            key: key.to_owned(),
+            label: key.to_owned(),
+            help: help.to_owned(),
+            link: String::new(),
+            kind: kind.to_owned(),
+            options: Vec::new(),
+        };
+
+        assert!(is_multiline_setting(&mk("custom", "textarea", ""), ""));
+        assert!(is_multiline_setting(&mk("custom", "multiline", ""), ""));
+        assert!(is_multiline_setting(&mk("scriptUrls", "text", ""), ""));
+        assert!(is_multiline_setting(&mk("script", "text", ""), ""));
+        assert!(is_multiline_setting(
+            &mk(
+                "links",
+                "text",
+                "One link per line, separated by new lines."
+            ),
+            ""
+        ));
+        assert!(is_multiline_setting(
+            &mk("links", "text", "多个地址请用换行分隔"),
+            ""
+        ));
+        assert!(is_multiline_setting(&mk("notes", "text", ""), "a\nb"));
+        assert!(!is_multiline_setting(
+            &mk("platform", "text", "wy or tx"),
+            ""
+        ));
+        assert!(!is_multiline_setting(
+            &mk("script", "password", "secret"),
+            "a\nb"
+        ));
+    }
 }
