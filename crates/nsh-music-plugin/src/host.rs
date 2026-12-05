@@ -3561,6 +3561,292 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     return _nativeUtf8Decode(ensureContiguousU8(u8), Boolean(fatal));
   }
 
+  function escapeMultipartParam(value) {
+    return String(value)
+      .replace(/\r/g, "%0D")
+      .replace(/\n/g, "%0A")
+      .replace(/"/g, "%22");
+  }
+
+  function toBinaryBytes(val) {
+    if (val instanceof Uint8Array) return ensureContiguousU8(val);
+    if (val instanceof ArrayBuffer) return new Uint8Array(val);
+    if (ArrayBuffer.isView(val)) {
+      return ensureContiguousU8(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
+    }
+    return null;
+  }
+
+  if (typeof globalThis.Headers !== "function") {
+    class Headers {
+      constructor(init) {
+        this._map = new Map();
+        this._setCookies = [];
+        if (init instanceof Headers) {
+          for (const [k, v] of init.entries()) this.append(k, v);
+          for (const c of init.getSetCookie()) this._setCookies.push(c);
+        } else if (Array.isArray(init)) {
+          for (const pair of init) {
+            if (pair && pair.length >= 2) this.append(pair[0], pair[1]);
+          }
+        } else if (init && typeof init[Symbol.iterator] === "function") {
+          for (const pair of init) {
+            if (pair && pair.length >= 2) this.append(pair[0], pair[1]);
+          }
+        } else if (init && typeof init === "object") {
+          for (const k of Object.keys(init)) this.append(k, init[k]);
+        }
+      }
+      append(name, value) {
+        const k = String(name).toLowerCase();
+        const v = String(value);
+        if (k === "set-cookie") this._setCookies.push(v);
+        if (this._map.has(k)) this._map.set(k, this._map.get(k) + ", " + v);
+        else this._map.set(k, v);
+      }
+      set(name, value) {
+        const k = String(name).toLowerCase();
+        const v = String(value);
+        if (k === "set-cookie") this._setCookies = [v];
+        this._map.set(k, v);
+      }
+      get(name) {
+        const k = String(name).toLowerCase();
+        return this._map.has(k) ? this._map.get(k) : null;
+      }
+      has(name) {
+        return this._map.has(String(name).toLowerCase());
+      }
+      delete(name) {
+        const k = String(name).toLowerCase();
+        if (k === "set-cookie") this._setCookies = [];
+        this._map.delete(k);
+      }
+      getSetCookie() {
+        return this._setCookies.slice();
+      }
+      keys() { return this._map.keys(); }
+      values() { return this._map.values(); }
+      entries() { return this._map.entries(); }
+      forEach(cb, thisArg) {
+        for (const [k, v] of this._map.entries()) cb.call(thisArg, v, k, this);
+      }
+      [Symbol.iterator]() { return this.entries(); }
+    }
+    globalThis.Headers = Headers;
+  }
+
+  if (typeof globalThis.FormData !== "function") {
+    class FormData {
+      constructor() {
+        this._entries = [];
+      }
+      _normalizeEntry(name, value, filename) {
+        const key = String(name);
+        const bin = toBinaryBytes(value);
+        if (bin) {
+          return [key, bin, filename !== undefined ? String(filename) : "blob"];
+        }
+        if (value && typeof value === "object" && toBinaryBytes(value.bytes || value.data)) {
+          const data = toBinaryBytes(value.bytes || value.data);
+          const fname = filename !== undefined
+            ? String(filename)
+            : (typeof value.name === "string" && value.name ? value.name : "blob");
+          const ctype = typeof value.type === "string" && value.type
+            ? value.type
+            : "application/octet-stream";
+          return [key, { __nshBinary: data, type: ctype }, fname];
+        }
+        return [key, String(value), undefined];
+      }
+      append(name, value, filename) {
+        this._entries.push(this._normalizeEntry(name, value, filename));
+      }
+      set(name, value, filename) {
+        const entry = this._normalizeEntry(name, value, filename);
+        const key = entry[0];
+        let replaced = false;
+        const next = [];
+        for (const item of this._entries) {
+          if (item[0] === key) {
+            if (!replaced) {
+              next.push(entry);
+              replaced = true;
+            }
+          } else {
+            next.push(item);
+          }
+        }
+        if (!replaced) next.push(entry);
+        this._entries = next;
+      }
+      delete(name) {
+        const key = String(name);
+        this._entries = this._entries.filter(([k]) => k !== key);
+      }
+      get(name) {
+        const key = String(name);
+        const found = this._entries.find(([k]) => k === key);
+        if (!found) return null;
+        return found[1] && found[1].__nshBinary ? found[1].__nshBinary : found[1];
+      }
+      getAll(name) {
+        const key = String(name);
+        return this._entries
+          .filter(([k]) => k === key)
+          .map(([, v]) => (v && v.__nshBinary ? v.__nshBinary : v));
+      }
+      has(name) {
+        const key = String(name);
+        return this._entries.some(([k]) => k === key);
+      }
+      keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+      values() {
+        return this._entries
+          .map(([, v]) => (v && v.__nshBinary ? v.__nshBinary : v))[Symbol.iterator]();
+      }
+      entries() {
+        return this._entries
+          .map(([k, v]) => [k, v && v.__nshBinary ? v.__nshBinary : v])[Symbol.iterator]();
+      }
+      forEach(cb, thisArg) {
+        for (const [k, v] of this._entries) {
+          cb.call(thisArg, v && v.__nshBinary ? v.__nshBinary : v, k, this);
+        }
+      }
+      [Symbol.iterator]() { return this.entries(); }
+    }
+    globalThis.FormData = FormData;
+  }
+
+  function enhanceResponseHeaders(hdrs) {
+    if (!hdrs || typeof hdrs !== "object") return hdrs;
+    const readEntries = () => (typeof hdrs.entries === "function" ? hdrs.entries() : []);
+    if (typeof hdrs.forEach !== "function") {
+      Object.defineProperty(hdrs, "forEach", {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value(cb, thisArg) {
+          for (const [k, v] of readEntries()) cb.call(thisArg, v, k, hdrs);
+        },
+      });
+    }
+    if (typeof hdrs.keys !== "function") {
+      Object.defineProperty(hdrs, "keys", {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value() {
+          return readEntries().map(([k]) => k)[Symbol.iterator]();
+        },
+      });
+    }
+    if (typeof hdrs.values !== "function") {
+      Object.defineProperty(hdrs, "values", {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value() {
+          return readEntries().map(([, v]) => v)[Symbol.iterator]();
+        },
+      });
+    }
+    if (typeof hdrs[Symbol.iterator] !== "function") {
+      Object.defineProperty(hdrs, Symbol.iterator, {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value() {
+          return readEntries()[Symbol.iterator]();
+        },
+      });
+    }
+    return hdrs;
+  }
+
+  function normalizeRequestHeaders(rawHeaders) {
+    const out = {};
+    if (!rawHeaders || typeof rawHeaders !== "object") return out;
+    if (typeof rawHeaders.forEach === "function" && typeof rawHeaders.get === "function") {
+      rawHeaders.forEach((v, k) => {
+        out[String(k)] = String(v);
+      });
+      return out;
+    }
+    if (Array.isArray(rawHeaders) || typeof rawHeaders[Symbol.iterator] === "function") {
+      for (const pair of rawHeaders) {
+        if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
+      }
+      return out;
+    }
+    for (const k of Object.keys(rawHeaders)) {
+      const v = rawHeaders[k];
+      if (v !== undefined && v !== null) out[k] = String(v);
+    }
+    return out;
+  }
+
+  function findHeaderKey(hdrObj, targetLower) {
+    for (const k of Object.keys(hdrObj)) {
+      if (k.toLowerCase() === targetLower) return k;
+    }
+    return null;
+  }
+
+  function serializeFormData(formData) {
+    const rand = _nativeRandomBytes(16);
+    let hex = "";
+    for (let i = 0; i < rand.length; i++) hex += rand[i].toString(16).padStart(2, "0");
+    const boundary = "----nshFormBoundary" + hex;
+    const encoder = new globalThis.TextEncoder();
+    const chunks = [];
+    let totalLen = 0;
+    const pushBytes = (bytes) => {
+      chunks.push(bytes);
+      totalLen += bytes.byteLength;
+    };
+    const pushStr = (s) => pushBytes(encoder.encode(s));
+
+    for (const [name, value, filename] of formData._entries) {
+      pushStr("--" + boundary + "\r\n");
+      const escapedName = escapeMultipartParam(name);
+      if (value instanceof Uint8Array) {
+        const escapedFile = escapeMultipartParam(filename || "blob");
+        pushStr(
+          `Content-Disposition: form-data; name="${escapedName}"; filename="${escapedFile}"\r\n` +
+          "Content-Type: application/octet-stream\r\n\r\n"
+        );
+        pushBytes(value);
+        pushStr("\r\n");
+      } else if (value && value.__nshBinary instanceof Uint8Array) {
+        const escapedFile = escapeMultipartParam(filename || "blob");
+        pushStr(
+          `Content-Disposition: form-data; name="${escapedName}"; filename="${escapedFile}"\r\n` +
+          `Content-Type: ${value.type || "application/octet-stream"}\r\n\r\n`
+        );
+        pushBytes(value.__nshBinary);
+        pushStr("\r\n");
+      } else {
+        pushStr(`Content-Disposition: form-data; name="${escapedName}"\r\n\r\n`);
+        pushStr(String(value));
+        pushStr("\r\n");
+      }
+    }
+    pushStr("--" + boundary + "--\r\n");
+
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      body: merged,
+      contentType: "multipart/form-data; boundary=" + boundary,
+    };
+  }
+
   // Web Fetch Response wrapper backed by a `ReadableStream`-compatible `response.body`.
   function wrapFetchResponse(raw) {
     const rawBytes = raw && raw.bodyBytes instanceof Uint8Array
@@ -3679,13 +3965,15 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
       },
     });
 
+    const headers = enhanceResponseHeaders(raw.headers);
+
     const resp = {
       ok: Boolean(raw.ok),
       status: raw.status,
       statusText: raw.statusText,
       url: raw.url,
       redirected: Boolean(raw.redirected),
-      headers: raw.headers,
+      headers,
       body: bodyStream,
       get bodyUsed() {
         return bodyUsed;
@@ -3713,7 +4001,7 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
           statusText: raw.statusText,
           url: raw.url,
           redirected: raw.redirected,
-          headers: raw.headers,
+          headers,
           bodyBytes: new Uint8Array(rawBytes),
         });
       },
@@ -3721,7 +4009,7 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     return resp;
   }
 
-  // Wrap native `fetch` to wire `AbortSignal`, `URL` inputs, `URLSearchParams` bodies, and `ReadableStream` responses.
+  // Wrap native `fetch` to wire `AbortSignal`, `URL` inputs, `Headers`, `FormData`, `URLSearchParams` bodies, and `ReadableStream` responses.
   const _nativeFetch = globalThis.__nshFetch;
   const _nativeAbortFetch = globalThis.__nshAbortFetch;
   delete globalThis.__nshFetch;
@@ -3736,8 +4024,33 @@ fn install_js_polyfills<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
       return Promise.reject(err);
     }
     let forwarded = opts;
-    if (opts && opts.body instanceof globalThis.URLSearchParams) {
-      forwarded = { ...opts, body: opts.body.toString() };
+    if (opts && typeof opts === "object") {
+      const isFormData = opts.body instanceof globalThis.FormData;
+      const isSearchParams = opts.body instanceof globalThis.URLSearchParams;
+      const needsHeaderNorm = opts.headers && (
+        opts.headers instanceof globalThis.Headers ||
+        Array.isArray(opts.headers) ||
+        (typeof opts.headers.forEach === "function" && typeof opts.headers.get === "function") ||
+        typeof opts.headers[Symbol.iterator] === "function"
+      );
+      if (isFormData) {
+        const serialized = serializeFormData(opts.body);
+        const headers = normalizeRequestHeaders(opts.headers);
+        const ctKey = findHeaderKey(headers, "content-type");
+        if (!ctKey || !/boundary\s*=/i.test(headers[ctKey])) {
+          if (ctKey) delete headers[ctKey];
+          headers["Content-Type"] = serialized.contentType;
+        }
+        forwarded = { ...opts, headers, body: serialized.body };
+      } else if (isSearchParams) {
+        const headers = normalizeRequestHeaders(opts.headers);
+        if (!findHeaderKey(headers, "content-type")) {
+          headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+        }
+        forwarded = { ...opts, headers, body: opts.body.toString() };
+      } else if (needsHeaderNorm) {
+        forwarded = { ...opts, headers: normalizeRequestHeaders(opts.headers) };
+      }
     }
     const reqId = (_nextFetchSeq++) * 2 + 1;
     let onAbort = null;

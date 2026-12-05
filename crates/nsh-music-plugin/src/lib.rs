@@ -2600,4 +2600,412 @@ mod tests {
         mgr.shutdown_all();
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn web_fetch_headers_iteration_and_form_data_multipart_work() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_txt = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_txt.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let req_head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let req_body = String::from_utf8_lossy(&buf[end..]).into_owned();
+
+                let mut ct = String::new();
+                let mut custom = String::new();
+                for line in req_head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-type") {
+                            ct = v.trim().to_owned();
+                        } else if k.trim().eq_ignore_ascii_case("x-lx-test") {
+                            custom = v.trim().to_owned();
+                        }
+                    }
+                }
+                let resp_json = serde_json::json!({
+                    "contentType": ct,
+                    "custom": custom,
+                    "body": req_body,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/json\r\n\
+                     X-Server-Tag: lx-compat\r\n\
+                     X-Multi-Val: alpha\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let root = temp_workspace("web-fetch-headers-formdata");
+        let fixture = root.join("fixture-formdata");
+        fs::create_dir_all(&fixture).unwrap();
+
+        fs::write(
+            fixture.join("plugin.json"),
+            r#"{
+                "id": "formdata-demo",
+                "name": "FormData Demo",
+                "main": "index.js",
+                "permissions": {
+                    "network": ["127.0.0.1"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            fixture.join("index.js"),
+            format!(
+                r#"
+                export async function getTrack(id) {{
+                    const form = new FormData();
+                    form.append("song", "晴天");
+                    form.append("quality", "flac");
+                    form.set("quality", "320k");
+                    form.append("extra", "drop");
+                    form.delete("extra");
+                    form.append("bin", new Uint8Array([65, 66, 67]), "clip.bin");
+                    const fdSnapshot = `${{form.get("song")}}|${{form.getAll("quality").join(",")}}|${{form.has("extra")}}`;
+
+                    const reqHeaders = new Headers({{ "X-Lx-Test": "from-headers-class" }});
+                    const resp = await fetch("http://127.0.0.1:{port}/upload", {{
+                        method: "POST",
+                        headers: reqHeaders,
+                        body: form
+                    }});
+                    const cloned = resp.clone();
+                    const seen = {{}};
+                    resp.headers.forEach((value, key) => {{
+                        seen[key] = value;
+                    }});
+                    const iterPairs = [];
+                    for (const [k, v] of cloned.headers) {{
+                        if (k === "x-server-tag" || k === "x-multi-val") iterPairs.push(`${{k}}=${{v}}`);
+                    }}
+                    iterPairs.sort();
+                    const payload = await resp.json();
+
+                    const sp = new URLSearchParams();
+                    sp.append("q", "周杰伦");
+                    const resp2 = await fetch("http://127.0.0.1:{port}/form", {{
+                        method: "POST",
+                        body: sp
+                    }});
+                    const payload2 = await resp2.json();
+
+                    const boundaryOk = payload.contentType.startsWith("multipart/form-data; boundary=");
+                    const bodyOk =
+                        payload.body.includes('name="song"') &&
+                        payload.body.includes("晴天") &&
+                        payload.body.includes('name="quality"') &&
+                        payload.body.includes("320k") &&
+                        payload.body.includes('filename="clip.bin"') &&
+                        payload.body.includes("ABC");
+                    const spOk =
+                        payload2.contentType.includes("application/x-www-form-urlencoded") &&
+                        payload2.body.includes("q=%E5%91%A8%E6%9D%B0%E4%BC%A6");
+
+                    return {{
+                        id,
+                        name: `${{fdSnapshot}}|ct=${{boundaryOk}}|body=${{bodyOk}}|hdr=${{payload.custom}}|foreach=${{seen["x-server-tag"]}}|iter=${{iterPairs.join(",")}}|sp=${{spOk}}`,
+                        duration: 1000
+                    }};
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+
+        let mgr = PluginManager::new(root.join("plugins"), root.join("data")).unwrap();
+        let src = mgr
+            .install_from_dir(&fixture)
+            .expect("install formdata demo");
+        let track = src
+            .get_track("fd-1")
+            .expect("Headers + FormData fetch succeeds");
+        assert_eq!(
+            track.name,
+            "晴天|320k|false|ct=true|body=true|hdr=from-headers-class|foreach=lx-compat|iter=x-multi-val=alpha,x-server-tag=lx-compat|sp=true"
+        );
+
+        mgr.shutdown_all();
+        let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "live network check against github.com and LX catalog"]
+    fn live_install_and_query_lx_source_plugin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local LX mock server");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let n = match conn.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let end = header_end.unwrap_or(buf.len());
+                        let req_head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let req_body = String::from_utf8_lossy(&buf[end..]).into_owned();
+                        let first_line = req_head.lines().next().unwrap_or("");
+
+                        let (status, content_type, extra_hdr, body_bytes): (
+                            &str,
+                            &str,
+                            &str,
+                            Vec<u8>,
+                        ) = if first_line.starts_with("POST /resolve ") {
+                            let has_multipart = req_head
+                                .to_ascii_lowercase()
+                                .contains("multipart/form-data; boundary=")
+                                && req_body.contains("name=\"quality\"")
+                                && req_body.contains("name=\"sig\"");
+                            let payload = serde_json::json!({
+                                "ok": has_multipart,
+                                "url": format!("http://127.0.0.1:{port}/audio/track.flac"),
+                            })
+                            .to_string();
+                            (
+                                "200 OK",
+                                "application/json",
+                                "X-Lx-Check: hdr-ok\r\n",
+                                payload.into_bytes(),
+                            )
+                        } else if first_line.starts_with("GET /script1.js ") {
+                            let script = format!(
+                                r#"/**
+ * @name Mac 验证远程源
+ * @version 1.0.0
+ * @author nsh-verify
+ */
+const {{ EVENT_NAMES, request, on, send, utils }} = globalThis.lx;
+send(EVENT_NAMES.inited, {{
+  sources: {{
+    wy: {{ type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] }},
+    tx: {{ type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] }},
+  }},
+}});
+on(EVENT_NAMES.request, ({{ source, action, info }}) => {{
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'));
+  const sig = utils.crypto.md5(`${{source}}:${{info.musicInfo.songmid}}`);
+  return new Promise((resolve, reject) => {{
+    request('http://127.0.0.1:{port}/resolve', {{
+      method: 'POST',
+      formData: {{ quality: info.type, sig }},
+    }}, (err, resp) => {{
+      if (err) return reject(err);
+      if (!resp || !resp.body || !resp.body.ok) return reject(new Error('formData failed'));
+      if (!resp.headers || resp.headers['x-lx-check'] !== 'hdr-ok') {{
+        return reject(new Error('response headers missing: ' + JSON.stringify(resp.headers)));
+      }}
+      resolve(resp.body.url);
+    }});
+  }});
+}});
+"#
+                            );
+                            ("200 OK", "application/javascript", "", script.into_bytes())
+                        } else if first_line.starts_with("GET /audio/track.flac ") {
+                            (
+                                "200 OK",
+                                "audio/flac",
+                                "",
+                                b"fLaC-mock-audio-bytes".to_vec(),
+                            )
+                        } else {
+                            ("404 Not Found", "text/plain", "", b"not found".to_vec())
+                        };
+
+                        let resp_head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_bytes.len()
+                        );
+                        let _ = conn.write_all(resp_head.as_bytes());
+                        let _ = conn.write_all(&body_bytes);
+                        let _ = conn.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = temp_workspace("live-lx-source");
+        let mgr = PluginManager::new(root.join("plugins"), root.join("data")).unwrap();
+
+        let pending = mgr
+            .stage_from_github("jfeng018/mygo-music-lx-source")
+            .expect("stage jfeng018/mygo-music-lx-source from GitHub");
+        assert_eq!(pending.id, "lx-source");
+        assert!(pending.process_commands.is_empty());
+
+        let src = mgr
+            .confirm_staged(&pending, true)
+            .expect("confirm and load lx-source");
+
+        for cap in ["home", "browse", "search", "stream", "lyrics", "account"] {
+            assert!(src.can(cap), "expected lx-source capability `{cap}`");
+        }
+        assert_eq!(
+            src.compatibility_info().level,
+            nsh_music_core::source::PluginCompatLevel::FullNative
+        );
+
+        let home_before = src.home().expect("lx-source home() before script");
+        assert!(!home_before.sections.is_empty());
+
+        // Configure remote LX script URL via multiline setting (also tests newline parsing).
+        src.set_setting(
+            "scriptUrls",
+            &format!("http://127.0.0.1:{port}/script1.js\n"),
+        )
+        .expect("set scriptUrls");
+
+        let home_after = src.home().expect("lx-source home() after scriptUrls");
+        let has_loaded_script = home_after
+            .sections
+            .iter()
+            .any(|s| s.links.iter().any(|l| l.title.contains("Mac 验证远程源")));
+        assert!(
+            has_loaded_script,
+            "expected loaded script name in home sections: {:?}",
+            home_after.sections
+        );
+
+        let sources_page = src.browse("sources").expect("lx-source browse(sources)");
+        assert!(
+            sources_page
+                .sections
+                .iter()
+                .any(|s| s.title.contains("Mac 验证远程源")),
+            "expected loaded script in sources page: {:?}",
+            sources_page.sections
+        );
+
+        // Live catalog search (wy/tx public API).
+        let search_res = src
+            .search("晴天", SearchKind::Tracks, 0)
+            .expect("lx-source live search('晴天')");
+        assert!(
+            !search_res.tracks.is_empty(),
+            "expected non-empty live search tracks for 晴天"
+        );
+        let first = &search_res.tracks[0];
+        println!(
+            "[mac-verify] lx-source search returned {} tracks; first = {} - {} (id={})",
+            search_res.tracks.len(),
+            first.name,
+            first.artist_names(),
+            first.id
+        );
+
+        // Live lyrics lookup.
+        let lrc = src.lyrics(&first.id).expect("lx-source live lyrics()");
+        println!(
+            "[mac-verify] lx-source lyrics len={} lines={}",
+            lrc.lrc.len(),
+            lrc.lines.len()
+        );
+
+        // Full stream resolution through `lx-source` -> `globalThis.lx` -> `lx.request({ formData })` + `resp.headers`.
+        let stream_info = src
+            .stream(&first.id, Quality::Lossless)
+            .expect("lx-source stream() via custom LX script with FormData + response.headers");
+        println!(
+            "[mac-verify] lx-source stream resolved: url={} type={} quality={}",
+            stream_info.url, stream_info.media_type, stream_info.quality
+        );
+        // `mygo-music-lx-source` intentionally upgrades `http://` play URLs to `https://` via `secure(raw)`.
+        assert_eq!(
+            stream_info.url,
+            format!("https://127.0.0.1:{port}/audio/track.flac")
+        );
+        assert_eq!(stream_info.media_type, "flac");
+        assert_eq!(stream_info.quality, "lossless");
+
+        stop.store(true, Ordering::Relaxed);
+        mgr.shutdown_all();
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&root);
+    }
 }
