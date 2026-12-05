@@ -1780,6 +1780,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         let server_payload = payload.clone();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
 
         let srv = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
@@ -1789,6 +1790,10 @@ mod tests {
             // that previously crashed IsoMp4Reader with SeekError(Unseekable)).
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
             socket.write_all(hdr.as_bytes()).await.expect("write hdr");
+            socket.flush().await.expect("flush hdr");
+            // Hold the body/EOF until the test asserts pre-EOF `byte_len() == None`
+            // so a fast loopback read cannot race ahead and populate `st.total_size`.
+            let _ = release_rx.await;
             socket.write_all(&server_payload).await.expect("write body");
             let _ = socket.shutdown().await;
         });
@@ -1804,6 +1809,7 @@ mod tests {
             "stream without Content-Length must report is_seekable() == false"
         );
 
+        let _ = release_tx.send(());
         let mut received = Vec::new();
         stream.read_to_end(&mut received).expect("read to end");
         assert_eq!(received, payload);
