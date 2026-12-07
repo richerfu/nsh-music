@@ -3,10 +3,13 @@
 //! `AudioEngine`, and `ArtworkLoader`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -39,7 +42,13 @@ use crate::state::artwork::ArtworkLoader;
 use crate::state::updater::{
     self, AppUpdateState, RelaunchStrategy, UpdateCheckOutcome, UpdateError, UpdateProgress,
 };
-use crate::ui::{overlays::ToastController, theme};
+use crate::ui::{
+    overlays::{
+        MAIN_WINDOW_ID, SETTINGS_WINDOW_ID, ToastController, current_popup_window_id,
+        with_window_scope,
+    },
+    theme,
+};
 
 const LYRICS_MEM_CACHE_MAX: usize = 128;
 const COMMENTS_MEM_CACHE_MAX: usize = 64;
@@ -387,6 +396,76 @@ pub enum NowPlayingPanel {
     Podcast,
 }
 
+/// Top-level window identity for scoping popups (toasts and modals).
+///
+/// On non-desktop platforms (iOS, Android, HarmonyOS, Web) the app runs inside
+/// a single root surface ([`AppWindow::Main`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppWindow {
+    #[default]
+    Main,
+    Settings,
+}
+
+impl AppWindow {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Main => MAIN_WINDOW_ID,
+            Self::Settings => SETTINGS_WINDOW_ID,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            SETTINGS_WINDOW_ID => Self::Settings,
+            _ => Self::Main,
+        }
+    }
+}
+
+struct ScopedWindowFuture<F> {
+    window_id: Option<SharedString>,
+    inner: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for ScopedWindowFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let scope = self.window_id.clone();
+        with_window_scope(scope, || self.inner.as_mut().poll(cx))
+    }
+}
+
+fn resolve_popup_window_id(
+    requested: Option<&str>,
+    settings_window_open: Signal<bool>,
+    focused_window: Signal<AppWindow>,
+) -> SharedString {
+    if !os().is_desktop() {
+        return SharedString::from(MAIN_WINDOW_ID);
+    }
+    let settings_open = settings_window_open.get_untracked();
+    match requested {
+        Some(SETTINGS_WINDOW_ID) => {
+            if settings_open {
+                SharedString::from(SETTINGS_WINDOW_ID)
+            } else {
+                SharedString::from(MAIN_WINDOW_ID)
+            }
+        }
+        Some(MAIN_WINDOW_ID) => SharedString::from(MAIN_WINDOW_ID),
+        Some(other) => SharedString::from(other.to_owned()),
+        None => {
+            if settings_open && focused_window.get_untracked() == AppWindow::Settings {
+                SharedString::from(SETTINGS_WINDOW_ID)
+            } else {
+                SharedString::from(MAIN_WINDOW_ID)
+            }
+        }
+    }
+}
+
 /// Active app-level modal dialog or mobile sheet.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -541,10 +620,12 @@ pub struct AppStore {
     pub main_window_focus_seq: Signal<u64>,
     pub settings_window_open: Signal<bool>,
     pub settings_window_focus_seq: Signal<u64>,
+    pub focused_window: Signal<AppWindow>,
     pub settings_section: Signal<SettingsSection>,
     pub locale: Signal<Locale>,
     pub theme_override: Signal<ThemeMode>,
     pub active_modal: Signal<ActiveModal>,
+    pub active_modal_window: Signal<AppWindow>,
     pub app_update_state: Signal<AppUpdateState>,
     pub toasts: ToastController,
 
@@ -576,6 +657,7 @@ pub struct AppStore {
     pending_remote_raise: Stored<Arc<AtomicBool>>,
     pending_remote_quit: Stored<Arc<AtomicBool>>,
     signing_in_source_id: Stored<Option<String>>,
+    signing_in_window: Stored<Option<AppWindow>>,
     hydrate_gen: Stored<u64>,
     playback_gen: Stored<u64>,
     search_suggest_gen: Stored<u64>,
@@ -892,6 +974,12 @@ impl AppStore {
         }
         let initial_is_local = initial_source_id == LocalMusicSource::SOURCE_ID;
 
+        let settings_window_open = signal(false);
+        let focused_window = signal(AppWindow::Main);
+        let toasts = ToastController::with_window_resolver(move |requested| {
+            resolve_popup_window_id(requested, settings_window_open, focused_window)
+        });
+
         let store = Self {
             route: signal(Route::Home),
             nav_history: signal(vec![Route::Home]),
@@ -984,14 +1072,16 @@ impl AppStore {
             settings: signal(settings),
             main_window_open: signal(true),
             main_window_focus_seq: signal(0),
-            settings_window_open: signal(false),
+            settings_window_open,
             settings_window_focus_seq: signal(0),
+            focused_window,
             settings_section: signal(SettingsSection::General),
             locale: signal(initial_locale),
             theme_override: signal(initial_theme),
             active_modal: signal(ActiveModal::None),
+            active_modal_window: signal(AppWindow::Main),
             app_update_state: signal(AppUpdateState::Idle),
-            toasts: ToastController::new(),
+            toasts,
 
             local: stored(local),
             plugin_mgr: stored(plugin_mgr),
@@ -1020,6 +1110,7 @@ impl AppStore {
             pending_remote_raise: stored(pending_remote_raise),
             pending_remote_quit: stored(pending_remote_quit),
             signing_in_source_id: stored(None),
+            signing_in_window: stored(None),
             hydrate_gen: stored(0),
             playback_gen: stored(0),
             search_suggest_gen: stored(0),
@@ -1088,9 +1179,23 @@ impl AppStore {
         store
     }
 
-    fn spawn_app(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        self.root_owner.run(|| {
-            spawn(future);
+    fn spawn_app(&self, future: impl Future<Output = ()> + 'static) {
+        let origin = current_popup_window_id();
+        self.root_owner.run(move || {
+            spawn(ScopedWindowFuture {
+                window_id: origin,
+                inner: Box::pin(future),
+            });
+        });
+    }
+
+    fn spawn_app_in(&self, target: AppWindow, future: impl Future<Output = ()> + 'static) {
+        let window_id = Some(SharedString::from(target.id()));
+        self.root_owner.run(move || {
+            spawn(ScopedWindowFuture {
+                window_id,
+                inner: Box::pin(future),
+            });
         });
     }
 
@@ -1307,11 +1412,57 @@ impl AppStore {
         self.downloads_dir.get()
     }
 
+    /// Records which top-level desktop window currently holds user focus.
+    pub fn set_focused_window(&self, window: AppWindow) {
+        let clamped = self.clamp_popup_window(window);
+        if self.focused_window.get_untracked() != clamped {
+            self.focused_window.set(clamped);
+        }
+    }
+
+    fn clamp_popup_window(&self, window: AppWindow) -> AppWindow {
+        if window == AppWindow::Settings
+            && os().is_desktop()
+            && self.settings_window_open.get_untracked()
+        {
+            AppWindow::Settings
+        } else {
+            AppWindow::Main
+        }
+    }
+
+    /// Resolves which window should host a popup (toast or modal) triggered right now.
+    pub fn resolve_popup_window(&self) -> AppWindow {
+        let origin = current_popup_window_id();
+        let id = resolve_popup_window_id(
+            origin.as_deref(),
+            self.settings_window_open,
+            self.focused_window,
+        );
+        AppWindow::from_id(id.as_ref())
+    }
+
+    /// Returns whether an active modal is currently owned by `window`.
+    pub fn modal_belongs_to(&self, window: AppWindow) -> bool {
+        if matches!(self.active_modal.get_untracked(), ActiveModal::None) {
+            return false;
+        }
+        let owner = if os().is_desktop() && self.settings_window_open.get_untracked() {
+            self.active_modal_window.get_untracked()
+        } else {
+            AppWindow::Main
+        };
+        owner == window
+    }
+
     /// Opens the desktop Settings window (or selects `section` inside Settings) and refreshes stats.
     pub fn open_settings_window(&self, section: SettingsSection) {
         batch(|| {
             self.settings_section.set(section);
             self.settings_window_open.set(true);
+            if os().is_desktop() {
+                self.focused_window.set(AppWindow::Settings);
+            }
             self.settings_window_focus_seq
                 .update(|seq| *seq = seq.saturating_add(1));
         });
@@ -1321,15 +1472,35 @@ impl AppStore {
         }
     }
 
-    /// Closes the desktop Settings window.
+    /// Closes the desktop Settings window, clearing its transient toasts and owned modals.
     pub fn close_settings_window(&self) {
-        self.settings_window_open.set(false);
+        self.toasts.clear_window(SETTINGS_WINDOW_ID);
+        let active_in_settings = !matches!(self.active_modal.get_untracked(), ActiveModal::None)
+            && self.active_modal_window.get_untracked() == AppWindow::Settings;
+        if active_in_settings {
+            if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
+                && self
+                    .app_update_state
+                    .with_untracked(AppUpdateState::is_installing)
+            {
+                self.active_modal_window.set(AppWindow::Main);
+            } else {
+                self.close_modal();
+            }
+        }
+        batch(|| {
+            self.settings_window_open.set(false);
+            if self.focused_window.get_untracked() == AppWindow::Settings {
+                self.focused_window.set(AppWindow::Main);
+            }
+        });
     }
 
     /// Opens (or re-opens) the primary desktop window and signals focus.
     pub fn open_main_window(&self) {
         batch(|| {
             self.main_window_open.set(true);
+            self.focused_window.set(AppWindow::Main);
             self.main_window_focus_seq
                 .update(|seq| *seq = seq.saturating_add(1));
         });
@@ -1337,9 +1508,23 @@ impl AppStore {
 
     /// Closes the primary desktop window along with the Settings child window.
     pub fn close_main_window(&self) {
+        self.toasts.clear_window(MAIN_WINDOW_ID);
+        self.toasts.clear_window(SETTINGS_WINDOW_ID);
+        if !matches!(self.active_modal.get_untracked(), ActiveModal::None) {
+            if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
+                && self
+                    .app_update_state
+                    .with_untracked(AppUpdateState::is_installing)
+            {
+                self.active_modal_window.set(AppWindow::Main);
+            } else {
+                self.close_modal();
+            }
+        }
         batch(|| {
             self.main_window_open.set(false);
             self.settings_window_open.set(false);
+            self.focused_window.set(AppWindow::Main);
         });
     }
 
@@ -1528,7 +1713,7 @@ impl AppStore {
                 self.active_modal.get_untracked(),
                 ActiveModal::SourceSwitcher
             ) {
-                self.active_modal.set(ActiveModal::None);
+                self.close_modal();
             }
             return;
         }
@@ -1604,6 +1789,7 @@ impl AppStore {
 
             if close_source_modal {
                 self.active_modal.set(ActiveModal::None);
+                self.active_modal_window.set(AppWindow::Main);
             }
 
             if !has_snap {
@@ -1706,7 +1892,7 @@ impl AppStore {
             self.browse_loading.set(true);
         }
         let store = *self;
-        self.spawn_app(async move {
+        self.spawn_app_in(AppWindow::Main, async move {
             let page_bg = page_str.clone();
             let res = blocking(move || {
                 if page_bg.is_empty() {
@@ -2263,8 +2449,10 @@ impl AppStore {
         let src = self.source_by_id(source_id);
         let id = source_id.to_owned();
         let store = *self;
+        let origin = self.resolve_popup_window();
         self.signing_in_source.set(Some(id.clone()));
         self.signing_in_source_id.replace(Some(id.clone()));
+        self.signing_in_window.replace(Some(origin));
         self.has_sign_in_prompt
             .with(|flag| flag.store(false, Ordering::Release));
         self.pending_sign_in_prompt.with(|m| {
@@ -2272,10 +2460,11 @@ impl AppStore {
                 *guard = None;
             }
         });
-        self.spawn_app(async move {
+        self.spawn_app_in(origin, async move {
             let res = blocking(move || src.sign_in()).await;
             store.signing_in_source.set(None);
             store.signing_in_source_id.replace(None);
+            store.signing_in_window.replace(None);
             store
                 .has_sign_in_prompt
                 .with(|flag| flag.store(false, Ordering::Release));
@@ -2306,7 +2495,7 @@ impl AppStore {
                         store.active_modal.get_untracked(),
                         ActiveModal::WebSignIn { .. } | ActiveModal::QrSignIn { .. }
                     ) {
-                        store.active_modal.set(ActiveModal::None);
+                        store.close_modal();
                     }
                     store.toasts.error(format!("{id}: {err}"));
                 }
@@ -2315,7 +2504,7 @@ impl AppStore {
                         store.active_modal.get_untracked(),
                         ActiveModal::WebSignIn { .. } | ActiveModal::QrSignIn { .. }
                     ) {
-                        store.active_modal.set(ActiveModal::None);
+                        store.close_modal();
                     }
                     store.toasts.error(err.to_string());
                 }
@@ -2388,9 +2577,16 @@ impl AppStore {
             self.open_main_window();
         }
         self.navigate(Route::Plugins);
-        self.toasts
-            .info(self.t_fmt("plugins.staging_repo", &[("repo", &repo)]));
-        self.stage_github_plugin(&repo);
+        let target = if os().is_desktop() && self.settings_window_open.get_untracked() {
+            AppWindow::Settings
+        } else {
+            AppWindow::Main
+        };
+        with_window_scope(Some(SharedString::from(target.id())), || {
+            self.toasts
+                .info(self.t_fmt("plugins.staging_repo", &[("repo", &repo)]));
+            self.stage_github_plugin(&repo);
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -4331,10 +4527,19 @@ impl AppStore {
     }
 
     pub fn open_modal(&self, modal: ActiveModal) {
+        let target = self.resolve_popup_window();
+        self.open_modal_in(target, modal);
+    }
+
+    pub fn open_modal_in(&self, target: AppWindow, modal: ActiveModal) {
+        let resolved = self.clamp_popup_window(target);
         if matches!(modal, ActiveModal::InstallPlugin) {
             self.plugin_error.set(None);
         }
-        self.active_modal.set(modal);
+        batch(|| {
+            self.active_modal_window.set(resolved);
+            self.active_modal.set(modal);
+        });
     }
 
     /// Resolves an active plugin `host.webSignIn(...)` request with `result` and closes the modal.
@@ -4356,7 +4561,10 @@ impl AppStore {
             self.active_modal.get_untracked(),
             ActiveModal::WebSignIn { .. }
         ) {
-            self.active_modal.set(ActiveModal::None);
+            batch(|| {
+                self.active_modal.set(ActiveModal::None);
+                self.active_modal_window.set(AppWindow::Main);
+            });
         }
     }
 
@@ -4400,7 +4608,16 @@ impl AppStore {
         ) {
             self.cancel_web_sign_in();
         }
-        self.active_modal.set(ActiveModal::None);
+        batch(|| {
+            self.active_modal.set(ActiveModal::None);
+            self.active_modal_window.set(AppWindow::Main);
+        });
+    }
+
+    pub fn close_modal_in(&self, window: AppWindow) {
+        if self.modal_belongs_to(window) {
+            self.close_modal();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -4414,6 +4631,11 @@ impl AppStore {
     /// (background startup check), network errors are ignored silently and a
     /// discovered update surfaces passively in Settings → About and via a toast.
     pub fn check_app_update(&self, interactive: bool) {
+        let target = if interactive {
+            self.resolve_popup_window()
+        } else {
+            AppWindow::Main
+        };
         let current_state = self.app_update_state.get_untracked();
         match current_state {
             AppUpdateState::Checking => return,
@@ -4421,7 +4643,7 @@ impl AppStore {
             | AppUpdateState::Installing { .. }
             | AppUpdateState::ReadyToRestart { .. } => {
                 if interactive {
-                    self.open_modal(ActiveModal::AppUpdate);
+                    self.open_modal_in(target, ActiveModal::AppUpdate);
                 }
                 return;
             }
@@ -4430,7 +4652,7 @@ impl AppStore {
 
         self.app_update_state.set(AppUpdateState::Checking);
         let store = *self;
-        self.spawn_app(async move {
+        self.spawn_app_in(target, async move {
             let res = blocking(updater::check_for_updates_blocking).await;
             match res {
                 Ok(Ok(UpdateCheckOutcome::UpToDate { current_version })) => {
@@ -4825,7 +5047,7 @@ impl AppStore {
         if show_loading && !self.browse_loading.get_untracked() {
             self.browse_loading.set(true);
         }
-        self.spawn_app(async move {
+        self.spawn_app_in(AppWindow::Main, async move {
             let is_still_current = || {
                 store.source_gen.get_untracked() == src_gen
                     && store.hydrate_gen.with(|g| *g == hyd_gen)
@@ -5045,7 +5267,7 @@ impl AppStore {
                 } else {
                     self.active_playlist.set(None);
                 }
-                self.spawn_app(async move {
+                self.spawn_app_in(AppWindow::Main, async move {
                     let id_bg = id.clone();
                     let res = blocking(move || src.playlist(&id_bg)).await;
                     if store.source_gen.get_untracked() != src_gen
@@ -5100,7 +5322,7 @@ impl AppStore {
                 } else {
                     self.active_album.set(None);
                 }
-                self.spawn_app(async move {
+                self.spawn_app_in(AppWindow::Main, async move {
                     let id_bg = id.clone();
                     let res = blocking(move || src.album(&id_bg)).await;
                     if store.source_gen.get_untracked() != src_gen
@@ -5161,7 +5383,7 @@ impl AppStore {
                 } else {
                     self.active_artist.set(None);
                 }
-                self.spawn_app(async move {
+                self.spawn_app_in(AppWindow::Main, async move {
                     let id_bg = id.clone();
                     let res = blocking(move || src.artist(&id_bg)).await;
                     if store.source_gen.get_untracked() != src_gen
@@ -5223,7 +5445,7 @@ impl AppStore {
                 } else {
                     self.active_show.set(None);
                 }
-                self.spawn_app(async move {
+                self.spawn_app_in(AppWindow::Main, async move {
                     let id_bg = id.clone();
                     let res = blocking(move || src.show(&id_bg, 0)).await;
                     if store.source_gen.get_untracked() != src_gen
@@ -5747,10 +5969,17 @@ impl AppStore {
                     .with(|s| s.clone())
                     .unwrap_or_else(|| self.active_source_id.get_untracked())
             };
-            self.active_modal.set(ActiveModal::QrSignIn {
-                source_id: sid,
-                prompt,
-            });
+            let target = self
+                .signing_in_window
+                .with(|w| *w)
+                .unwrap_or_else(|| self.resolve_popup_window());
+            self.open_modal_in(
+                target,
+                ActiveModal::QrSignIn {
+                    source_id: sid,
+                    prompt,
+                },
+            );
         }
 
         if self
@@ -5777,15 +6006,22 @@ impl AppStore {
                     .with(|s| s.clone())
                     .unwrap_or_else(|| self.active_source_id.get_untracked())
             };
-            self.active_modal.set(ActiveModal::WebSignIn {
-                source_id: sid,
-                url: req.url,
-                title: req.title,
-                cookies_of: req.cookies_of,
-                until: req.until,
-                user_agent: req.user_agent,
-                allow_manual_cookie: req.allow_manual_cookie,
-            });
+            let target = self
+                .signing_in_window
+                .with(|w| *w)
+                .unwrap_or_else(|| self.resolve_popup_window());
+            self.open_modal_in(
+                target,
+                ActiveModal::WebSignIn {
+                    source_id: sid,
+                    url: req.url,
+                    title: req.title,
+                    cookies_of: req.cookies_of,
+                    until: req.until,
+                    user_agent: req.user_agent,
+                    allow_manual_cookie: req.allow_manual_cookie,
+                },
+            );
         }
 
         if self
@@ -5972,7 +6208,7 @@ impl AppStore {
             });
 
             if let Some(msg) = playback_error_toast {
-                self.toasts.error(msg);
+                self.toasts.error_in(MAIN_WINDOW_ID, msg);
             }
             if status_changed
                 && (matches!(snap.status, PlaybackStatus::Error(_))
@@ -6601,6 +6837,11 @@ impl AppStore {
             }));
         }
         let artwork = ArtworkLoader::new(sandbox.artwork_cache_dir.clone());
+        let settings_window_open = signal(false);
+        let focused_window = signal(AppWindow::Main);
+        let toasts = ToastController::with_window_resolver(move |requested| {
+            resolve_popup_window_id(requested, settings_window_open, focused_window)
+        });
 
         Self {
             route: signal(Route::Home),
@@ -6689,14 +6930,16 @@ impl AppStore {
             settings: signal(settings),
             main_window_open: signal(true),
             main_window_focus_seq: signal(0),
-            settings_window_open: signal(false),
+            settings_window_open,
             settings_window_focus_seq: signal(0),
+            focused_window,
             settings_section: signal(SettingsSection::General),
             locale: signal(Locale::En),
             theme_override: signal(ThemeMode::System),
             active_modal: signal(ActiveModal::None),
+            active_modal_window: signal(AppWindow::Main),
             app_update_state: signal(AppUpdateState::Idle),
-            toasts: ToastController::new(),
+            toasts,
 
             local: stored(local),
             plugin_mgr: stored(plugin_mgr),
@@ -6725,6 +6968,7 @@ impl AppStore {
             pending_remote_raise: stored(pending_remote_raise),
             pending_remote_quit: stored(pending_remote_quit),
             signing_in_source_id: stored(None),
+            signing_in_window: stored(None),
             hydrate_gen: stored(0),
             playback_gen: stored(0),
             search_suggest_gen: stored(0),
@@ -7982,5 +8226,118 @@ mod tests {
 
         let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[component]
+    fn WindowPopupIsolationTestApp() -> impl IntoElement {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-window-popup-isolation-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = AppStore::new_isolated_for_test(&root);
+
+        // 1. Settings closed -> toasts targeting Settings fall back cleanly to Main.
+        store.toasts.error_in(SETTINGS_WINDOW_ID, "Fallback error");
+        assert_eq!(store.toasts.visible_in(MAIN_WINDOW_ID).len(), 1);
+        assert!(store.toasts.visible_in(SETTINGS_WINDOW_ID).is_empty());
+        store.toasts.clear_window(MAIN_WINDOW_ID);
+
+        // 2. Open Settings window -> Settings and Main toast channels stay completely isolated.
+        store.open_settings_window(SettingsSection::About);
+        assert_eq!(store.focused_window.get_untracked(), AppWindow::Settings);
+
+        with_window_scope(Some(SharedString::from(SETTINGS_WINDOW_ID)), || {
+            store.toasts.error("Rate limit exceeded");
+        });
+        assert_eq!(store.toasts.visible_in(SETTINGS_WINDOW_ID).len(), 1);
+        assert_eq!(
+            store.toasts.visible_in(SETTINGS_WINDOW_ID)[0]
+                .message
+                .as_ref(),
+            "Rate limit exceeded"
+        );
+        assert!(
+            store.toasts.visible_in(MAIN_WINDOW_ID).is_empty(),
+            "Settings toast must never duplicate into Main channel"
+        );
+
+        with_window_scope(Some(SharedString::from(MAIN_WINDOW_ID)), || {
+            store.toasts.info("Queued track");
+        });
+        assert_eq!(store.toasts.visible_in(MAIN_WINDOW_ID).len(), 1);
+        assert_eq!(
+            store.toasts.visible_in(MAIN_WINDOW_ID)[0].message.as_ref(),
+            "Queued track"
+        );
+        assert_eq!(
+            store.toasts.visible_in(SETTINGS_WINDOW_ID).len(),
+            1,
+            "Main toast must never duplicate into Settings channel"
+        );
+
+        // 3. Modal opened in Settings belongs strictly to Settings; closing Settings clears it
+        //    and clears Settings toasts without disturbing Main toasts.
+        with_window_scope(Some(SharedString::from(SETTINGS_WINDOW_ID)), || {
+            store.open_modal(ActiveModal::InstallPlugin);
+        });
+        assert!(store.modal_belongs_to(AppWindow::Settings));
+        assert!(!store.modal_belongs_to(AppWindow::Main));
+
+        // Closing modal from Main must NOT close Settings' modal.
+        store.close_modal_in(AppWindow::Main);
+        assert!(store.modal_belongs_to(AppWindow::Settings));
+
+        store.close_settings_window();
+        assert_eq!(store.active_modal.get_untracked(), ActiveModal::None);
+        assert!(store.toasts.visible_in(SETTINGS_WINDOW_ID).is_empty());
+        assert_eq!(store.toasts.visible_in(MAIN_WINDOW_ID).len(), 1);
+        assert_eq!(store.focused_window.get_untracked(), AppWindow::Main);
+
+        // 4. Re-open Settings, open a modal in Main -> closing Settings leaves Main's modal intact.
+        store.open_settings_window(SettingsSection::General);
+        with_window_scope(Some(SharedString::from(MAIN_WINDOW_ID)), || {
+            store.open_modal(ActiveModal::InstallPlugin);
+        });
+        assert!(store.modal_belongs_to(AppWindow::Main));
+        assert!(!store.modal_belongs_to(AppWindow::Settings));
+        store.close_settings_window();
+        assert_eq!(
+            store.active_modal.get_untracked(),
+            ActiveModal::InstallPlugin
+        );
+        assert!(store.modal_belongs_to(AppWindow::Main));
+
+        store.audio.with(|a| a.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+
+        view()
+            .test_id("window-popup-isolation-ok")
+            .w(px(120.0))
+            .h(px(40.0))
+            .child(text("ok"))
+    }
+
+    #[test]
+    fn desktop_toasts_and_modals_stay_isolated_per_window() {
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(1280.0),
+            nsh_core::geometry::Points(800.0),
+        );
+        let root = nsh_testing::windowed_root::<WindowPopupIsolationTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.test");
+        let env = nsh_engine::Environment {
+            window: viewport,
+            os: nsh_core::platform::Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..nsh_engine::Environment::default()
+        };
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+
+        let mut app = nsh_testing::Headless::start(config).expect("start popup isolation test");
+        app.wait_for("id:window-popup-isolation-ok").unwrap();
     }
 }

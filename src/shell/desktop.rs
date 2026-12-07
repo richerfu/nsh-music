@@ -33,7 +33,9 @@ use nsh_music_core::{
 
 use crate::{
     pages,
-    state::{ActiveModal, AppStore, ArtworkLoader, NowPlayingPanel, Route, SettingsSection},
+    state::{
+        ActiveModal, AppStore, AppWindow, ArtworkLoader, NowPlayingPanel, Route, SettingsSection,
+    },
     ui::{
         controls::{
             artwork_box, heart_button, icon_button_sized, play_pause_button_buffering, source_pill,
@@ -94,6 +96,12 @@ pub fn settings_window(store: AppStore) -> AnyElement {
         })
         .content(move || {
             let win = current_window();
+            let win_focus = win.clone();
+            effect(move || {
+                if win_focus.state().is_some_and(|s| s.focused) {
+                    untracked(|| store.set_focused_window(AppWindow::Settings));
+                }
+            });
             effect(move || {
                 let seq = store.settings_window_focus_seq.get();
                 if seq > 0 {
@@ -334,7 +342,7 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: std::rc::Rc<dyn
                     MenuItem::new(store.t("menu.install_plugin").to_string()).on_select(
                         move || {
                             store.open_settings_window(SettingsSection::Plugins);
-                            store.open_modal(ActiveModal::InstallPlugin);
+                            store.open_modal_in(AppWindow::Settings, ActiveModal::InstallPlugin);
                         },
                     ),
                 ],
@@ -696,7 +704,7 @@ fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
             ..Default::default()
         },
         move |_| {
-            if !matches!(store.active_modal.get_untracked(), ActiveModal::None) {
+            if store.modal_belongs_to(AppWindow::Main) {
                 store.close_modal();
             } else if store.search_suggest_open.get_untracked() {
                 store.search_suggest_open.set(false);

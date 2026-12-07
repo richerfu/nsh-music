@@ -8,7 +8,7 @@ pub mod ui;
 
 use nsh_core::prelude::*;
 
-use crate::state::{AppStore, provide_store};
+use crate::state::{AppStore, AppWindow, provide_store};
 
 /// NSH native module registration (`nsh.json` `"rust": "."`).
 #[native_module("nsh-music/native")]
@@ -76,6 +76,12 @@ pub fn root_app_with_store(store: AppStore) -> View {
         .content(move || {
             let win = current_window();
             main_window_ref.with(|w| *w = Some(win.clone()));
+            let win_focus = win.clone();
+            effect(move || {
+                if win_focus.state().is_some_and(|s| s.focused) {
+                    untracked(|| store.set_focused_window(AppWindow::Main));
+                }
+            });
             effect(move || {
                 if store.main_window_focus_seq.get() > 0 {
                     win.focus();

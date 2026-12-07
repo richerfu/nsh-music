@@ -25,9 +25,10 @@ pub use motion::{
     timing_fast, timing_instant, transition_ms,
 };
 pub use overlays::{
-    ContextMenuAction, ToastController, ToastKind, ToastPayload, adaptive_modal,
-    confirm_destructive, render_menu_actions_view, styled_context_menu, styled_lazy_context_menu,
-    styled_lazy_menu, styled_menu, toast_overlay,
+    ContextMenuAction, MAIN_WINDOW_ID, SETTINGS_WINDOW_ID, ToastController, ToastKind,
+    ToastPayload, adaptive_modal, confirm_destructive, current_popup_window_id,
+    render_menu_actions_view, styled_context_menu, styled_lazy_context_menu, styled_lazy_menu,
+    styled_menu, toast_overlay, toast_overlay_for_window, with_window_scope,
 };
 pub use scrubber::{Scrubber, scrubber};
 pub use theme::{

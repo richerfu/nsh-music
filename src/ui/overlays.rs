@@ -3,15 +3,23 @@
 //! surface and report live `keyboard_height()`), global toast overlay, and
 //! styled menus / context menus.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{
     Anchor, ContextMenuElement, MenuElement, ToastManager, ToastMotion, ToastOptions,
-    ToastStackState, ToastTransitionStatus, alert_dialog, context_menu, dialog, menu, menu_item,
-    menu_separator, toast, toast_stack,
+    ToastTransitionStatus, alert_dialog, context_menu, dialog, menu, menu_item, menu_separator,
+    toast, toast_stack,
 };
-use nsh_core::{element::StyleRefinement, prelude::*, time::now};
+use nsh_core::{
+    element::{
+        StyleRefinement,
+        desktop::{WindowRef, current_window},
+    },
+    prelude::*,
+    time::now,
+};
 
 use super::{
     controls::icon_button_tinted,
@@ -379,6 +387,49 @@ fn modal_header(title: Reactive<SharedString>, on_close: Rc<dyn Fn()>) -> View {
         ))
 }
 
+/// Default window id for the primary application surface (`"main"`).
+pub const MAIN_WINDOW_ID: &str = "main";
+
+/// Window id for the Desktop Settings child window (`"settings"`).
+pub const SETTINGS_WINDOW_ID: &str = "settings";
+
+thread_local! {
+    static ACTIVE_WINDOW_SCOPE: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+}
+
+struct WindowScopeGuard {
+    prev: Option<SharedString>,
+}
+
+impl Drop for WindowScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_WINDOW_SCOPE.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Temporarily binds `window_id` as the ambient popup window scope on the
+/// current thread, restoring the previous scope when `f` returns or unwinds.
+/// Used to preserve the originating window across root-owned async tasks.
+pub fn with_window_scope<R>(window_id: Option<SharedString>, f: impl FnOnce() -> R) -> R {
+    let prev =
+        ACTIVE_WINDOW_SCOPE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), window_id));
+    let _guard = WindowScopeGuard { prev };
+    f()
+}
+
+/// Resolves the originating popup window id from either an explicit ambient
+/// [`with_window_scope`] binding or the enclosing desktop [`WindowRef`] context.
+/// Returns `None` outside any window (e.g. app menu, tray, deep links, or
+/// background startup work).
+pub fn current_popup_window_id() -> Option<SharedString> {
+    if let Some(id) = ACTIVE_WINDOW_SCOPE.with(|slot| slot.borrow().clone()) {
+        return Some(id);
+    }
+    use_context::<WindowRef>().map(|w| SharedString::from(w.id().to_owned()))
+}
+
 /// Visual tone for a transient toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToastKind {
@@ -396,39 +447,30 @@ pub struct ToastPayload {
     pub kind: ToastKind,
 }
 
-/// Copyable handle owning the app-wide [`ToastManager`] lifecycle and visible
-/// toast signal.
 #[derive(Clone, Copy)]
-pub struct ToastController {
+struct WindowToastChannel {
     manager: Stored<ToastManager<u64, ToastPayload>>,
     shown: Signal<Vec<(u64, ToastPayload, ToastTransitionStatus)>>,
-    state: ToastStackState,
-    next_id: Stored<u64>,
-    owner: Owner,
+    expanded: Signal<bool>,
     ticking: Stored<bool>,
+    owner: Owner,
 }
 
-impl Default for ToastController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ToastController {
-    /// Creates a new [`ToastController`] with an on-demand 50ms lifecycle loop
-    /// that sleeps completely (zero timers, zero CPU) whenever no toasts are active.
-    pub fn new() -> Self {
-        Self {
+impl WindowToastChannel {
+    fn new(owner: Owner) -> Self {
+        owner.run(|| Self {
             manager: stored(ToastManager::new(ToastMotion::sonner())),
             shown: signal(Vec::new()),
-            state: ToastStackState::new(),
-            next_id: stored(1),
-            owner: Owner::current(),
+            expanded: signal(false),
             ticking: stored(false),
-        }
+            owner,
+        })
     }
 
     fn ensure_ticking(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
         let already = self.ticking.with(|running| {
             if *running {
                 true
@@ -440,16 +482,19 @@ impl ToastController {
         if already {
             return;
         }
-        let controller = *self;
+        let channel = *self;
         self.owner.run(move || {
             spawn(async move {
                 loop {
                     timer(Duration::from_millis(50)).await;
-                    controller.tick();
-                    if controller.manager.with(|m| m.is_empty()) {
-                        controller.ticking.with(|running| *running = false);
-                        if !controller.manager.with(|m| m.is_empty()) {
-                            controller.ensure_ticking();
+                    if !channel.owner.is_live() {
+                        break;
+                    }
+                    channel.tick();
+                    if channel.manager.with(|m| m.is_empty()) {
+                        channel.ticking.with(|running| *running = false);
+                        if !channel.manager.with(|m| m.is_empty()) {
+                            channel.ensure_ticking();
                         }
                         break;
                     }
@@ -458,18 +503,197 @@ impl ToastController {
         });
     }
 
-    /// Pushes a toast with default 3.5-second timeout.
+    fn push(&self, id: u64, payload: ToastPayload, timeout: Duration) {
+        if !self.owner.is_live() {
+            return;
+        }
+        self.manager.with(|m| {
+            m.push(id, payload, ToastOptions::timeout(Some(timeout)), now());
+        });
+        self.sync();
+        self.ensure_ticking();
+    }
+
+    fn dismiss(&self, id: u64) -> bool {
+        if !self.owner.is_live() {
+            return false;
+        }
+        let dismissed = self.manager.with(|m| m.dismiss(&id, now()));
+        if dismissed {
+            self.sync();
+            if !self.manager.with(|m| m.is_empty()) {
+                self.ensure_ticking();
+            }
+        }
+        dismissed
+    }
+
+    fn dismiss_newest(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
+        let newest = self.shown.with_untracked(|list| {
+            list.iter()
+                .rev()
+                .find(|(_, _, st)| *st != ToastTransitionStatus::Ending)
+                .map(|(id, _, _)| *id)
+        });
+        if let Some(id) = newest {
+            self.dismiss(id);
+        }
+    }
+
+    fn clear(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
+        self.manager.with(|m| {
+            *m = ToastManager::new(ToastMotion::sonner());
+        });
+        self.expanded.try_set(false);
+        self.shown.try_set(Vec::new());
+    }
+
+    fn tick(&self) {
+        let changed = self
+            .manager
+            .with(|m| m.advance(now(), self.expanded.get_untracked()).changed);
+        if changed {
+            self.sync();
+        }
+    }
+
+    fn sync(&self) {
+        let items = self.manager.with(|m| {
+            m.visible(3)
+                .map(|(id, payload, status)| (*id, payload.clone(), status))
+                .collect::<Vec<_>>()
+        });
+        self.shown.try_set(items);
+    }
+}
+
+type WindowResolver = Rc<dyn Fn(Option<&str>) -> SharedString>;
+
+/// Copyable handle owning per-window [`ToastManager`] channels so every toast
+/// renders strictly in its target window without duplicating across windows.
+#[derive(Clone, Copy)]
+pub struct ToastController {
+    channels: Stored<Vec<(SharedString, WindowToastChannel)>>,
+    next_id: Stored<u64>,
+    owner: Owner,
+    resolve_window: Stored<Option<WindowResolver>>,
+}
+
+impl Default for ToastController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToastController {
+    /// Creates a new [`ToastController`] with independent on-demand 50ms
+    /// lifecycle loops per window that sleep completely whenever idle.
+    pub fn new() -> Self {
+        Self {
+            channels: stored(Vec::new()),
+            next_id: stored(1),
+            owner: Owner::current(),
+            resolve_window: stored(None),
+        }
+    }
+
+    /// Creates a [`ToastController`] with a custom window resolver that maps a
+    /// requested window id (or `None` outside a window context) to the concrete
+    /// open window id that should display the toast.
+    pub fn with_window_resolver(resolver: impl Fn(Option<&str>) -> SharedString + 'static) -> Self {
+        Self {
+            channels: stored(Vec::new()),
+            next_id: stored(1),
+            owner: Owner::current(),
+            resolve_window: stored(Some(Rc::new(resolver))),
+        }
+    }
+
+    fn resolve_target(&self, requested: Option<&str>) -> SharedString {
+        if !self.owner.is_live() {
+            return requested
+                .map(|id| SharedString::from(id.to_owned()))
+                .unwrap_or_else(|| SharedString::from(MAIN_WINDOW_ID));
+        }
+        let resolver = self.resolve_window.with(|r| r.clone());
+        if let Some(resolver) = resolver {
+            resolver(requested)
+        } else {
+            requested
+                .map(|id| SharedString::from(id.to_owned()))
+                .unwrap_or_else(|| SharedString::from(MAIN_WINDOW_ID))
+        }
+    }
+
+    fn channel(&self, window_id: &str) -> WindowToastChannel {
+        if let Some(existing) = self.channels.with(|list| {
+            list.iter()
+                .find(|(id, _)| id.as_ref() == window_id)
+                .map(|(_, ch)| *ch)
+        }) {
+            return existing;
+        }
+        let created = WindowToastChannel::new(self.owner);
+        self.channels
+            .with(|list| list.push((SharedString::from(window_id.to_owned()), created)));
+        created
+    }
+
+    /// Pushes a toast with default 3.5-second timeout into the active/originating window.
     pub fn push(&self, message: impl Into<SharedString>, kind: ToastKind) -> u64 {
         self.push_with_timeout(message, kind, Duration::from_millis(3500))
     }
 
-    /// Pushes a toast with an explicit timeout duration.
+    /// Pushes a toast with default 3.5-second timeout into `window_id` (subject to window fallback).
+    pub fn push_in(
+        &self,
+        window_id: &str,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+    ) -> u64 {
+        self.push_in_with_timeout(window_id, message, kind, Duration::from_millis(3500))
+    }
+
+    /// Pushes a toast with an explicit timeout duration into the active/originating window.
     pub fn push_with_timeout(
         &self,
         message: impl Into<SharedString>,
         kind: ToastKind,
         timeout: Duration,
     ) -> u64 {
+        let origin = current_popup_window_id();
+        let target = self.resolve_target(origin.as_deref());
+        self.push_resolved(&target, message, kind, timeout)
+    }
+
+    /// Pushes a toast with an explicit timeout duration into `window_id`.
+    pub fn push_in_with_timeout(
+        &self,
+        window_id: &str,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        timeout: Duration,
+    ) -> u64 {
+        let target = self.resolve_target(Some(window_id));
+        self.push_resolved(&target, message, kind, timeout)
+    }
+
+    fn push_resolved(
+        &self,
+        window_id: &str,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        timeout: Duration,
+    ) -> u64 {
+        if !self.owner.is_live() {
+            return 0;
+        }
         let id = self.next_id.with(|n| {
             let cur = *n;
             *n += 1;
@@ -479,11 +703,8 @@ impl ToastController {
             message: message.into(),
             kind,
         };
-        self.manager.with(|m| {
-            m.push(id, payload, ToastOptions::timeout(Some(timeout)), now());
-        });
-        self.sync();
-        self.ensure_ticking();
+        let channel = self.channel(window_id);
+        channel.push(id, payload, timeout);
         id
     }
 
@@ -503,50 +724,114 @@ impl ToastController {
         self.push(message, ToastKind::Error);
     }
 
+    pub fn info_in(&self, window_id: &str, message: impl Into<SharedString>) {
+        self.push_in(window_id, message, ToastKind::Info);
+    }
+
+    pub fn success_in(&self, window_id: &str, message: impl Into<SharedString>) {
+        self.push_in(window_id, message, ToastKind::Success);
+    }
+
+    pub fn warn_in(&self, window_id: &str, message: impl Into<SharedString>) {
+        self.push_in(window_id, message, ToastKind::Warning);
+    }
+
+    pub fn error_in(&self, window_id: &str, message: impl Into<SharedString>) {
+        self.push_in(window_id, message, ToastKind::Error);
+    }
+
     pub fn dismiss(&self, id: u64) {
-        self.manager.with(|m| {
-            m.dismiss(&id, now());
-        });
-        self.sync();
-        if !self.manager.with(|m| m.is_empty()) {
-            self.ensure_ticking();
+        if !self.owner.is_live() {
+            return;
+        }
+        let channels: Vec<WindowToastChannel> = self
+            .channels
+            .with(|list| list.iter().map(|(_, ch)| *ch).collect());
+        for ch in channels {
+            if ch.dismiss(id) {
+                break;
+            }
         }
     }
 
     pub fn dismiss_newest(&self) {
-        let newest = self.shown.with_untracked(|list| {
+        let origin = current_popup_window_id();
+        let target = self.resolve_target(origin.as_deref());
+        self.dismiss_newest_in(&target);
+    }
+
+    pub fn dismiss_newest_in(&self, window_id: &str) {
+        if !self.owner.is_live() {
+            return;
+        }
+        let existing = self.channels.with(|list| {
             list.iter()
-                .rev()
-                .find(|(_, _, st)| *st != ToastTransitionStatus::Ending)
-                .map(|(id, _, _)| *id)
+                .find(|(id, _)| id.as_ref() == window_id)
+                .map(|(_, ch)| *ch)
         });
-        if let Some(id) = newest {
-            self.dismiss(id);
+        if let Some(ch) = existing {
+            ch.dismiss_newest();
         }
     }
 
-    fn tick(&self) {
-        let changed = self
-            .manager
-            .with(|m| m.advance(now(), self.state.is_expanded()).changed);
-        if changed {
-            self.sync();
+    /// Immediately clears all active toasts for `window_id` (e.g. when a secondary window closes).
+    pub fn clear_window(&self, window_id: &str) {
+        if !self.owner.is_live() {
+            return;
+        }
+        let existing = self.channels.with(|list| {
+            list.iter()
+                .find(|(id, _)| id.as_ref() == window_id)
+                .map(|(_, ch)| *ch)
+        });
+        if let Some(ch) = existing {
+            ch.clear();
         }
     }
 
-    fn sync(&self) {
-        let items = self.manager.with(|m| {
-            m.visible(3)
-                .map(|(id, payload, status)| (*id, payload.clone(), status))
-                .collect::<Vec<_>>()
+    /// Returns the currently visible toast payloads belonging to `window_id` (untracked).
+    pub fn visible_in(&self, window_id: &str) -> Vec<ToastPayload> {
+        if !self.owner.is_live() {
+            return Vec::new();
+        }
+        let existing = self.channels.with(|list| {
+            list.iter()
+                .find(|(id, _)| id.as_ref() == window_id)
+                .map(|(_, ch)| *ch)
         });
-        self.shown.set(items);
+        existing
+            .map(|ch| {
+                ch.shown.with_untracked(|list| {
+                    list.iter()
+                        .filter(|(_, _, st)| *st != ToastTransitionStatus::Ending)
+                        .map(|(_, p, _)| p.clone())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 }
 
-/// Mounts the app-level toast stack overlay in the bottom-right on Desktop/Pad
-/// or bottom-center above the tab bar on Phone.
+/// Mounts the toast stack overlay bound to the enclosing window (`current_window().id()`),
+/// positioned in the bottom-right on Desktop/Pad or bottom-center above the tab bar on Phone.
 pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
+    let window_id = SharedString::from(current_window().id().to_owned());
+    toast_overlay_for_window(controller, window_id)
+}
+
+/// Mounts the toast stack overlay for a specific `window_id` channel.
+pub fn toast_overlay_for_window(
+    controller: ToastController,
+    window_id: impl Into<SharedString>,
+) -> impl IntoElement {
+    let window_id = window_id.into();
+    let is_main = window_id.as_ref() == MAIN_WINDOW_ID;
+    let channel = controller.channel(window_id.as_ref());
+    let cleanup_id = window_id.clone();
+    cleanup(move || {
+        controller.clear_window(cleanup_id.as_ref());
+    });
+
     let placement = move || {
         if theme::detect_device_form().is_phone() {
             Anchor::BottomCenter
@@ -556,6 +841,7 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
     };
 
     overlay()
+        .test_id(&format!("toast-overlay-{window_id}"))
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
         .pt(move || px(safe_area().top.0 + 12.0))
@@ -566,6 +852,8 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
             let kb = keyboard_height().0;
             if kb > bottom + 20.0 {
                 px(kb + 16.0)
+            } else if !is_main {
+                px(bottom + 20.0)
             } else {
                 let extra = if theme::detect_device_form().is_phone() {
                     84.0
@@ -580,14 +868,18 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
         .child(
             toast_stack()
                 .placement(placement)
-                .state(controller.state)
-                .on_cancel(move || controller.dismiss_newest())
+                .on_expanded_change(move |expanded: &bool| {
+                    if channel.owner.is_live() {
+                        channel.expanded.try_set(*expanded);
+                    }
+                })
+                .on_cancel(move || channel.dismiss_newest())
                 .w(move || {
                     let w = window().width.0;
                     px((w - 32.0).clamp(240.0, 360.0))
                 })
                 .child(each(
-                    controller.shown,
+                    channel.shown,
                     |(id, _, _)| *id,
                     move |item, _| {
                         let kind = move || item.with(|(_, p, _)| p.kind);
@@ -604,7 +896,7 @@ pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
                             })
                             .on_dismiss_request(move || {
                                 let id = item.with_untracked(|(id, _, _)| *id);
-                                controller.dismiss(id);
+                                channel.dismiss(id);
                             })
                             .w_full()
                             .flex_row()

@@ -18,7 +18,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use nsh_music_core::model::{Artist, Section, Track};
 
-use crate::state::{ActiveModal, AppStore, ArtworkLoader, Route};
+use crate::state::{ActiveModal, AppStore, AppWindow, ArtworkLoader, Route};
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
     ContextMenuAction, DeviceForm, Elevated, Elevation, Icon, adaptive_modal, artwork_box,
@@ -149,18 +149,6 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
         }))
 }
 
-fn is_settings_modal(modal: &ActiveModal) -> bool {
-    matches!(
-        modal,
-        ActiveModal::InstallPlugin
-            | ActiveModal::ConfirmPluginInstall { .. }
-            | ActiveModal::PluginConfig { .. }
-            | ActiveModal::QrSignIn { .. }
-            | ActiveModal::WebSignIn { .. }
-            | ActiveModal::AppUpdate
-    )
-}
-
 fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
     match modal {
         ActiveModal::None => SharedString::default(),
@@ -225,26 +213,20 @@ fn render_modal_body(store: AppStore, modal: ActiveModal) -> AnyElement {
     }
 }
 
-/// Renders the active app-level modal (`store.active_modal`) inside `adaptive_modal`.
-/// Mount once at the root shell (`src/shell/device.rs`).
-///
-/// On Desktop when the Settings child window is open, settings/plugin modals are
-/// hosted inside [`render_settings_modal`] instead so they never appear twice.
-pub fn render_active_modal(store: AppStore) -> View {
-    let is_open = computed(move || {
-        store.active_modal.with(|m| {
-            if matches!(m, ActiveModal::None) {
-                return false;
-            }
-            if theme::detect_device_form().is_desktop()
-                && store.settings_window_open.get()
-                && is_settings_modal(m)
-            {
-                return false;
-            }
-            true
-        })
-    });
+fn modal_visible_in(store: AppStore, window: AppWindow) -> bool {
+    if store.active_modal.with(|m| matches!(m, ActiveModal::None)) {
+        return false;
+    }
+    let owner = if os().is_desktop() && store.settings_window_open.get() {
+        store.active_modal_window.get()
+    } else {
+        AppWindow::Main
+    };
+    owner == window
+}
+
+fn render_window_modal(store: AppStore, window: AppWindow) -> View {
+    let is_open = computed(move || modal_visible_in(store, window));
     let modal_title = computed(move || {
         if !is_open.get() {
             return SharedString::default();
@@ -255,18 +237,16 @@ pub fn render_active_modal(store: AppStore) -> View {
     adaptive_modal(
         is_open,
         modal_title,
-        move || store.close_modal(),
+        move || store.close_modal_in(window),
         move || {
             view().w_full().child(dynamic(move || {
+                let visible = modal_visible_in(store, window);
                 let modal = store.active_modal.get();
-                let hosted_in_settings = theme::detect_device_form().is_desktop()
-                    && store.settings_window_open.get()
-                    && is_settings_modal(&modal);
                 untracked(move || {
-                    if hosted_in_settings {
-                        view().into_element()
-                    } else {
+                    if visible {
                         render_modal_body(store, modal)
+                    } else {
+                        view().into_element()
                     }
                 })
             }))
@@ -274,38 +254,16 @@ pub fn render_active_modal(store: AppStore) -> View {
     )
 }
 
-/// Renders plugin/settings modals (`InstallPlugin`, `ConfirmPluginInstall`,
-/// `PluginConfig`, `QrSignIn`, `WebSignIn`) inside the Desktop Settings child
-/// window (`src/shell/desktop.rs`).
-pub fn render_settings_modal(store: AppStore) -> View {
-    let is_open = computed(move || store.active_modal.with(is_settings_modal));
-    let modal_title = computed(move || {
-        store.active_modal.with(|m| {
-            if is_settings_modal(m) {
-                modal_title_for(store, m)
-            } else {
-                SharedString::default()
-            }
-        })
-    });
+/// Renders the active modal owned by the primary application window (`AppWindow::Main`,
+/// or the sole surface on mobile/web) inside `adaptive_modal`.
+pub fn render_active_modal(store: AppStore) -> View {
+    render_window_modal(store, AppWindow::Main)
+}
 
-    adaptive_modal(
-        is_open,
-        modal_title,
-        move || store.close_modal(),
-        move || {
-            view().w_full().child(dynamic(move || {
-                let modal = store.active_modal.get();
-                untracked(move || {
-                    if is_settings_modal(&modal) {
-                        render_modal_body(store, modal)
-                    } else {
-                        view().into_element()
-                    }
-                })
-            }))
-        },
-    )
+/// Renders the active modal owned by the Desktop Settings child window
+/// (`AppWindow::Settings`, `src/shell/desktop.rs`).
+pub fn render_settings_modal(store: AppStore) -> View {
+    render_window_modal(store, AppWindow::Settings)
 }
 
 fn create_playlist_modal(store: AppStore, initial_track_id: Option<String>) -> View {
