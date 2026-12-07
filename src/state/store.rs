@@ -1061,12 +1061,16 @@ impl AppStore {
         // Remove leftover files from a previous desktop self-update (e.g. old Windows `.exe`).
         std::thread::spawn(updater::cleanup_stale_update_artifacts);
 
-        // Quietly check for a newer app release once on startup in packaged release builds.
+        // Quietly check for a newer app release once on startup in packaged release builds
+        // (respecting the persisted 6-hour auto-check cooldown).
         if updater::should_auto_check_on_startup() {
-            store.spawn_app(async move {
-                timer(Duration::from_secs(4)).await;
-                store.check_app_update(false);
-            });
+            let stamp_path = store.update_check_stamp_path();
+            if updater::is_auto_check_due(&stamp_path, updater::AUTO_CHECK_COOLDOWN) {
+                store.spawn_app(async move {
+                    timer(Duration::from_secs(4)).await;
+                    store.check_app_update(false);
+                });
+            }
         }
 
         // Sync playback snapshots & 16-band spectrum from AudioEngine on a 60ms interval.
@@ -4407,6 +4411,16 @@ impl AppStore {
     // Application update checks & desktop self-update orchestration
     // -------------------------------------------------------------------------
 
+    fn update_check_stamp_path(&self) -> PathBuf {
+        self.catalog_cache_dir
+            .with(|d| {
+                d.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| d.clone())
+            })
+            .join("last-update-check")
+    }
+
     /// Checks GitHub Releases for a newer application version.
     ///
     /// When `interactive` is `true`, opens [`ActiveModal::AppUpdate`] on a new
@@ -4432,8 +4446,10 @@ impl AppStore {
         let store = *self;
         self.spawn_app(async move {
             let res = blocking(updater::check_for_updates_blocking).await;
+            let stamp_path = store.update_check_stamp_path();
             match res {
                 Ok(Ok(UpdateCheckOutcome::UpToDate { current_version })) => {
+                    updater::record_update_check_time(&stamp_path);
                     store.app_update_state.set(AppUpdateState::UpToDate {
                         current_version: current_version.clone(),
                     });
@@ -4445,6 +4461,7 @@ impl AppStore {
                     }
                 }
                 Ok(Ok(UpdateCheckOutcome::Available(info))) => {
+                    updater::record_update_check_time(&stamp_path);
                     let info = *info;
                     let latest = info.latest_version.clone();
                     store.app_update_state.set(AppUpdateState::Available(info));

@@ -652,23 +652,16 @@ impl PluginInstaller {
 
         let remote_version = run_future_blocking(async move {
             let client = build_installer_http_client(Duration::from_secs(15))?;
-            match fetch_latest_release_archive(&client, &owner, &repo).await {
-                ReleaseLookup::Found(tag, _) => {
-                    let clean = tag.trim().trim_start_matches('v').to_owned();
-                    if !clean.is_empty() {
-                        return Ok(Some(clean));
-                    }
+
+            // 1. Probe `/releases/latest` 302 redirect first (zero `api.github.com` rate limit).
+            if let Some(tag) = fetch_latest_release_tag_via_redirect(&owner, &repo).await {
+                let clean = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+                if !clean.is_empty() {
+                    return Ok(Some(clean));
                 }
-                ReleaseLookup::NotFound => {
-                    if let Some((short_sha, _)) =
-                        fetch_head_commit_archive(&client, &owner, &repo).await
-                    {
-                        return Ok(Some(short_sha));
-                    }
-                }
-                ReleaseLookup::Error => {}
             }
 
+            // 2. Check `raw.githubusercontent.com` manifest directly (also zero REST API quota).
             let candidates = [
                 format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/plugin.json"),
                 format!("https://raw.githubusercontent.com/{owner}/{repo}/main/plugin.json"),
@@ -683,6 +676,24 @@ impl PluginInstaller {
                 {
                     return Ok(Some(ver.to_owned()));
                 }
+            }
+
+            // 3. Fallback to `api.github.com` (e.g. authenticated private repos or commit SHAs).
+            match fetch_latest_release_archive(&client, &owner, &repo).await {
+                ReleaseLookup::Found(tag, _) => {
+                    let clean = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+                    if !clean.is_empty() {
+                        return Ok(Some(clean));
+                    }
+                }
+                ReleaseLookup::NotFound => {
+                    if let Some((short_sha, _)) =
+                        fetch_head_commit_archive(&client, &owner, &repo).await
+                    {
+                        return Ok(Some(short_sha));
+                    }
+                }
+                ReleaseLookup::Error => {}
             }
             Ok(None)
         })?;
@@ -1364,6 +1375,50 @@ async fn github_send_with_retry(
     }
 }
 
+fn build_no_redirect_http_client(timeout: Duration) -> Result<reqwest::Client, InstallerError> {
+    reqwest::Client::builder()
+        .user_agent("mygo-music")
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| InstallerError::Http(e.to_string()))
+}
+
+fn extract_github_release_tag(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let marker = "/releases/tag/";
+    let idx = without_query.rfind(marker)?;
+    let tag = without_query[idx + marker.len()..].trim_matches('/');
+    if tag.is_empty() || tag.contains('/') || tag.contains('\\') || tag.contains("..") {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+async fn fetch_latest_release_tag_from_url(url: &str) -> Option<String> {
+    let client = build_no_redirect_http_client(Duration::from_secs(12)).ok()?;
+    let mut resp = client.head(url).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        resp = client.get(url).send().await.ok()?;
+    }
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())?;
+    extract_github_release_tag(location)
+}
+
+async fn fetch_latest_release_tag_via_redirect(owner: &str, repo: &str) -> Option<String> {
+    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    fetch_latest_release_tag_from_url(&url).await
+}
+
 enum ReleaseLookup {
     Found(String, String),
     NotFound,
@@ -1376,20 +1431,35 @@ async fn fetch_latest_release_archive(
     repo: &str,
 ) -> ReleaseLookup {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let Ok(resp) = github_send_with_retry(
+    let resp = match github_send_with_retry(
         client,
         &url,
         "application/vnd.github+json",
         Duration::from_secs(12),
     )
     .await
-    else {
-        return ReleaseLookup::Error;
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            if let Some(tag) = fetch_latest_release_tag_via_redirect(owner, repo).await {
+                return ReleaseLookup::Found(
+                    tag.clone(),
+                    format!("https://codeload.github.com/{owner}/{repo}/zip/refs/tags/{tag}"),
+                );
+            }
+            return ReleaseLookup::Error;
+        }
     };
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return ReleaseLookup::NotFound;
     }
     if !resp.status().is_success() {
+        if let Some(tag) = fetch_latest_release_tag_via_redirect(owner, repo).await {
+            return ReleaseLookup::Found(
+                tag.clone(),
+                format!("https://codeload.github.com/{owner}/{repo}/zip/refs/tags/{tag}"),
+            );
+        }
         return ReleaseLookup::Error;
     }
     let Ok(val) = resp.json::<serde_json::Value>().await else {
@@ -1782,5 +1852,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_tag_redirect_probe_parses_tag_without_github_api() {
+        assert_eq!(
+            extract_github_release_tag("https://github.com/alice/demo/releases/tag/v1.4.2"),
+            Some("v1.4.2".to_owned())
+        );
+        assert_eq!(
+            extract_github_release_tag("/alice/demo/releases/tag/v2.0.0?tab=1#notes"),
+            Some("v2.0.0".to_owned())
+        );
+        assert_eq!(
+            extract_github_release_tag("https://github.com/alice/demo/releases"),
+            None
+        );
+        assert_eq!(
+            extract_github_release_tag("https://github.com/alice/demo/releases/tag/../bad"),
+            None
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://github.com/alice/demo/releases/tag/v1.4.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let url = format!("http://{addr}/alice/demo/releases/latest");
+        let tag =
+            run_future_blocking(async move { Ok(fetch_latest_release_tag_from_url(&url).await) })
+                .expect("redirect probe completes");
+        assert_eq!(tag.as_deref(), Some("v1.4.2"));
+        let _ = server.join();
     }
 }
