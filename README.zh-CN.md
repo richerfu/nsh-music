@@ -9,7 +9,7 @@
     <a href="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml"><img src="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/richerfu/nsh-music/releases"><img src="https://img.shields.io/github/v/release/richerfu/nsh-music?color=e85d4a&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/Native%20Shell-0.7-1f6feb" alt="Native Shell 0.7" />
+    <img src="https://img.shields.io/badge/Native%20Shell-0.8-1f6feb" alt="Native Shell 0.8" />
     <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS-2ea043" alt="全平台支持" />
     <a href="https://github.com/egoist/mygo-music"><img src="https://img.shields.io/badge/Plugins-mygo--music%20Compatible-8957e5" alt="兼容 mygo-music 插件" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="开源协议: AGPL-3.0" /></a>
@@ -63,7 +63,7 @@
 | **Linux** | GTK 4 + ALSA / PulseAudio（单实例、彩色系统托盘与 HIG 图标） | 零 `pkg-config` 编译依赖的 `MPRIS2` D-Bus (`org.mpris.MediaPlayer2.nshmusic`) + 托盘播控 | `cpal` 播放期输出设备移除检测（暂停时 `0%` CPU） | `PATH` 自装优先 + 内进程虚拟化回退；`mygo-music://` & `nsh-music://` |
 | **iOS / iPadOS** | UIKit + CoreAudio（`UIBackgroundModes: audio`、四边安全区与实时 IME 避让） | `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` + `AVAudioSession` | `AVAudioSession` 路由变更与来电 / 焦点中断恢复 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
 | **Android** | Android Views + AAudio / Oboe（`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、Android 13+ `POST_NOTIFICATIONS`、Adaptive / Material You 图标） | 构建期编译 `NshMediaBridge.java` -> `MediaSession` + `Notification.MediaStyle`（API 23 / 26 / 33+） | JNI `AudioManager` 外设移除与通话焦点中断恢复 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
-| **HarmonyOS** | ArkUI C-API + `OH_AudioRenderer`（`nsh-platform-harmonyos 0.7`、`KEEP_BACKGROUND_RUNNING`） | `AVSession` + `AUDIO_PLAYBACK` 后台长时任务（封面、歌词、收藏与循环状态同步） | `OH_AudioRenderer` 系统打断与蓝牙 / 耳机断开回调 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
+| **HarmonyOS** | ArkUI C-API + `OH_AudioRenderer`（`nsh-platform-harmonyos 0.8`、`KEEP_BACKGROUND_RUNNING`） | `AVSession` + `AUDIO_PLAYBACK` 后台长时任务（封面、歌词、收藏与循环状态同步） | `OH_AudioRenderer` 系统打断与蓝牙 / 耳机断开回调 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
 
 ---
 
@@ -141,7 +141,7 @@ flowchart TB
 | **Linux (`arm64`)** | `NSH-Music-v<ver>-linux-arm64.AppImage` + `NSH-Music-v<ver>-linux-arm64.tar.gz` |
 | **iOS (`arm64`)** | `NSH-Music-v<ver>-ios-arm64-unsigned.ipa`（未签名；支持 SideStore / AltStore / Sideloadly / TrollStore 免费自签侧载） |
 | **Android** | `NSH-Music-v<ver>-android-arm64-v8a.apk` + `NSH-Music-v<ver>-android-universal.apk`（`arm64-v8a` + `x86_64`） |
-| **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap`（基于 `nsh-platform-harmonyos 0.7` + `ohpm-rs` + `@ohos-rs/arkdown`） |
+| **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap`（基于 `nsh-platform-harmonyos 0.8` + `ohpm-rs` + `@ohos-rs/arkdown`） |
 
 ### CI 与多平台自动发布流水线
 
@@ -188,6 +188,6 @@ NSH Music 的界面交互设计、插件清单与 Host / Plugin RPC 兼容规范
 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `The Unlicense`（公有领域） | `VirtualYtdlpShim` 的 CLI 参数兼容与音频格式选择策略参考 |
 | [yt-dlp/ejs](https://github.com/yt-dlp/ejs)（`yt-dlp-ejs`） | `The Unlicense`（内含 `MIT` 协议的 `meriyah` / `astring`） | 内嵌于插件兼容层，在无外部 JS 运行时环境下离线求解播放器签名（`sig`）与节流（`n`）挑战 |
 | [longbridge/nsh](https://github.com/longbridge/nsh) | `Apache-2.0` | Native Shell (`nsh`) 全平台原生 UI 框架、运行时与多端打包 CLI |
-| [nsh-platform-harmonyos](https://crates.io/crates/nsh-platform-harmonyos) | `Apache-2.0` | NSH 0.7 的 HarmonyOS ArkUI C-API 后端、`AVSession` 桥接与 `.hap` 工程生成器 |
+| [nsh-platform-harmonyos](https://crates.io/crates/nsh-platform-harmonyos) | `Apache-2.0` | NSH 0.8 的 HarmonyOS ArkUI C-API 后端、`AVSession` 桥接与 `.hap` 工程生成器 |
 | [harmony-contrib/ohpm-rs](https://github.com/harmony-contrib/ohpm-rs) | 外部 CI 工具（未静态链接） | HarmonyOS CI 打包流程调用的高性能 Rust OHPM 依赖安装工具 |
 | [@ohos-rs/arkdown](https://www.npmjs.com/package/@ohos-rs/arkdown) | `MIT OR Apache-2.0` | CI 自动发布流程调用的 Rust 驱动 OpenHarmony / HarmonyOS `.hap` 打包工具 |

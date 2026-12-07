@@ -12,6 +12,10 @@
       "foreground": "assets/app-icon-android-foreground.png",
       "background": "assets/app-icon-android-background.png",
       "monochrome": "assets/app-icon-android-monochrome.png"
+    },
+    "harmonyos": {
+      "foreground": "assets/app-icon-android-foreground.png",
+      "background": "assets/app-icon-android-background.png"
     }
   },
   "appearance": "system",
@@ -55,6 +59,7 @@
   },
   "harmonyos": {
     "querySchemes": ["https", "http"],
+    "backgroundModes": ["audioPlayback"],
     "permissions": [
       {
         "name": "ohos.permission.INTERNET",

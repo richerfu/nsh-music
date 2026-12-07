@@ -9,7 +9,7 @@
     <a href="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml"><img src="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/richerfu/nsh-music/releases"><img src="https://img.shields.io/github/v/release/richerfu/nsh-music?color=e85d4a&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/Native%20Shell-0.7-1f6feb" alt="Native Shell 0.7" />
+    <img src="https://img.shields.io/badge/Native%20Shell-0.8-1f6feb" alt="Native Shell 0.8" />
     <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS-2ea043" alt="6 Platforms" />
     <a href="https://github.com/egoist/mygo-music"><img src="https://img.shields.io/badge/Plugins-mygo--music%20Compatible-8957e5" alt="mygo-music Compatible" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="License: AGPL-3.0" /></a>
@@ -63,7 +63,7 @@
 | **Linux** | GTK 4 + ALSA / PulseAudio (single instance, color system tray & HIG Linux icon) | Zero-`pkg-config` `MPRIS2` D-Bus (`org.mpris.MediaPlayer2.nshmusic`) + system-tray controls | `cpal` active-playback output-device removal detection (`0%` CPU while paused) | `PATH` user binaries first + in-process virtualization fallback; `mygo-music://` & `nsh-music://` |
 | **iOS / iPadOS** | UIKit + CoreAudio (`UIBackgroundModes: audio`, 4-edge safe areas & live IME avoidance) | `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` + `AVAudioSession` | `AVAudioSession` route-change & call / focus interruption recovery | Full in-process sandbox virtualization (`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`); `mygo-music://` & `nsh-music://` |
 | **Android** | Android Views + AAudio / Oboe (`FOREGROUND_SERVICE_MEDIA_PLAYBACK`, Android 13+ `POST_NOTIFICATIONS`, Adaptive & Material You icons) | Build-time compiled `NshMediaBridge.java` -> `MediaSession` + `Notification.MediaStyle` (API 23 / 26 / 33+) | JNI `AudioManager` peripheral removal & call-focus interruption recovery | Full in-process sandbox virtualization (`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`); `mygo-music://` & `nsh-music://` |
-| **HarmonyOS** | ArkUI C-API + `OH_AudioRenderer` (`nsh-platform-harmonyos 0.7`, `KEEP_BACKGROUND_RUNNING`) | `AVSession` + `AUDIO_PLAYBACK` continuous background task (synced artwork, lyrics, favorite & loop state) | `OH_AudioRenderer` system interruption & Bluetooth / headset disconnect callbacks | Full in-process sandbox virtualization (`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`); `mygo-music://` & `nsh-music://` |
+| **HarmonyOS** | ArkUI C-API + `OH_AudioRenderer` (`nsh-platform-harmonyos 0.8`, `KEEP_BACKGROUND_RUNNING`) | `AVSession` + `AUDIO_PLAYBACK` continuous background task (synced artwork, lyrics, favorite & loop state) | `OH_AudioRenderer` system interruption & Bluetooth / headset disconnect callbacks | Full in-process sandbox virtualization (`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`); `mygo-music://` & `nsh-music://` |
 
 ---
 
@@ -141,7 +141,7 @@ Download prebuilt binaries and `SHA256SUMS.txt` directly from **[GitHub Releases
 | **Linux (`arm64`)** | `NSH-Music-v<ver>-linux-arm64.AppImage` + `NSH-Music-v<ver>-linux-arm64.tar.gz` |
 | **iOS (`arm64`)** | `NSH-Music-v<ver>-ios-arm64-unsigned.ipa` (unsigned; sideload via SideStore / AltStore / Sideloadly / TrollStore) |
 | **Android** | `NSH-Music-v<ver>-android-arm64-v8a.apk` + `NSH-Music-v<ver>-android-universal.apk` (`arm64-v8a` + `x86_64`) |
-| **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap` (built via `nsh-platform-harmonyos 0.7` + `ohpm-rs` + `@ohos-rs/arkdown`) |
+| **HarmonyOS (`arm64`)** | `NSH-Music-v<ver>-harmonyos-arm64.hap` (built via `nsh-platform-harmonyos 0.8` + `ohpm-rs` + `@ohos-rs/arkdown`) |
 
 ### CI & Automated Release Pipelines
 
@@ -188,6 +188,6 @@ Because upstream `egoist/mygo-music` is licensed under the **GNU Affero General 
 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `The Unlicense` | CLI flag compatibility and audio format-selection reference for `VirtualYtdlpShim` |
 | [yt-dlp/ejs](https://github.com/yt-dlp/ejs) (`yt-dlp-ejs`) | `The Unlicense` (bundles `MIT`-licensed `meriyah` / `astring`) | Embedded challenge solver for offline player signature (`sig`) and throttle (`n`) decryption without an external JS runtime |
 | [longbridge/nsh](https://github.com/longbridge/nsh) | `Apache-2.0` | Native Shell (`nsh`) cross-platform native UI framework, runtime, and multi-platform packaging CLI |
-| [nsh-platform-harmonyos](https://crates.io/crates/nsh-platform-harmonyos) | `Apache-2.0` | HarmonyOS ArkUI C-API backend, `AVSession` bridge, and `.hap` project generator for NSH 0.7 |
+| [nsh-platform-harmonyos](https://crates.io/crates/nsh-platform-harmonyos) | `Apache-2.0` | HarmonyOS ArkUI C-API backend, `AVSession` bridge, and `.hap` project generator for NSH 0.8 |
 | [harmony-contrib/ohpm-rs](https://github.com/harmony-contrib/ohpm-rs) | Upstream CI tool (not linked) | Fast Rust OHPM dependency installer invoked during HarmonyOS CI packaging |
 | [@ohos-rs/arkdown](https://www.npmjs.com/package/@ohos-rs/arkdown) | `MIT OR Apache-2.0` | Rust-based OpenHarmony / HarmonyOS `.hap` packager invoked in CI release builds |
