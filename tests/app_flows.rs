@@ -4264,6 +4264,36 @@ fn spawn_mock_release_server(
     (format!("{base_url}/releases/latest"), handle)
 }
 
+fn spawn_mock_rate_limited_release_server(
+    expected_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock 403 server");
+    let addr = listener.local_addr().expect("mock 403 server addr");
+    let base_url = format!("http://{addr}");
+    let body = r#"{"message":"API rate limit exceeded"}"#;
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    (format!("{base_url}/releases/latest"), handle)
+}
+
 #[test]
 fn app_update_check_flows_across_desktop_pad_and_phone() {
     let _guard = IsolatedStateGuard::acquire();
@@ -4284,6 +4314,11 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
 
         app.press("id:about-check-update-btn").unwrap();
         app.wait_for("id:app-update-modal").unwrap();
+        assert_eq!(
+            app.screen().count("id:app-update-modal").unwrap(),
+            1,
+            "AppUpdate modal must render only in the originating Settings window"
+        );
         app.wait_for("id:app-update-version-badge >> text:/99\\.0\\.0/")
             .unwrap();
         app.wait_for("id:app-update-modal >> text:Added direct desktop self-update.")
@@ -4298,6 +4333,11 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
             .unwrap();
         app.press("id:about-check-update-btn").unwrap();
         app.wait_for("id:app-update-modal").unwrap();
+        assert_eq!(
+            app.screen().count("id:app-update-modal").unwrap(),
+            1,
+            "AppUpdate modal must render only in the originating Settings window"
+        );
     }
 
     // 1b. Pad (1024x768) Settings -> About -> touch-sized check button & modal.
@@ -4364,7 +4404,19 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
         app.press("id:settings-nav-about").unwrap();
         app.wait_for("id:about-check-update-btn").unwrap();
         app.press("id:about-check-update-btn").unwrap();
-        app.wait_for("text:/当前已是最新版本/").unwrap();
+        app.wait_for("id:toast-overlay-settings >> text:/当前已是最新版本/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:toast-overlay-main >> text:/当前已是最新版本/")
+                .unwrap(),
+            "up-to-date toast triggered in Settings must not appear in Main window"
+        );
+        assert_eq!(
+            app.screen().count("text:/当前已是最新版本/").unwrap(),
+            1,
+            "up-to-date toast must render once in Settings without duplicating into Main"
+        );
         assert!(
             !app.screen().matches("id:app-update-modal").unwrap(),
             "up-to-date check must not open the update modal"
@@ -4513,4 +4565,122 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
     app.wait_for("Loaded: https://cdn.example/lx-source.js")
         .unwrap();
     app.wait_for("Mac Verify Song").unwrap();
+}
+
+#[test]
+fn desktop_popups_scoped_to_originating_window_without_duplication() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let music_dir = guard.make_temp_dir("popup-window-wav");
+    write_fixture_local_wavs(&music_dir);
+
+    let (rate_limit_url, server) = spawn_mock_rate_limited_release_server(1);
+    let _env_guard = UpdateApiEnvGuard::set(&rate_limit_url);
+
+    // 1. Desktop (1280x800, macOS) with BOTH Main and Settings windows open:
+    //    - Update failure (403 Forbidden) triggered in Settings -> toast ONLY in Settings.
+    //    - Local scan triggered in Main while Settings stays open -> toast ONLY in Main.
+    //    - Modal opened in Settings -> closing Settings dismisses it without leaking into Main.
+    //    - Modal opened in Main while Settings is open -> closing Settings keeps Main's modal open.
+    {
+        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:desktop-shell").unwrap();
+        app.press("id:nav-settings").unwrap();
+        app.wait_for("id:settings-nav-about").unwrap();
+        app.press("id:settings-nav-about").unwrap();
+        app.wait_for("id:about-check-update-btn").unwrap();
+
+        // 1a. Settings window toast (exact 403 rate limit reproduction): ONLY in Settings.
+        app.press("id:about-check-update-btn").unwrap();
+        app.wait_for("id:toast-overlay-settings >> text:/检查更新失败/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:toast-overlay-main >> text:/检查更新失败/")
+                .unwrap(),
+            "Settings update-error toast must never render in Main window"
+        );
+        assert_eq!(
+            app.screen().count("text:/检查更新失败/").unwrap(),
+            1,
+            "Settings update-error toast must appear only once across all windows"
+        );
+
+        // 1b. Main window toast while Settings is ALSO open: ONLY in Main.
+        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.press("id:desktop-main-viewport >> role:button[添加音乐文件夹]")
+            .unwrap();
+        app.wait_for("id:toast-overlay-main >> text:/扫描完成/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:toast-overlay-settings >> text:/扫描完成/")
+                .unwrap(),
+            "Main local-scan toast must never render in Settings window"
+        );
+        assert_eq!(
+            app.screen().count("text:/扫描完成/").unwrap(),
+            1,
+            "Main local-scan toast must appear only once across all windows"
+        );
+
+        // 1c. Modal opened inside Settings stays strictly in Settings and never leaks to Main on close.
+        app.press("id:settings-nav-plugins").unwrap();
+        app.wait_for("id:plugins-btn-github").unwrap();
+        app.press("id:plugins-btn-github").unwrap();
+        app.wait_for("id:install-plugin-input").unwrap();
+        assert_eq!(
+            app.screen().count("id:install-plugin-input").unwrap(),
+            1,
+            "InstallPlugin modal opened from Settings must render once"
+        );
+        app.press_window_close("settings").unwrap();
+        app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+            .unwrap();
+        app.wait_for_gone("id:install-plugin-input", GONE_TIMEOUT)
+            .unwrap();
+
+        // 1d. Modal opened from Main while Settings is open belongs to Main and survives Settings close.
+        app.press("id:nav-settings").unwrap();
+        app.wait_for("id:settings-sidebar").unwrap();
+        app.press("id:desktop-source-switcher").unwrap();
+        app.wait_for("role:button[安装插件]").unwrap();
+        app.press("role:button[安装插件]").unwrap();
+        app.wait_for("id:install-plugin-input").unwrap();
+        assert_eq!(
+            app.screen().count("id:install-plugin-input").unwrap(),
+            1,
+            "InstallPlugin modal opened from Main SourceSwitcher must render once"
+        );
+        app.press_window_close("settings").unwrap();
+        app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
+            .unwrap();
+        assert!(
+            app.screen().matches("id:install-plugin-input").unwrap(),
+            "Main-owned InstallPlugin modal must stay open after closing Settings window"
+        );
+        app.press("role:button[取消]").unwrap();
+        app.wait_for_gone("id:install-plugin-input", GONE_TIMEOUT)
+            .unwrap();
+    }
+
+    drop(_env_guard);
+    let _ = server.join();
+
+    // 2. Narrow desktop viewport (< 900pt where detect_device_form() returns Pad) on macOS:
+    //    Settings child window + InstallPlugin modal must still render ONCE without duplication.
+    {
+        let mut app = start_viewport(800.0, 700.0, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:pad-settings-btn").unwrap();
+        app.press("id:pad-settings-btn").unwrap();
+        app.wait_for("id:settings-nav-plugins").unwrap();
+        app.press("id:settings-nav-plugins").unwrap();
+        app.wait_for("id:plugins-btn-github").unwrap();
+        app.press("id:plugins-btn-github").unwrap();
+        app.wait_for("id:install-plugin-input").unwrap();
+        assert_eq!(
+            app.screen().count("id:install-plugin-input").unwrap(),
+            1,
+            "InstallPlugin modal must render once even on a narrow desktop window"
+        );
+    }
 }
