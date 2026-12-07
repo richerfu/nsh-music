@@ -796,3 +796,84 @@ jobs:
             - **iOS (`NSH-Music-v${{ needs.plan.outputs.version }}-ios-arm64-unsigned.ipa`)**: Unsigned build requiring zero Apple Developer secrets. Install for free using **[SideStore](https://sidestore.io/)**, **[AltStore](https://altstore.io/)**, **[Sideloadly](https://sideloadly.io/)**, or **[TrollStore](https://github.com/opa334/TrollStore)** (free Apple ID signing refreshes every 7 days via SideStore / AltStore / Sideloadly; TrollStore installs permanently on compatible iOS versions).
             - **HarmonyOS (`NSH-Music-v${{ needs.plan.outputs.version }}-harmonyos-arm64.hap`)**: Unsigned `.hap` — sign locally with DevEco Studio to install on real HarmonyOS devices.
             - **Integrity**: Verify downloads against `SHA256SUMS.txt`.
+
+      - name: Generate and upload latest.json update manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.ref }}
+          REPO: ${{ github.repository }}
+          IS_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, subprocess
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          is_draft = os.environ.get("IS_DRAFT", "").lower() == "true"
+
+          try:
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "release",
+                      "view",
+                      tag,
+                      "--repo",
+                      repo,
+                      "--json",
+                      "tagName,name,body,url,isDraft,isPrerelease,publishedAt,assets",
+                  ],
+                  text=True,
+              )
+              data = json.loads(raw)
+              assets = [
+                  {
+                      "name": a["name"],
+                      "browser_download_url": a["url"],
+                      "size": int(a.get("size", 0)),
+                  }
+                  for a in data.get("assets", [])
+                  if a.get("name") and a["name"] != "latest.json"
+              ]
+              release = {
+                  "tag_name": data.get("tagName") or tag,
+                  "name": data.get("name") or f"NSH Music {tag}",
+                  "body": data.get("body") or "",
+                  "html_url": data.get("url") or f"https://github.com/{repo}/releases/tag/{tag}",
+                  "draft": bool(data.get("isDraft", is_draft)),
+                  "prerelease": bool(data.get("isPrerelease", False)),
+                  "published_at": data.get("publishedAt") or None,
+                  "assets": assets,
+              }
+          except Exception as exc:
+              print(f"Warning: falling back to local release-assets for latest.json: {exc}")
+              assets_dir = pathlib.Path("release-assets")
+              assets = [
+                  {
+                      "name": entry.name,
+                      "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{entry.name}",
+                      "size": entry.stat().st_size,
+                  }
+                  for entry in sorted(assets_dir.iterdir())
+                  if entry.is_file() and entry.name != "latest.json"
+              ]
+              release = {
+                  "tag_name": tag,
+                  "name": f"NSH Music {tag}",
+                  "body": "",
+                  "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "draft": is_draft,
+                  "prerelease": "-" in tag.lstrip("vV"),
+                  "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "assets": assets,
+              }
+
+          pathlib.Path("latest.json").write_text(
+              json.dumps(release, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          cat latest.json
+          gh release upload "${TAG}" latest.json --repo "${REPO}" --clobber

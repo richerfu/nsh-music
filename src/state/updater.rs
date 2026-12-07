@@ -26,7 +26,8 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -37,15 +38,25 @@ pub const GITHUB_REPO: &str = "richerfu/nsh-music";
 pub const APP_ID: &str = "com.richerfu.nshmusic";
 /// Current application version compiled from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Fallback release page when a payload omits `html_url`.
+/// Fallback release page when a payload omits `html_url` and redirect endpoint for tag discovery.
 pub const DEFAULT_RELEASES_URL: &str = "https://github.com/richerfu/nsh-music/releases/latest";
-/// Default GitHub REST API endpoint for the latest stable release.
+/// Primary static JSON manifest hosted on GitHub Releases CDN (avoids `api.github.com` 403 rate limits).
+pub const DEFAULT_RELEASE_MANIFEST_URL: &str =
+    "https://github.com/richerfu/nsh-music/releases/latest/download/latest.json";
+/// Base URL for direct GitHub Release asset downloads.
+pub const DEFAULT_RELEASE_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/richerfu/nsh-music/releases/download";
+/// Base URL for GitHub Release tag pages.
+pub const DEFAULT_RELEASE_TAG_BASE_URL: &str = "https://github.com/richerfu/nsh-music/releases/tag";
+/// Secondary GitHub REST API endpoint for the latest stable release.
 pub const DEFAULT_RELEASE_API_URL: &str =
     "https://api.github.com/repos/richerfu/nsh-music/releases/latest";
 /// Optional environment override for tests or self-hosted release mirrors.
 pub const RELEASE_API_ENV: &str = "NSH_MUSIC_UPDATE_API_URL";
 /// Optional opt-out for quiet startup update checks in release builds.
 pub const DISABLE_AUTO_CHECK_ENV: &str = "NSH_MUSIC_DISABLE_AUTO_UPDATE_CHECK";
+/// Minimum interval between quiet automatic startup update checks (6 hours).
+pub const AUTO_CHECK_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 
 const UPDATE_PREFIX: &str = ".nsh-music-update-";
 const STAGE_PREFIX: &str = ".nsh-music-update-stage-";
@@ -440,16 +451,84 @@ pub fn should_auto_check_on_startup() -> bool {
     true
 }
 
-/// Returns the configured release API URL and whether loopback HTTP is allowed.
-pub fn configured_release_api_url() -> (String, bool) {
-    if let Ok(custom) = std::env::var(RELEASE_API_ENV) {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let allow_local = is_loopback_http_url(trimmed);
-            return (trimmed.to_owned(), allow_local);
+/// Endpoints consulted during a default multi-tier GitHub release lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseEndpoints {
+    /// Static `latest.json` manifest served via GitHub Releases CDN (no REST API quota).
+    pub manifest_url: String,
+    /// Web `/releases/latest` URL probed via no-redirect `HEAD` to discover the latest tag.
+    pub latest_redirect_url: String,
+    /// Base URL for release asset downloads (`.../releases/download`, without trailing slash).
+    pub download_base_url: String,
+    /// Base URL for release tag pages (`.../releases/tag`, without trailing slash).
+    pub tag_base_url: String,
+    /// Secondary GitHub REST API endpoint (`https://api.github.com/repos/.../releases/latest`).
+    pub api_url: String,
+}
+
+impl ReleaseEndpoints {
+    /// Default GitHub Releases endpoints for `richerfu/nsh-music`.
+    pub fn github_default() -> Self {
+        Self {
+            manifest_url: DEFAULT_RELEASE_MANIFEST_URL.to_owned(),
+            latest_redirect_url: DEFAULT_RELEASES_URL.to_owned(),
+            download_base_url: DEFAULT_RELEASE_DOWNLOAD_BASE_URL.to_owned(),
+            tag_base_url: DEFAULT_RELEASE_TAG_BASE_URL.to_owned(),
+            api_url: DEFAULT_RELEASE_API_URL.to_owned(),
         }
     }
-    (DEFAULT_RELEASE_API_URL.to_owned(), false)
+}
+
+/// Returns whether a quiet automatic startup update check is due based on the
+/// persisted unix-second timestamp at `stamp_path`.
+pub fn is_auto_check_due(stamp_path: &Path, cooldown: Duration) -> bool {
+    let Ok(raw) = fs::read_to_string(stamp_path) else {
+        return true;
+    };
+    let Ok(last_secs) = raw.trim().parse::<u64>() else {
+        return true;
+    };
+    let Ok(now_secs) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+    else {
+        return true;
+    };
+    if now_secs < last_secs {
+        return true;
+    }
+    now_secs.saturating_sub(last_secs) >= cooldown.as_secs()
+}
+
+/// Persists the current unix timestamp (seconds) to `stamp_path` after a successful update check.
+pub fn record_update_check_time(stamp_path: &Path) {
+    let Ok(now_secs) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+    else {
+        return;
+    };
+    if let Some(parent) = stamp_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(stamp_path, now_secs.to_string());
+}
+
+/// Returns the explicit `NSH_MUSIC_UPDATE_API_URL` override if set, or `None` when
+/// the default multi-tier GitHub release chain should be used.
+pub fn custom_release_api_url() -> Option<(String, bool)> {
+    let custom = std::env::var(RELEASE_API_ENV).ok()?;
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let allow_local = is_loopback_http_url(trimmed);
+    Some((trimmed.to_owned(), allow_local))
+}
+
+/// Returns the configured release API URL and whether loopback HTTP is allowed.
+pub fn configured_release_api_url() -> (String, bool) {
+    custom_release_api_url().unwrap_or_else(|| (DEFAULT_RELEASE_API_URL.to_owned(), false))
 }
 
 /// Validates that a URL is safe to fetch or open externally (`https://`, or
@@ -1206,6 +1285,43 @@ fn build_download_client() -> Result<reqwest::Client, UpdateError> {
         .map_err(|e| UpdateError::Network(format!("HTTP download client init failed: {e}")))
 }
 
+fn build_no_redirect_client() -> Result<reqwest::Client, UpdateError> {
+    reqwest::Client::builder()
+        .user_agent(format!("nsh-music/{CURRENT_VERSION}"))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| UpdateError::Network(format!("HTTP client initialization failed: {e}")))
+}
+
+#[derive(Debug, Clone)]
+struct CachedReleaseResponse {
+    etag: String,
+    release: GitHubRelease,
+}
+
+fn release_etag_cache() -> &'static Mutex<HashMap<String, CachedReleaseResponse>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedReleaseResponse>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_release_for(url: &str) -> Option<CachedReleaseResponse> {
+    release_etag_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(url).cloned())
+}
+
+fn store_cached_release(url: &str, etag: String, release: GitHubRelease) {
+    if let Ok(mut map) = release_etag_cache().lock() {
+        if map.len() >= 16 && !map.contains_key(url) {
+            map.clear();
+        }
+        map.insert(url.to_owned(), CachedReleaseResponse { etag, release });
+    }
+}
+
 fn github_auth_token_for(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if parsed.host_str() != Some("api.github.com") {
@@ -1218,21 +1334,343 @@ fn github_auth_token_for(url: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Extracts the release tag from a GitHub `/releases/latest` `Location` redirect header.
+pub fn extract_release_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let marker = "/releases/tag/";
+    let idx = without_query.rfind(marker)?;
+    let raw_tag = without_query[idx + marker.len()..].trim_matches('/');
+    if raw_tag.is_empty() || raw_tag.contains('/') || raw_tag.contains('\\') {
+        return None;
+    }
+    let decoded = percent_decode_tag(raw_tag);
+    if decoded.is_empty()
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains("..")
+        || decoded.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn percent_decode_tag(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn fetch_release_json(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<GitHubRelease, UpdateError> {
+    let cached = cached_release_for(url);
+    let mut token = github_auth_token_for(url);
+    let is_github_api = url::Url::parse(url)
+        .ok()
+        .is_some_and(|u| u.host_str() == Some("api.github.com"));
+
+    let resp = loop {
+        let mut req = client.get(url);
+        if is_github_api {
+            req = req
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        } else {
+            req = req.header(reqwest::header::ACCEPT, "application/json");
+        }
+        if let Some(ref entry) = cached {
+            req = req.header(reqwest::header::IF_NONE_MATCH, &entry.etag);
+        }
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| UpdateError::Network(format!("failed to reach release server: {e}")))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && token.is_some() {
+            token = None;
+            continue;
+        }
+        break resp;
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED
+        && let Some(entry) = cached
+    {
+        return Ok(entry.release);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(UpdateError::InvalidResponse(
+            "no published GitHub release found".to_owned(),
+        ));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(UpdateError::Network(format!(
+            "GitHub API rate limit exceeded ({status})"
+        )));
+    }
+    if !status.is_success() {
+        return Err(UpdateError::Network(format!(
+            "release server returned HTTP {status}"
+        )));
+    }
+
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let release = resp
+        .json::<GitHubRelease>()
+        .await
+        .map_err(|e| UpdateError::InvalidResponse(format!("invalid release JSON: {e}")))?;
+    if let Some(etag) = etag {
+        store_cached_release(url, etag, release.clone());
+    }
+    Ok(release)
+}
+
+async fn probe_latest_tag_via_redirect(
+    no_redirect_client: &reqwest::Client,
+    latest_redirect_url: &str,
+    allow_local_http: bool,
+) -> Option<String> {
+    if !is_allowed_update_url(latest_redirect_url, allow_local_http) {
+        return None;
+    }
+    let mut resp = no_redirect_client
+        .head(latest_redirect_url)
+        .send()
+        .await
+        .ok()?;
+    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        resp = no_redirect_client
+            .get(latest_redirect_url)
+            .send()
+            .await
+            .ok()?;
+    }
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())?;
+    if (location.starts_with("http://") || location.starts_with("https://"))
+        && !is_allowed_update_url(location, allow_local_http)
+    {
+        return None;
+    }
+    extract_release_tag_from_location(location)
+}
+
+async fn synthesize_release_from_tag(
+    client: &reqwest::Client,
+    endpoints: &ReleaseEndpoints,
+    tag: &str,
+    allow_local_http: bool,
+) -> GitHubRelease {
+    let download_base = endpoints.download_base_url.trim_end_matches('/');
+    let tag_base = endpoints.tag_base_url.trim_end_matches('/');
+    let checksums_url = format!("{download_base}/{tag}/{SHA256SUMS_ASSET}");
+    let mut assets = Vec::new();
+
+    if is_allowed_update_url(&checksums_url, allow_local_http)
+        && let Ok(resp) = client.get(&checksums_url).send().await
+        && resp.status().is_success()
+        && let Ok(bytes) = resp.bytes().await
+        && bytes.len() <= MAX_CHECKSUMS_BYTES
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        let checksums = parse_sha256sums(text);
+        if !checksums.is_empty() {
+            let mut names: Vec<String> = checksums.into_keys().collect();
+            names.sort();
+            for name in names {
+                if name.contains('/') || name.contains('\\') || name.contains("..") {
+                    continue;
+                }
+                assets.push(GitHubAsset {
+                    browser_download_url: format!("{download_base}/{tag}/{name}"),
+                    name,
+                    size: 0,
+                });
+            }
+            assets.push(GitHubAsset {
+                name: SHA256SUMS_ASSET.to_owned(),
+                browser_download_url: checksums_url,
+                size: bytes.len() as u64,
+            });
+        }
+    }
+
+    let normalized = normalize_version(tag);
+    GitHubRelease {
+        tag_name: tag.to_owned(),
+        name: format!("NSH Music v{normalized}"),
+        body: String::new(),
+        html_url: format!("{tag_base}/{tag}"),
+        draft: false,
+        prerelease: normalized.contains('-'),
+        published_at: None,
+        assets,
+    }
+}
+
 /// Checks GitHub Releases synchronously (safe to call from `blocking(...)` or a worker thread).
+///
+/// When `NSH_MUSIC_UPDATE_API_URL` is unset, prefers the zero-rate-limit static
+/// `latest.json` manifest on GitHub Releases CDN, then probes the `/releases/latest`
+/// 302 redirect (avoiding `api.github.com` completely when already up to date), and
+/// falls back to the REST API (with `ETag` caching) or `SHA256SUMS.txt` synthesis if
+/// the REST API is rate-limited (`403`/`429`).
 pub fn check_for_updates_blocking() -> Result<UpdateCheckOutcome, UpdateError> {
-    let (api_url, allow_local_http) = configured_release_api_url();
     let install_env = detect_install_environment();
-    check_for_updates_from_url(
-        &api_url,
+    if let Some((custom_url, allow_local_http)) = custom_release_api_url() {
+        return check_for_updates_from_url(
+            &custom_url,
+            CURRENT_VERSION,
+            TargetOs::current(),
+            TargetArch::current(),
+            &install_env,
+            allow_local_http,
+        );
+    }
+    check_for_updates_with_endpoints(
+        &ReleaseEndpoints::github_default(),
         CURRENT_VERSION,
         TargetOs::current(),
         TargetArch::current(),
         &install_env,
-        allow_local_http,
+        false,
     )
 }
 
-/// Checks a specific release API URL with explicit platform metadata (used in tests).
+/// Runs the multi-tier update check (CDN `latest.json` -> `/releases/latest` 302 redirect
+/// -> REST API with `ETag` -> `SHA256SUMS.txt` fallback) against `endpoints`.
+pub fn check_for_updates_with_endpoints(
+    endpoints: &ReleaseEndpoints,
+    current_version: &str,
+    target_os: TargetOs,
+    target_arch: TargetArch,
+    install_env: &InstallEnvironment,
+    allow_local_http: bool,
+) -> Result<UpdateCheckOutcome, UpdateError> {
+    if !is_allowed_update_url(&endpoints.manifest_url, allow_local_http)
+        || !is_allowed_update_url(&endpoints.api_url, allow_local_http)
+    {
+        return Err(UpdateError::InvalidResponse(
+            "unsupported update endpoint URL".to_owned(),
+        ));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| UpdateError::Network(format!("async runtime error: {e}")))?;
+
+    let release = rt.block_on(async move {
+        let client = build_metadata_client()?;
+
+        // Tier 1: Static `latest.json` manifest on GitHub Releases CDN (no REST API quota).
+        if let Ok(manifest_release) = fetch_release_json(&client, &endpoints.manifest_url).await {
+            return Ok(manifest_release);
+        }
+
+        // Tier 2: Probe `/releases/latest` 302 redirect without consuming `api.github.com` quota.
+        let discovered_tag = match build_no_redirect_client() {
+            Ok(no_redir) => {
+                probe_latest_tag_via_redirect(
+                    &no_redir,
+                    &endpoints.latest_redirect_url,
+                    allow_local_http,
+                )
+                .await
+            }
+            Err(_) => None,
+        };
+
+        if let Some(tag) = discovered_tag {
+            let latest = normalize_version(&tag);
+            let current = normalize_version(current_version);
+            if !is_newer_version(&latest, &current) {
+                return Ok(GitHubRelease {
+                    tag_name: tag,
+                    name: format!("NSH Music v{latest}"),
+                    body: String::new(),
+                    html_url: format!(
+                        "{}/{}",
+                        endpoints.tag_base_url.trim_end_matches('/'),
+                        latest
+                    ),
+                    draft: false,
+                    prerelease: latest.contains('-'),
+                    published_at: None,
+                    assets: Vec::new(),
+                });
+            }
+
+            // Newer version discovered on a legacy release without `latest.json`:
+            // try REST API for rich release notes + exact sizes, and fall back to
+            // CDN `SHA256SUMS.txt` synthesis if REST API is rate-limited (`403`/`429`).
+            if let Ok(api_release) = fetch_release_json(&client, &endpoints.api_url).await {
+                return Ok(api_release);
+            }
+            return Ok(
+                synthesize_release_from_tag(&client, endpoints, &tag, allow_local_http).await,
+            );
+        }
+
+        // Tier 3: Direct REST API fallback when neither manifest nor redirect succeeded.
+        fetch_release_json(&client, &endpoints.api_url).await
+    })?;
+
+    Ok(evaluate_release(
+        &release,
+        current_version,
+        target_os,
+        target_arch,
+        install_env,
+        allow_local_http,
+    ))
+}
+
+/// Checks a specific single release JSON endpoint with explicit platform metadata (used in tests and custom mirrors).
 pub fn check_for_updates_from_url(
     api_url: &str,
     current_version: &str,
@@ -1253,38 +1691,7 @@ pub fn check_for_updates_from_url(
 
     let release: GitHubRelease = rt.block_on(async move {
         let client = build_metadata_client()?;
-        let mut req = client
-            .get(api_url)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(token) = github_auth_token_for(api_url) {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| UpdateError::Network(format!("failed to reach release server: {e}")))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(UpdateError::InvalidResponse(
-                "no published GitHub release found".to_owned(),
-            ));
-        }
-        if status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            return Err(UpdateError::Network(format!(
-                "GitHub API rate limit exceeded ({status})"
-            )));
-        }
-        if !status.is_success() {
-            return Err(UpdateError::Network(format!(
-                "release server returned HTTP {status}"
-            )));
-        }
-        resp.json::<GitHubRelease>()
-            .await
-            .map_err(|e| UpdateError::InvalidResponse(format!("invalid release JSON: {e}")))
+        fetch_release_json(&client, api_url).await
     })?;
 
     Ok(evaluate_release(
@@ -2879,5 +3286,343 @@ mod tests {
             fs::read(linux_root.join(&linux_exe_rel)).unwrap(),
             b"new-linux-bin-v0.2.0"
         );
+    }
+
+    #[test]
+    fn extract_release_tag_from_location_parses_valid_and_rejects_unsafe() {
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/richerfu/nsh-music/releases/tag/v0.1.3"
+            ),
+            Some("v0.1.3".to_owned())
+        );
+        assert_eq!(
+            extract_release_tag_from_location("/richerfu/nsh-music/releases/tag/v0.2.0-rc.1?ref=1"),
+            Some("v0.2.0-rc.1".to_owned())
+        );
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/richerfu/nsh-music/releases/tag/v1.0.0%2Bbuild.1#top"
+            ),
+            Some("v1.0.0+build.1".to_owned())
+        );
+        assert_eq!(
+            extract_release_tag_from_location("https://github.com/richerfu/nsh-music/releases"),
+            None
+        );
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/richerfu/nsh-music/releases/tag/"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/richerfu/nsh-music/releases/tag/..%2Fevil"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_check_cooldown_throttles_recent_and_allows_expired_checks() {
+        let dir = TestDir::new("cooldown");
+        let stamp = dir.path().join("last-update-check");
+        let cooldown = Duration::from_secs(3600);
+
+        assert!(is_auto_check_due(&stamp, cooldown));
+        record_update_check_time(&stamp);
+        assert!(!is_auto_check_due(&stamp, cooldown));
+        assert!(is_auto_check_due(&stamp, Duration::ZERO));
+
+        // Expired timestamp -> due again.
+        fs::write(&stamp, "1000").unwrap();
+        assert!(is_auto_check_due(&stamp, cooldown));
+
+        // Corrupt or future timestamp -> safely treated as due.
+        fs::write(&stamp, "not-a-timestamp").unwrap();
+        assert!(is_auto_check_due(&stamp, cooldown));
+        fs::write(&stamp, u64::MAX.to_string()).unwrap();
+        assert!(is_auto_check_due(&stamp, cooldown));
+    }
+
+    fn spawn_scripted_http_server<F>(
+        max_requests: usize,
+        handler: F,
+    ) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str, &str, &str) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted server");
+        let addr = listener.local_addr().expect("scripted server addr");
+        let base_url = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let resp = handler(method, path, &req);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (base_url, handle)
+    }
+
+    #[test]
+    fn multi_tier_update_check_prefers_cdn_manifest_without_hitting_github_api() {
+        let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let api_hits_srv = std::sync::Arc::clone(&api_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind manifest mock");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path.starts_with("/api/") {
+                api_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+            let body = serde_json::json!({
+                "tag_name": "v0.3.0",
+                "name": "NSH Music v0.3.0",
+                "body": "Served directly from CDN latest.json",
+                "html_url": format!("{base_srv}/releases/tag/v0.3.0"),
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "NSH-Music-v0.3.0-macos-arm64.app.tar.gz",
+                        "browser_download_url": format!("{base_srv}/releases/download/v0.3.0/NSH-Music-v0.3.0-macos-arm64.app.tar.gz"),
+                        "size": 24_000_000
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": format!("{base_srv}/releases/download/v0.3.0/SHA256SUMS.txt"),
+                        "size": 512
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let endpoints = ReleaseEndpoints {
+            manifest_url: format!("{base_url}/releases/latest/download/latest.json"),
+            latest_redirect_url: format!("{base_url}/releases/latest"),
+            download_base_url: format!("{base_url}/releases/download"),
+            tag_base_url: format!("{base_url}/releases/tag"),
+            api_url: format!("{base_url}/api/releases/latest"),
+        };
+        let mac_env = InstallEnvironment::MacOsAppBundle {
+            bundle_root: PathBuf::from("/Applications/NSH Music.app"),
+            executable_rel: PathBuf::from("Contents/MacOS/NSHMusic"),
+            writable: true,
+        };
+
+        let outcome = check_for_updates_with_endpoints(
+            &endpoints,
+            "0.1.2",
+            TargetOs::MacOs,
+            TargetArch::Arm64,
+            &mac_env,
+            true,
+        )
+        .expect("CDN manifest update check succeeds");
+        let UpdateCheckOutcome::Available(info) = outcome else {
+            panic!("expected Available update from CDN manifest");
+        };
+        assert_eq!(info.latest_version, "0.3.0");
+        assert_eq!(info.release_notes, "Served directly from CDN latest.json");
+        assert!(info.can_self_update());
+        assert_eq!(
+            api_hits.load(Ordering::Relaxed),
+            0,
+            "REST API must never be called when CDN latest.json succeeds"
+        );
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn multi_tier_update_check_uses_redirect_and_sha256sums_when_api_rate_limited() {
+        // 1. Up-to-date legacy release (no latest.json): resolves via 302 redirect without hitting API.
+        let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let api_hits_1 = std::sync::Arc::clone(&api_hits);
+        let (base_url_1, server_1) = spawn_scripted_http_server(2, move |method, path, _| {
+            if path == "/releases/latest/download/latest.json" {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else if method == "HEAD" && path == "/releases/latest" {
+                "HTTP/1.1 302 Found\r\nLocation: /richerfu/nsh-music/releases/tag/v0.1.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else {
+                api_hits_1.fetch_add(1, Ordering::Relaxed);
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            }
+        });
+        let endpoints_1 = ReleaseEndpoints {
+            manifest_url: format!("{base_url_1}/releases/latest/download/latest.json"),
+            latest_redirect_url: format!("{base_url_1}/releases/latest"),
+            download_base_url: format!("{base_url_1}/releases/download"),
+            tag_base_url: format!("{base_url_1}/releases/tag"),
+            api_url: format!("{base_url_1}/api/releases/latest"),
+        };
+        let up_to_date = check_for_updates_with_endpoints(
+            &endpoints_1,
+            "0.1.2",
+            TargetOs::MacOs,
+            TargetArch::Arm64,
+            &InstallEnvironment::ExternalOnly,
+            true,
+        )
+        .expect("redirect probe reports up to date without API");
+        assert_eq!(
+            up_to_date,
+            UpdateCheckOutcome::UpToDate {
+                current_version: "0.1.2".to_owned()
+            }
+        );
+        assert_eq!(api_hits.load(Ordering::Relaxed), 0);
+        let _ = server_1.join();
+
+        // 2. Newer legacy release (no latest.json) + REST API returns 403 Forbidden:
+        //    synthesizes release from redirect tag + CDN SHA256SUMS.txt so self-update still works.
+        let checksum_body = format!(
+            "{}  NSH-Music-v0.2.0-macos-arm64.app.tar.gz\n{}  NSH-Music-v0.2.0-macos-arm64.dmg\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let (base_url_2, server_2) = spawn_scripted_http_server(4, move |method, path, _| {
+            if path == "/releases/latest/download/latest.json" {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else if method == "HEAD" && path == "/releases/latest" {
+                "HTTP/1.1 302 Found\r\nLocation: /richerfu/nsh-music/releases/tag/v0.2.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else if path == "/api/releases/latest" {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else if path == "/releases/download/v0.2.0/SHA256SUMS.txt" {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    checksum_body.len(),
+                    checksum_body
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            }
+        });
+        let endpoints_2 = ReleaseEndpoints {
+            manifest_url: format!("{base_url_2}/releases/latest/download/latest.json"),
+            latest_redirect_url: format!("{base_url_2}/releases/latest"),
+            download_base_url: format!("{base_url_2}/releases/download"),
+            tag_base_url: format!("{base_url_2}/releases/tag"),
+            api_url: format!("{base_url_2}/api/releases/latest"),
+        };
+        let mac_env = InstallEnvironment::MacOsAppBundle {
+            bundle_root: PathBuf::from("/Applications/NSH Music.app"),
+            executable_rel: PathBuf::from("Contents/MacOS/NSHMusic"),
+            writable: true,
+        };
+        let outcome = check_for_updates_with_endpoints(
+            &endpoints_2,
+            "0.1.2",
+            TargetOs::MacOs,
+            TargetArch::Arm64,
+            &mac_env,
+            true,
+        )
+        .expect("403 API falls back cleanly to redirect + SHA256SUMS.txt");
+        let UpdateCheckOutcome::Available(info) = outcome else {
+            panic!("expected Available update from SHA256SUMS fallback");
+        };
+        assert_eq!(info.latest_version, "0.2.0");
+        assert!(info.can_self_update());
+        assert_eq!(
+            info.asset_name(),
+            Some("NSH-Music-v0.2.0-macos-arm64.app.tar.gz")
+        );
+        let _ = server_2.join();
+    }
+
+    #[test]
+    fn etag_cache_reuses_release_on_304_not_modified() {
+        let saw_if_none_match = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&saw_if_none_match);
+        let (base_url, server) = spawn_scripted_http_server(2, move |_, _, raw_req| {
+            let has_inm = raw_req.lines().any(|l| {
+                l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"v0.4.0\"")
+            });
+            if has_inm {
+                flag.store(true, Ordering::Release);
+                return "HTTP/1.1 304 Not Modified\r\nETag: \"v0.4.0\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+            }
+            let body = serde_json::json!({
+                "tag_name": "v0.4.0",
+                "name": "NSH Music v0.4.0",
+                "body": "Cached release notes",
+                "html_url": "https://github.com/richerfu/nsh-music/releases/tag/v0.4.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v0.4.0\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let url = format!("{base_url}/releases/latest");
+        let first = check_for_updates_from_url(
+            &url,
+            "0.1.2",
+            TargetOs::MacOs,
+            TargetArch::Arm64,
+            &InstallEnvironment::ExternalOnly,
+            true,
+        )
+        .expect("first fetch succeeds");
+        let second = check_for_updates_from_url(
+            &url,
+            "0.1.2",
+            TargetOs::MacOs,
+            TargetArch::Arm64,
+            &InstallEnvironment::ExternalOnly,
+            true,
+        )
+        .expect("second fetch reuses cached release on 304");
+        assert!(
+            saw_if_none_match.load(Ordering::Acquire),
+            "second request must send If-None-Match header"
+        );
+        assert_eq!(first, second);
+        let _ = server.join();
     }
 }
