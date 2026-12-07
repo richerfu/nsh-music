@@ -8,11 +8,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{
-    Anchor, ContextMenuElement, MenuElement, ToastManager, ToastMotion, ToastOptions,
-    ToastTransitionStatus, alert_dialog, context_menu, dialog, menu, menu_item, menu_separator,
-    toast, toast_stack,
+    Anchor, ContextMenuElement, MenuElement, SheetEvent, SwipeDirection, ToastManager, ToastMotion,
+    ToastOptions, ToastTransitionStatus, alert_dialog, button, context_menu, dialog, menu,
+    menu_item, menu_separator, sheet, toast, toast_stack,
 };
 use nsh_core::{
+    TouchEvent, TouchPhase,
     element::{
         StyleRefinement,
         desktop::{WindowRef, current_window},
@@ -73,11 +74,13 @@ where
                     move || {
                         let close_bg = close.clone();
                         let close_btn = close.clone();
+                        let close_drag = close.clone();
                         let title_hdr = title_rx.clone();
                         let title_a11y = title_rx.clone();
                         let body = make_content();
 
-                        let card_y = animated_value(if reduce_motion() { 0.0 } else { 48.0 });
+                        motion::haptic_soft();
+                        let card_y = animated_value(if reduce_motion() { 0.0 } else { 56.0 });
                         let fade = animated_value(if reduce_motion() { 1.0 } else { 0.0 });
                         if !reduce_motion() {
                             motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
@@ -87,19 +90,65 @@ where
                         let sheet_metrics = || {
                             let win_h = window().height.0;
                             let insets = safe_area();
+                            let top_inset = theme::top_chrome_inset();
                             let kb = keyboard_height().0;
                             if kb > insets.bottom.0 + 20.0 {
-                                let sheet_max_h = (win_h - insets.top.0 - kb - 8.0).max(180.0);
-                                let scroll_max_h = (sheet_max_h - 72.0).max(100.0);
+                                let sheet_max_h = (win_h - top_inset - kb - 8.0).max(180.0);
+                                let scroll_max_h = (sheet_max_h - 76.0).max(100.0);
                                 (sheet_max_h, 12.0_f32, scroll_max_h)
                             } else {
                                 let sheet_max_h =
-                                    (win_h - insets.top.0 - 12.0).min(win_h * 0.88).max(260.0);
+                                    (win_h - top_inset - 12.0).min(win_h * 0.86).max(260.0);
                                 let scroll_max_h =
                                     (sheet_max_h - 96.0 - insets.bottom.0).max(180.0);
-                                (sheet_max_h, insets.bottom.0 + 20.0, scroll_max_h)
+                                (sheet_max_h, insets.bottom.0 + 16.0, scroll_max_h)
                             }
                         };
+
+                        let grabber_and_header = view()
+                            .w_full()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .claim_touches(TouchClaim::on_pan(PanActivation::vertical(
+                                px(8.0),
+                                px(10.0),
+                            )))
+                            .on_responder_move(move |ev: &ResponderEvent| {
+                                let dy = ev.gesture.delta.y.0;
+                                let shift = if dy >= 0.0 {
+                                    dy
+                                } else {
+                                    -((-dy) * 0.18).min(20.0)
+                                };
+                                card_y.set(shift);
+                                let pulled = (shift.max(0.0) / 280.0).clamp(0.0, 0.55);
+                                fade.set((1.0 - pulled).clamp(0.45, 1.0));
+                            })
+                            .on_responder_release(move |ev: &ResponderEvent| {
+                                let dy = ev.gesture.delta.y.0.max(0.0);
+                                if dy > 80.0 || (dy > 20.0 && ev.gesture.vy > 600.0) {
+                                    dismiss_keyboard();
+                                    motion::haptic_soft();
+                                    close_drag();
+                                } else {
+                                    motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
+                                    motion::animate_timing(&fade, 1.0, motion::timing_fast());
+                                }
+                            })
+                            .on_responder_terminate(move |_: &ResponderEvent| {
+                                motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
+                                motion::animate_timing(&fade, 1.0, motion::timing_fast());
+                            })
+                            .child(
+                                view().w_full().items_center().pt_0p5().pb_0p5().child(
+                                    view()
+                                        .w(px(36.0))
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::border_strong),
+                                ),
+                            )
+                            .child(modal_header(title_hdr, close_btn));
 
                         view()
                             .absolute()
@@ -114,6 +163,7 @@ where
                                     .focusable(false)
                                     .on_press(move || {
                                         dismiss_keyboard();
+                                        motion::haptic_soft();
                                         close_bg();
                                     }),
                             )
@@ -134,17 +184,17 @@ where
                                         .max_h(move || px(sheet_metrics().0))
                                         .pl(move || px(safe_area().left.0 + 16.0))
                                         .pr(move || px(safe_area().right.0 + 16.0))
-                                        .pt_3p5()
+                                        .pt_2()
                                         .pb(move || px(sheet_metrics().1))
-                                        .gap_3()
-                                        .rounded_t(px(radius::SHEET))
+                                        .gap_2p5()
+                                        .rounded_t(px(22.0))
                                         .bg(theme::card_elevated)
                                         .border_t_1()
                                         .border_color(theme::border)
                                         .bind_translate_y(&card_y),
                                     Elevation::Modal,
                                 )
-                                .child(modal_header(title_hdr, close_btn))
+                                .child(grabber_and_header)
                                 .child(
                                     scroll()
                                         .w_full()
@@ -157,7 +207,7 @@ where
                     },
                 )
                 .into_element(),
-                DeviceForm::Pad { .. } if !os().is_desktop() => when(
+                DeviceForm::Pad { .. } => when(
                     move || open_rx.get(),
                     move || {
                         let close_bg = close.clone();
@@ -177,7 +227,8 @@ where
 
                         let pad_card_max_h = || {
                             let bottom = keyboard_height().0.max(safe_area().bottom.0);
-                            (window().height.0 - safe_area().top.0 - bottom - 32.0).max(200.0)
+                            (window().height.0 - theme::top_chrome_inset() - bottom - 32.0)
+                                .max(200.0)
                         };
 
                         view()
@@ -186,7 +237,7 @@ where
                             .label(move || title_a11y.get())
                             .items_center()
                             .justify_center()
-                            .pt(move || px(safe_area().top.0 + 16.0))
+                            .pt(move || px(theme::top_chrome_inset() + 16.0))
                             .pb(move || px(keyboard_height().0.max(safe_area().bottom.0) + 16.0))
                             .px_6()
                             .bind_opacity(&fade)
@@ -232,7 +283,7 @@ where
                     },
                 )
                 .into_element(),
-                DeviceForm::Desktop | DeviceForm::Pad { .. } => {
+                DeviceForm::Desktop => {
                     let max_w = if current_form.is_desktop() {
                         500.0
                     } else {
@@ -332,13 +383,16 @@ pub fn confirm_destructive(
     confirm_label: impl Into<SharedString>,
     on_confirm: impl Fn() + 'static,
 ) {
-    let answer = alert_dialog()
+    let mut dlg = alert_dialog()
         .title(title)
         .description(description)
         .cancel("cancel", cancel_label)
         .destructive("confirm", confirm_label)
-        .close_on_escape(true)
-        .show();
+        .close_on_escape(true);
+    if theme::detect_device_form().uses_bottom_sheet_popups() {
+        dlg = dlg.action_sheet();
+    }
+    let answer = dlg.show();
     spawn(async move {
         if answer
             .await
@@ -350,10 +404,11 @@ pub fn confirm_destructive(
 }
 
 fn modal_header(title: Reactive<SharedString>, on_close: Rc<dyn Fn()>) -> View {
+    let is_phone = untracked(theme::detect_device_form).is_phone();
     view()
         .w_full()
         .flex_shrink_0()
-        .pb_3()
+        .pb(px(if is_phone { 8.0 } else { 12.0 }))
         .border_b_1()
         .border_color(move || theme::border().opacity(0.6))
         .flex_row()
@@ -368,7 +423,7 @@ fn modal_header(title: Reactive<SharedString>, on_close: Rc<dyn Fn()>) -> View {
                 .number_of_lines(1)
                 .text_size(move || {
                     if theme::detect_device_form().is_phone() {
-                        px(17.0)
+                        px(16.0)
                     } else {
                         px(font_size::TITLE)
                     }
@@ -376,15 +431,36 @@ fn modal_header(title: Reactive<SharedString>, on_close: Rc<dyn Fn()>) -> View {
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::fg),
         )
-        .child(icon_button_tinted(
-            Icon::Close,
-            theme::muted_fg,
-            "Close",
-            move || {
+        .child(if is_phone {
+            nsh_base::button()
+                .accessibility_label("Close")
+                .on_press(move || {
+                    dismiss_keyboard();
+                    motion::haptic_soft();
+                    on_close();
+                })
+                .min_w(px(44.0))
+                .min_h(px(44.0))
+                .items_center()
+                .justify_center()
+                .bg(colors::TRANSPARENT)
+                .active(|s| s.scale(motion::press_scale))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .child(
+                    view()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(theme::secondary)
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Close, 14.0, colors::MUTED_FOREGROUND)),
+                )
+        } else {
+            icon_button_tinted(Icon::Close, theme::muted_fg, "Close", move || {
                 dismiss_keyboard();
                 on_close();
-            },
-        ))
+            })
+        })
 }
 
 /// Default window id for the primary application surface (`"main"`).
@@ -816,7 +892,7 @@ impl ToastController {
 }
 
 /// Mounts the toast stack overlay bound to the enclosing window (`current_window().id()`),
-/// positioned in the bottom-right on Desktop/Pad or bottom-center above the tab bar on Phone.
+/// positioned in the bottom-right on Desktop or top-center on mobile (Phone/Pad).
 pub fn toast_overlay(controller: ToastController) -> impl IntoElement {
     let window_id = SharedString::from(current_window().id().to_owned());
     toast_overlay_for_window(controller, window_id)
@@ -836,8 +912,8 @@ pub fn toast_overlay_for_window(
     });
 
     let placement = move || {
-        if theme::detect_device_form().is_phone() {
-            Anchor::BottomCenter
+        if theme::detect_device_form().is_touch() {
+            Anchor::TopCenter
         } else {
             Anchor::BottomRight
         }
@@ -847,7 +923,15 @@ pub fn toast_overlay_for_window(
         .test_id(&format!("toast-overlay-{window_id}"))
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
-        .pt(move || px(safe_area().top.0 + 12.0))
+        .pt(move || {
+            let top = theme::top_chrome_inset();
+            let extra = if theme::detect_device_form().is_touch() {
+                10.0
+            } else {
+                12.0
+            };
+            px(top + extra)
+        })
         .pl(move || px(safe_area().left.0 + 16.0))
         .pr(move || px(safe_area().right.0 + 16.0))
         .pb(move || {
@@ -858,16 +942,17 @@ pub fn toast_overlay_for_window(
             } else if !is_main {
                 px(bottom + 20.0)
             } else {
-                let extra = if theme::detect_device_form().is_phone() {
-                    84.0
-                } else {
-                    96.0
-                };
-                px(bottom + extra)
+                px(bottom + 96.0)
             }
         })
-        .items_end()
-        .justify_end()
+        .style_when(
+            move || theme::detect_device_form().is_touch(),
+            |s| s.items_center().justify_start(),
+        )
+        .style_when(
+            move || theme::detect_device_form().is_desktop(),
+            |s| s.items_end().justify_end(),
+        )
         .child(
             toast_stack()
                 .placement(placement)
@@ -879,7 +964,11 @@ pub fn toast_overlay_for_window(
                 .on_cancel(move || channel.dismiss_newest())
                 .w(move || {
                     let w = window().width.0;
-                    px((w - 32.0).clamp(240.0, 360.0))
+                    if theme::detect_device_form().is_touch() {
+                        px((w - 40.0).clamp(220.0, 340.0))
+                    } else {
+                        px((w - 32.0).clamp(240.0, 360.0))
+                    }
                 })
                 .child(each(
                     channel.shown,
@@ -893,7 +982,15 @@ pub fn toast_overlay_for_window(
                             ToastKind::Error => (Icon::Close, colors::DANGER),
                         };
                         toast()
+                            .test_id("toast-item")
                             .transition_status(move || item.with(|(_, _, s)| *s))
+                            .swipe_direction(move || {
+                                Some(if theme::detect_device_form().is_touch() {
+                                    SwipeDirection::Up
+                                } else {
+                                    SwipeDirection::Right
+                                })
+                            })
                             .accessibility_label(move || {
                                 Some(item.with(|(_, p, _)| p.message.clone()))
                             })
@@ -901,14 +998,43 @@ pub fn toast_overlay_for_window(
                                 let id = item.with_untracked(|(id, _, _)| *id);
                                 channel.dismiss(id);
                             })
-                            .w_full()
+                            .style_when(
+                                move || theme::detect_device_form().is_touch(),
+                                |s| s.self_center().max_w(relative(1.0)),
+                            )
+                            .style_when(
+                                move || theme::detect_device_form().is_desktop(),
+                                |s| s.w_full(),
+                            )
                             .flex_row()
                             .items_center()
-                            .gap_2p5()
+                            .gap_2()
                             .px_3p5()
-                            .py_3()
-                            .rounded(px(radius::LG))
-                            .bg(theme::popover)
+                            .py(move || {
+                                if theme::detect_device_form().is_touch() {
+                                    px(8.5)
+                                } else {
+                                    px(12.0)
+                                }
+                            })
+                            .rounded(move || {
+                                if theme::detect_device_form().is_touch() {
+                                    px(radius::PILL)
+                                } else {
+                                    px(radius::LG)
+                                }
+                            })
+                            .bg(move || {
+                                if theme::detect_device_form().is_touch() {
+                                    theme::glass()
+                                } else {
+                                    theme::popover()
+                                }
+                            })
+                            .style_when(
+                                move || theme::detect_device_form().is_touch(),
+                                |s| s.backdrop_blur(px(18.0)),
+                            )
                             .border_1()
                             .border_color(move || match kind() {
                                 ToastKind::Error => theme::danger(),
@@ -918,15 +1044,40 @@ pub fn toast_overlay_for_window(
                             .elevation(Elevation::Popover)
                             .transition_all()
                             .duration(move || motion::transition_ms(200.0))
-                            .starting_class("opacity-0 translate-y-3")
-                            .ending_class("opacity-0 scale-95")
-                            .child(icon(glyph, 16.0, tint))
+                            .starting_class(move || {
+                                Some(SharedString::from(
+                                    if theme::detect_device_form().is_touch() {
+                                        "opacity-0 -translate-y-3"
+                                    } else {
+                                        "opacity-0 translate-y-3"
+                                    },
+                                ))
+                            })
+                            .ending_class(move || {
+                                Some(SharedString::from(
+                                    if theme::detect_device_form().is_touch() {
+                                        "opacity-0 -translate-y-2 scale-95"
+                                    } else {
+                                        "opacity-0 scale-95"
+                                    },
+                                ))
+                            })
+                            .child(icon(glyph, 15.0, tint))
                             .child(
                                 text(move || item.with(|(_, p, _)| p.message.clone()))
-                                    .flex_1()
                                     .min_w(px(0.0))
+                                    .style_when(
+                                        move || theme::detect_device_form().is_desktop(),
+                                        |s| s.flex_1(),
+                                    )
                                     .number_of_lines(2)
-                                    .text_size(px(font_size::SUBTITLE))
+                                    .text_size(move || {
+                                        if theme::detect_device_form().is_touch() {
+                                            px(12.5)
+                                        } else {
+                                            px(font_size::SUBTITLE)
+                                        }
+                                    })
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::popover_fg),
                             )
@@ -979,8 +1130,26 @@ impl ContextMenuAction {
 }
 
 fn render_menu_actions(actions: Vec<ContextMenuAction>) -> Vec<AnyElement> {
-    let is_mobile_os = !os().is_desktop();
-    let mut nodes = Vec::with_capacity(actions.len() + 2);
+    let is_touch = theme::detect_device_form().is_touch();
+    let is_mobile_sheet = !os().is_desktop() && is_touch;
+    let mut nodes = Vec::with_capacity(actions.len() + 3);
+    if is_mobile_sheet {
+        nodes.push(
+            view()
+                .w_full()
+                .items_center()
+                .pt_0p5()
+                .pb_2()
+                .child(
+                    view()
+                        .w(px(36.0))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(theme::border_strong),
+                )
+                .into_element(),
+        );
+    }
     for act in actions {
         if act.separator_before {
             nodes.push(
@@ -1005,10 +1174,15 @@ fn render_menu_actions(actions: Vec<ContextMenuAction>) -> Vec<AnyElement> {
         nodes.push(
             menu_item()
                 .disabled(act.disabled)
-                .on_select(move || cb())
+                .on_select(move || {
+                    motion::haptic_selection();
+                    cb();
+                })
+                .w_full()
+                .min_w(px(0.0))
                 .min_h(move || {
-                    if is_mobile_os || theme::detect_device_form().is_touch() {
-                        px(44.0)
+                    if theme::detect_device_form().is_touch() {
+                        px(42.0)
                     } else {
                         px(32.0)
                     }
@@ -1018,15 +1192,22 @@ fn render_menu_actions(actions: Vec<ContextMenuAction>) -> Vec<AnyElement> {
                 .flex_row()
                 .items_center()
                 .gap_2p5()
-                .rounded(px(radius::SM))
+                .rounded(px(if is_touch {
+                    radius::CONTROL
+                } else {
+                    radius::SM
+                }))
                 .hover(|s| s.bg(theme::accent))
+                .active(|s| s.bg(theme::press))
                 .focus(|s| s.bg(theme::accent))
                 .disabled_style(|s| s.opacity(0.45))
                 .children(act.icon.map(|ic| icon(ic, 15.0, tint)))
                 .child(
                     text(act.label)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .number_of_lines(1)
-                        .text_size(px(font_size::SUBTITLE))
+                        .text_size(px(if is_touch { 13.5 } else { font_size::SUBTITLE }))
                         .text_color(label_tint),
                 )
                 .into_element(),
@@ -1039,13 +1220,190 @@ fn render_menu_actions(actions: Vec<ContextMenuAction>) -> Vec<AnyElement> {
 pub fn render_menu_actions_view(actions: Vec<ContextMenuAction>) -> AnyElement {
     view()
         .w_full()
+        .min_w(px(0.0))
         .children(render_menu_actions(actions))
         .into_element()
+}
+
+fn render_phone_sheet_actions(actions: Vec<ContextMenuAction>, open: Signal<bool>) -> View {
+    let mut col = view().w_full().min_w(px(0.0)).gap_0p5();
+    for act in actions {
+        if act.separator_before {
+            col = col.child(view().w_full().h(px(1.0)).my_1().bg(theme::border));
+        }
+        let cb = act.on_select;
+        let tint = if act.destructive {
+            colors::DANGER
+        } else {
+            colors::POPOVER_FOREGROUND
+        };
+        let label_tint = if act.destructive {
+            colors::DANGER
+        } else {
+            colors::POPOVER_FOREGROUND
+        };
+        let label_a11y = act.label.clone();
+        col = col.child(
+            button()
+                .disabled(act.disabled)
+                .accessibility_label(Some(label_a11y))
+                .on_press(move || {
+                    open.set(false);
+                    motion::haptic_selection();
+                    cb();
+                })
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(44.0))
+                .px_3()
+                .py_2()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .rounded(px(radius::CONTROL))
+                .bg(colors::TRANSPARENT)
+                .hover(|s| s.bg(theme::hover))
+                .active(|s| s.bg(theme::press))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .disabled_style(|s| s.opacity(0.45))
+                .children(act.icon.map(|ic| icon(ic, 16.0, tint)))
+                .child(
+                    text(act.label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(label_tint),
+                ),
+        );
+    }
+    col
+}
+
+fn phone_action_sheet(
+    open: Signal<bool>,
+    build_actions: Rc<dyn Fn() -> Vec<ContextMenuAction>>,
+) -> impl IntoElement {
+    sheet()
+        .open(move || Some(open.get()))
+        .side(Placement::Bottom)
+        .close_on_escape(true)
+        .close_on_backdrop_press(true)
+        .close_on_swipe(true)
+        .grabber(true)
+        .grabber_style(|s| {
+            s.w(px(36.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(theme::border_strong)
+                .self_center()
+                .mt_2()
+                .mb_1p5()
+        })
+        .backdrop_style(|s| s.bg(theme::scrim))
+        .popup_style(|s| {
+            s.w_full()
+                .rounded_t(px(22.0))
+                .bg(theme::card_elevated)
+                .border_t_1()
+                .border_color(theme::border)
+                .pl(move || px(safe_area().left.0 + 10.0))
+                .pr(move || px(safe_area().right.0 + 10.0))
+                .pb(move || {
+                    let kb = keyboard_height().0;
+                    let bottom = safe_area().bottom.0;
+                    if kb > bottom + 20.0 {
+                        px(12.0)
+                    } else {
+                        px(bottom + 14.0)
+                    }
+                })
+                .elevation(Elevation::Modal)
+        })
+        .on_open_change(move |e: &SheetEvent| {
+            if let SheetEvent::OpenChange(next, _) = e {
+                open.set(*next);
+            }
+        })
+        .child(
+            scroll()
+                .w_full()
+                .max_h(move || {
+                    let win_h = window().height.0;
+                    let max_by_chrome = (win_h - theme::top_chrome_inset() - 88.0).max(180.0);
+                    px((win_h * 0.68).min(max_by_chrome).max(180.0))
+                })
+                .child(dynamic(move || {
+                    if !open.get() {
+                        return view().into_element();
+                    }
+                    let build = Rc::clone(&build_actions);
+                    untracked(move || render_phone_sheet_actions(build(), open).into_element())
+                })),
+        )
+}
+
+fn attach_phone_context_gestures(target: View, open: Signal<bool>) -> View {
+    let hold_gen = stored(0_u64);
+    let hold_start = stored(None::<Point<Points>>);
+    let owner = Owner::current();
+
+    target
+        .on_context_menu(move |_: &ContextMenuEvent| {
+            motion::haptic_light();
+            open.set(true);
+        })
+        .on_touch(move |ev: &TouchEvent| {
+            let is_touch_pt = ev
+                .points
+                .first()
+                .is_some_and(|p| p.pointer_type != PointerType::Mouse);
+            if !is_touch_pt {
+                return;
+            }
+            match ev.phase {
+                TouchPhase::Start if ev.points.len() == 1 => {
+                    let at = ev.points[0].page;
+                    hold_start.replace(Some(at));
+                    let token = hold_gen.with(|g| {
+                        *g = g.wrapping_add(1);
+                        *g
+                    });
+                    owner.run(|| {
+                        spawn(async move {
+                            timer(Duration::from_millis(480)).await;
+                            if hold_gen.with(|g| *g) == token {
+                                motion::haptic_light();
+                                open.set(true);
+                            }
+                        });
+                    });
+                }
+                TouchPhase::Move => {
+                    if let (Some(start), Some(pt)) = (hold_start.get(), ev.points.first()) {
+                        let dx = pt.page.x.0 - start.x.0;
+                        let dy = pt.page.y.0 - start.y.0;
+                        if dx * dx + dy * dy > 100.0 {
+                            hold_gen.with(|g| *g = g.wrapping_add(1));
+                        }
+                    }
+                }
+                TouchPhase::End | TouchPhase::Cancel => {
+                    hold_start.replace(None);
+                    hold_gen.with(|g| *g = g.wrapping_add(1));
+                }
+                _ => {
+                    hold_gen.with(|g| *g = g.wrapping_add(1));
+                }
+            }
+        })
 }
 
 fn menu_popup_style(s: StyleRefinement, desktop_min_w: f32) -> StyleRefinement {
     if os().is_desktop() {
         s.min_w(px(desktop_min_w))
+            .max_w(move || px((window().width.0 - 24.0).clamp(200.0, 320.0)))
             .p_1p5()
             .rounded(px(radius::LG))
             .bg(theme::popover)
@@ -1055,13 +1413,13 @@ fn menu_popup_style(s: StyleRefinement, desktop_min_w: f32) -> StyleRefinement {
             .transition_all()
             .duration(move || motion::transition_ms(180.0))
     } else {
-        s.rounded_t(px(radius::SHEET))
+        s.rounded_t(px(22.0))
             .bg(theme::card_elevated)
             .border_t_1()
             .border_color(theme::border)
             .pt_2()
-            .pl(move || px(safe_area().left.0 + 8.0))
-            .pr(move || px(safe_area().right.0 + 8.0))
+            .pl(move || px(safe_area().left.0 + 10.0))
+            .pr(move || px(safe_area().right.0 + 10.0))
             .pb(move || {
                 let kb = keyboard_height().0;
                 let bottom = safe_area().bottom.0;
@@ -1105,35 +1463,112 @@ fn configure_menu(trigger: impl IntoElement, desktop_min_w: f32) -> MenuElement 
     }
 }
 
-/// Styled right-click / long-press context menu wrapping `nsh_base::context_menu`.
+/// Styled right-click / long-press context menu following active `DeviceForm`
+/// (bottom action sheet on Phone & portrait Pad across all OSes, anchored popover elsewhere).
 pub fn styled_context_menu(
     trigger: impl IntoElement,
     actions: Vec<ContextMenuAction>,
-) -> ContextMenuElement {
-    configure_context_menu(trigger, 196.0).children(render_menu_actions(actions))
+) -> AnyElement {
+    if theme::detect_device_form().uses_bottom_sheet_popups() {
+        let open = signal(false);
+        let actions_cell = Rc::new(RefCell::new(actions));
+        let builder: Rc<dyn Fn() -> Vec<ContextMenuAction>> = Rc::new(move || {
+            actions_cell
+                .borrow()
+                .iter()
+                .map(|a| ContextMenuAction {
+                    label: a.label.clone(),
+                    icon: a.icon,
+                    destructive: a.destructive,
+                    disabled: a.disabled,
+                    separator_before: a.separator_before,
+                    on_select: Rc::clone(&a.on_select),
+                })
+                .collect()
+        });
+        return view()
+            .child(attach_phone_context_gestures(view().child(trigger), open))
+            .child(phone_action_sheet(open, builder))
+            .into_element();
+    }
+    configure_context_menu(trigger, 196.0)
+        .children(render_menu_actions(actions))
+        .into_element()
 }
 
-/// Styled trigger-opened dropdown/sheet menu wrapping `nsh_base::menu`.
-pub fn styled_menu(trigger: impl IntoElement, actions: Vec<ContextMenuAction>) -> MenuElement {
-    configure_menu(trigger, 196.0).children(render_menu_actions(actions))
+/// Styled trigger-opened dropdown/sheet menu following active `DeviceForm`
+/// (bottom action sheet on Phone & portrait Pad across all OSes, anchored popover elsewhere).
+pub fn styled_menu(trigger: impl IntoElement, actions: Vec<ContextMenuAction>) -> AnyElement {
+    if theme::detect_device_form().uses_bottom_sheet_popups() {
+        let open = signal(false);
+        let actions_cell = Rc::new(RefCell::new(actions));
+        let builder: Rc<dyn Fn() -> Vec<ContextMenuAction>> = Rc::new(move || {
+            actions_cell
+                .borrow()
+                .iter()
+                .map(|a| ContextMenuAction {
+                    label: a.label.clone(),
+                    icon: a.icon,
+                    destructive: a.destructive,
+                    disabled: a.disabled,
+                    separator_before: a.separator_before,
+                    on_select: Rc::clone(&a.on_select),
+                })
+                .collect()
+        });
+        return view()
+            .child(
+                view()
+                    .on_press(move || {
+                        motion::haptic_selection();
+                        open.set(true);
+                    })
+                    .child(trigger),
+            )
+            .child(phone_action_sheet(open, builder))
+            .into_element();
+    }
+    configure_menu(trigger, 196.0)
+        .children(render_menu_actions(actions))
+        .into_element()
 }
 
 /// Lazily-built styled context menu whose actions are only materialized when rendered.
-pub fn styled_lazy_context_menu<F>(
-    trigger: impl IntoElement,
-    build_actions: F,
-) -> ContextMenuElement
+pub fn styled_lazy_context_menu<F>(trigger: View, build_actions: F) -> AnyElement
 where
     F: Fn() -> Vec<ContextMenuAction> + 'static,
 {
+    if theme::detect_device_form().uses_bottom_sheet_popups() {
+        let open = signal(false);
+        let builder: Rc<dyn Fn() -> Vec<ContextMenuAction>> = Rc::new(build_actions);
+        return view()
+            .w_full()
+            .child(attach_phone_context_gestures(trigger, open))
+            .child(phone_action_sheet(open, builder))
+            .into_element();
+    }
     configure_context_menu(trigger, 210.0)
         .child(dynamic(move || render_menu_actions_view(build_actions())))
+        .into_element()
 }
 
 /// Lazily-built styled dropdown/sheet menu whose actions are only materialized when rendered.
-pub fn styled_lazy_menu<F>(trigger: impl IntoElement, build_actions: F) -> MenuElement
+pub fn styled_lazy_menu<F>(trigger: View, build_actions: F) -> AnyElement
 where
     F: Fn() -> Vec<ContextMenuAction> + 'static,
 {
-    configure_menu(trigger, 210.0).child(dynamic(move || render_menu_actions_view(build_actions())))
+    if theme::detect_device_form().uses_bottom_sheet_popups() {
+        let open = signal(false);
+        let builder: Rc<dyn Fn() -> Vec<ContextMenuAction>> = Rc::new(build_actions);
+        return view()
+            .child(trigger.on_press(move || {
+                motion::haptic_selection();
+                open.set(true);
+            }))
+            .child(phone_action_sheet(open, builder))
+            .into_element();
+    }
+    configure_menu(trigger, 210.0)
+        .child(dynamic(move || render_menu_actions_view(build_actions())))
+        .into_element()
 }

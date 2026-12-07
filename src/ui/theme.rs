@@ -39,6 +39,12 @@ impl DeviceForm {
         !self.is_desktop()
     }
 
+    /// Whether action menus, context menus, pickers, and destructive confirmations
+    /// should present as bottom sheets (`Phone` and portrait `Pad`, across all OSes).
+    pub const fn uses_bottom_sheet_popups(self) -> bool {
+        matches!(self, Self::Phone | Self::Pad { landscape: false })
+    }
+
     /// Minimum interactive target size in points (`>= 44pt` on Pad/Phone).
     pub const fn min_touch_target(self) -> f32 {
         match self {
@@ -52,7 +58,7 @@ impl DeviceForm {
         match self {
             Self::Desktop => 52.0,
             Self::Pad { .. } => 54.0,
-            Self::Phone => 58.0,
+            Self::Phone => 54.0,
         }
     }
 
@@ -61,7 +67,7 @@ impl DeviceForm {
         match self {
             Self::Desktop => 28.0,
             Self::Pad { .. } => 20.0,
-            Self::Phone => 16.0,
+            Self::Phone => 14.0,
         }
     }
 
@@ -76,6 +82,28 @@ impl DeviceForm {
             Self::Pad { landscape: false } => 3,
             Self::Phone => 2,
         }
+    }
+}
+
+/// Vertical-only hit slop (`top`/`bottom = y`, `left`/`right = 0`) so compact
+/// mobile controls keep sleek visual height while meeting `>= 44pt` touch ergonomics.
+pub fn hit_slop_y(y: f32) -> EdgeInsets {
+    EdgeInsets {
+        top: px(y),
+        right: px(0.0),
+        bottom: px(y),
+        left: px(0.0),
+    }
+}
+
+/// Effective top chrome inset clearing mobile notches/status bars AND macOS
+/// hidden-titlebar traffic lights when a desktop window is resized to Pad/Phone width.
+pub fn top_chrome_inset() -> f32 {
+    let sa = safe_area().top.0;
+    if os().is_desktop() {
+        sa.max(nsh_core::element::desktop::title_bar().top.0)
+    } else {
+        sa
     }
 }
 
@@ -197,8 +225,8 @@ pub mod colors {
     pub const SELECTED: AdaptiveColor = adaptive(rgb_a(0xe53e38, 0.10), rgb_a(0xfa586a, 0.16));
 
     /// Translucent glass surfaces.
-    pub const GLASS: AdaptiveColor = adaptive(rgb_a(0xffffff, 0.86), rgb_a(0x18181c, 0.84));
-    pub const GLASS_BAR: AdaptiveColor = adaptive(rgb_a(0xf8f8fa, 0.90), rgb_a(0x1c1c1f, 0.88));
+    pub const GLASS: AdaptiveColor = adaptive(rgb_a(0xffffff, 0.84), rgb_a(0x18181c, 0.82));
+    pub const GLASS_BAR: AdaptiveColor = adaptive(rgb_a(0xf9f9fb, 0.84), rgb_a(0x1a1a1e, 0.82));
     pub const GLASS_RIM: AdaptiveColor = adaptive(rgb_a(0x000000, 0.07), rgb_a(0xffffff, 0.09));
 
     /// Semantic status tokens.

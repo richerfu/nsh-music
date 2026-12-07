@@ -108,15 +108,21 @@ impl IntoElement for MediaCard {
         } = self;
 
         let (grad_a, grad_b) = theme::fallback_cover_gradient(&seed);
+        let is_phone = untracked(theme::detect_device_form).is_phone();
+        let card_r = if is_phone {
+            radius::CONTROL
+        } else {
+            radius::CARD
+        };
         let cover_radius = if circular {
             px(radius::PILL)
         } else {
-            px(radius::CARD)
+            px(card_r)
         };
         let fallback_radius = if circular {
             px(radius::PILL)
         } else {
-            px((radius::CARD - 1.0).max(0.0))
+            px((card_r - 1.0).max(0.0))
         };
         let has_img = !image_url.is_empty();
         let a11y_label: SharedString = if subtitle.is_empty() {
@@ -214,9 +220,9 @@ impl IntoElement for MediaCard {
             .children(badge.map(|label| {
                 view()
                     .absolute()
-                    .top_2()
-                    .left_2()
-                    .px_2()
+                    .top(px(if is_phone { 6.0 } else { 8.0 }))
+                    .left(px(if is_phone { 6.0 } else { 8.0 }))
+                    .px(px(if is_phone { 6.0 } else { 8.0 }))
                     .py_0p5()
                     .rounded_full()
                     .bg(colors::MEDIA_BADGE_BG)
@@ -224,7 +230,7 @@ impl IntoElement for MediaCard {
                     .child(
                         text(label)
                             .number_of_lines(1)
-                            .text_size(px(font_size::MICRO))
+                            .text_size(px(if is_phone { 9.5 } else { font_size::MICRO }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::MEDIA_BADGE_FG),
                     )
@@ -232,22 +238,26 @@ impl IntoElement for MediaCard {
 
         let cover = Elevated::elevation(
             view().w_full().aspect_square().rounded(cover_radius),
-            Elevation::Card,
+            if is_phone {
+                Elevation::Subtle
+            } else {
+                Elevation::Card
+            },
         )
         .child(clip_frame)
         .children(on_play.map(|play_cb| {
             // Desktop reveals play FAB on hover (and keeps keyboard focusability);
-            // Pad/Phone renders a compact always-reachable corner play button.
+            // Pad/Phone renders a sleek frosted corner play pill with generous hit_slop.
             let title_play: SharedString = format!("Play {title}").into();
             view()
                 .absolute()
-                .right_2()
-                .bottom_2()
+                .right(px(if is_phone { 6.0 } else { 8.0 }))
+                .bottom(px(if is_phone { 6.0 } else { 8.0 }))
                 .opacity(move || {
                     if theme::detect_device_form().is_desktop() {
                         0.0_f32
                     } else {
-                        0.96_f32
+                        0.92_f32
                     }
                 })
                 .translate_y(move || {
@@ -262,50 +272,80 @@ impl IntoElement for MediaCard {
                 .group_hover(|s| s.opacity(1.0).translate_y(px(0.0)))
                 .child(
                     button()
-                        .on_press(move || play_cb())
+                        .on_press(move || {
+                            motion::haptic_light();
+                            play_cb();
+                        })
                         .accessibility_label(title_play)
                         .hit_slop(move || {
-                            if theme::detect_device_form().is_touch() {
+                            if theme::detect_device_form().is_phone() {
+                                EdgeInsets::all(px(8.0))
+                            } else if theme::detect_device_form().is_touch() {
                                 EdgeInsets::all(px(6.0))
                             } else {
                                 EdgeInsets::default()
                             }
                         })
                         .size(move || {
-                            if theme::detect_device_form().is_touch() {
+                            let form = theme::detect_device_form();
+                            if form.is_phone() {
+                                px(28.0)
+                            } else if form.is_touch() {
                                 px(32.0)
                             } else {
                                 px(36.0)
                             }
                         })
                         .rounded_full()
-                        .bg(theme::primary)
-                        .elevation(Elevation::Floating)
+                        .bg(move || {
+                            if theme::detect_device_form().is_phone() {
+                                colors::MEDIA_BADGE_BG
+                            } else {
+                                theme::primary()
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if theme::detect_device_form().is_phone() {
+                                colors::NP_BORDER
+                            } else {
+                                colors::TRANSPARENT
+                            }
+                        })
+                        .elevation(if is_phone {
+                            Elevation::Subtle
+                        } else {
+                            Elevation::Floating
+                        })
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(theme::primary_hover).scale(1.06))
                         .active(|s| s.scale(motion::press_scale))
                         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                        .child(icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND)),
+                        .child(view().pl(px(1.0)).child(icon(
+                            Icon::Play,
+                            if is_phone { 11.5 } else { 14.0 },
+                            colors::PRIMARY_FOREGROUND,
+                        ))),
                 )
         }));
 
         let caption = view()
             .w_full()
             .px_0p5()
-            .gap_0p5()
+            .gap(px(if is_phone { 1.5 } else { 2.0 }))
             .when(circular, |v| v.items_center())
             .child(
                 text(title)
                     .number_of_lines(1)
-                    .text_size(px(font_size::BODY))
+                    .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::fg),
             )
             .children((!subtitle.is_empty()).then(|| {
                 text(subtitle)
                     .number_of_lines(1)
-                    .text_size(px(font_size::CAPTION))
+                    .text_size(px(if is_phone { 11.5 } else { font_size::CAPTION }))
                     .text_color(theme::muted_fg)
             }));
 
@@ -314,7 +354,7 @@ impl IntoElement for MediaCard {
             if form.is_desktop() {
                 px(8.0)
             } else if form.is_phone() {
-                px(2.0)
+                px(0.0)
             } else {
                 px(4.0)
             }
@@ -324,6 +364,7 @@ impl IntoElement for MediaCard {
             .group()
             .accessibility_label(a11y_label)
             .on_press(move || {
+                motion::haptic_selection();
                 if let Some(cb) = &on_press {
                     cb();
                 }
@@ -332,12 +373,12 @@ impl IntoElement for MediaCard {
             .p(card_pad)
             .gap(move || {
                 if theme::detect_device_form().is_phone() {
-                    px(6.0)
+                    px(5.0)
                 } else {
                     px(8.0)
                 }
             })
-            .rounded(px(radius::LG))
+            .rounded(px(if is_phone { radius::CARD } else { radius::LG }))
             .bg(colors::TRANSPARENT)
             .transition_all()
             .duration(move || motion::transition_ms(160.0))

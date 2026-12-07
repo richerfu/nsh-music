@@ -284,8 +284,8 @@ impl IntoElement for TrackRow {
             let form = untracked(theme::detect_device_form);
             let (size_pt, corner) = match form {
                 DeviceForm::Desktop => (40.0, radius::SM),
-                DeviceForm::Pad { .. } => (44.0, radius::SM),
-                DeviceForm::Phone => (46.0, radius::CONTROL),
+                DeviceForm::Pad { .. } => (42.0, radius::SM),
+                DeviceForm::Phone => (42.0, 8.0),
             };
             artwork_box(cover_uri, cover_seed, size_pt, corner)
         });
@@ -346,13 +346,7 @@ impl IntoElement for TrackRow {
                             .flex_shrink(1.0)
                             .min_w(px(0.0))
                             .number_of_lines(1)
-                            .text_size(move || {
-                                if theme::detect_device_form().is_phone() {
-                                    px(font_size::BODY_MOBILE)
-                                } else {
-                                    px(font_size::BODY)
-                                }
-                            })
+                            .text_size(px(font_size::BODY))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || {
                                 if active_title.get() {
@@ -367,13 +361,7 @@ impl IntoElement for TrackRow {
             .child(
                 text(artists)
                     .number_of_lines(1)
-                    .text_size(move || {
-                        if theme::detect_device_form().is_phone() {
-                            px(12.5)
-                        } else {
-                            px(font_size::CAPTION)
-                        }
-                    })
+                    .text_size(px(font_size::CAPTION))
                     .text_color(theme::muted_fg),
             );
 
@@ -427,10 +415,13 @@ impl IntoElement for TrackRow {
                     }
                     button()
                         .selected(move || liked_sel.get())
-                        .on_press(move || like_cb())
+                        .on_press(move || {
+                            motion::haptic_light();
+                            like_cb();
+                        })
                         .accessibility_label(liked_label)
-                        .hit_slop(EdgeInsets::all(px(5.0)))
-                        .size(px(34.0))
+                        .hit_slop(EdgeInsets::all(px(6.0)))
+                        .size(px(32.0))
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
@@ -451,7 +442,7 @@ impl IntoElement for TrackRow {
                                             Icon::Heart
                                         }
                                     },
-                                    17.0,
+                                    16.0,
                                     move || {
                                         if liked_tint.get() {
                                             theme::primary()
@@ -535,6 +526,7 @@ impl IntoElement for TrackRow {
                     .disabled(unavailable)
                     .accessibility_label(row_a11y)
                     .on_press(move || {
+                        motion::haptic_selection();
                         if let Some(cb) = &on_play {
                             cb();
                         }

@@ -1794,7 +1794,7 @@ fn desktop_sidebar_footer(store: AppStore, collapsed: Signal<bool>) -> View {
         store.settings_window_open.get()
             || matches!(
                 store.route.get(),
-                Route::Settings | Route::SettingsDetail(_)
+                Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. }
             )
     });
 
@@ -2060,16 +2060,52 @@ fn desktop_player_bar(store: AppStore) -> View {
         }
     });
 
+    // Reactive workspace width for the player bar (window width minus sidebar) so
+    // narrow desktop widths (900..1180pt) and short heights never clip controls.
+    let bar_w = computed(move || {
+        let sidebar_w = if store.sidebar_collapsed.get() {
+            SIDEBAR_COLLAPSED_W
+        } else {
+            SIDEBAR_EXPANDED_W
+        };
+        (window().width.0 - sidebar_w).max(400.0)
+    });
+    let compact_bar = computed(move || bar_w.get() < 860.0);
+    let tight_bar = computed(move || bar_w.get() < 740.0);
+
     view()
         .test_id("player-bar")
         .w_full()
-        .h(px(PLAYER_BAR_HEIGHT))
+        .h(move || {
+            if window().height.0 < 620.0 {
+                px(76.0)
+            } else {
+                px(PLAYER_BAR_HEIGHT)
+            }
+        })
         .flex_shrink_0()
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
-        .px_5()
+        .gap(move || {
+            if tight_bar.get() {
+                px(8.0)
+            } else if compact_bar.get() {
+                px(12.0)
+            } else {
+                px(16.0)
+            }
+        })
+        .px(move || {
+            if tight_bar.get() {
+                px(10.0)
+            } else if compact_bar.get() {
+                px(14.0)
+            } else {
+                px(20.0)
+            }
+        })
         .bg(theme::card)
         .border_t_1()
         .border_color(theme::border)
@@ -2078,10 +2114,11 @@ fn desktop_player_bar(store: AppStore) -> View {
         .child(
             view()
                 .flex_1()
-                .min_w(px(176.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .gap(move || px(if tight_bar.get() { 8.0 } else { 12.0 }))
                 .child(
                     button()
                         .test_id("desktop-now-playing-trigger")
@@ -2230,19 +2267,22 @@ fn desktop_player_bar(store: AppStore) -> View {
         // Center: transport controls + smoke-mode scrubber (smoke paused while Now Playing covers bar).
         .child(
             view()
-                .w(px(420.0))
-                .max_w(px(480.0))
-                .min_w(px(240.0))
-                .py_1p5()
+                .w(move || {
+                    let ratio = if tight_bar.get() { 0.35 } else { 0.39 };
+                    px((bar_w.get() * ratio).clamp(204.0, 440.0))
+                })
+                .min_w(px(196.0))
+                .flex_shrink(1.0)
+                .py_1()
                 .items_center()
                 .justify_center()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap_2()
+                        .gap(move || px(if tight_bar.get() { 4.0 } else { 8.0 }))
                         .child(
                             icon_button_sized(
                                 Icon::Shuffle,
@@ -2341,12 +2381,26 @@ fn desktop_player_bar(store: AppStore) -> View {
         // expand Now Playing.
         .child(
             view()
-                .flex_1()
-                .min_w(px(190.0))
+                .style_when(
+                    move || bar_w.get() >= 980.0,
+                    |s| s.flex_1().min_w(px(248.0)),
+                )
+                .style_when(
+                    move || bar_w.get() < 980.0,
+                    |s| s.flex_grow(0.0).flex_shrink_0(),
+                )
                 .flex_row()
                 .items_center()
                 .justify_end()
-                .gap_1p5()
+                .gap(move || {
+                    if tight_bar.get() {
+                        px(2.0)
+                    } else if compact_bar.get() {
+                        px(4.0)
+                    } else {
+                        px(6.0)
+                    }
+                })
                 .child(
                     icon_button_sized(
                         move || {
@@ -2465,25 +2519,38 @@ fn desktop_player_bar(store: AppStore) -> View {
                     )
                     .test_id("desktop-mute-btn"),
                 )
-                .child(view().w(px(84.0)).child(styled_slider(
-                    move || {
-                        if store.muted.get() {
-                            0.0
-                        } else {
-                            f64::from(store.volume.get())
-                        }
-                    },
-                    0.0,
-                    1.0,
-                    0.02,
-                    move || store.t("player.volume"),
-                    move |v| {
-                        if store.muted.get_untracked() && v > 0.0 {
-                            store.toggle_mute();
-                        }
-                        store.set_volume(v as f32);
-                    },
-                )))
+                .child(
+                    view()
+                        .w(move || {
+                            if tight_bar.get() {
+                                px(56.0)
+                            } else if compact_bar.get() {
+                                px(68.0)
+                            } else {
+                                px(84.0)
+                            }
+                        })
+                        .flex_shrink_0()
+                        .child(styled_slider(
+                            move || {
+                                if store.muted.get() {
+                                    0.0
+                                } else {
+                                    f64::from(store.volume.get())
+                                }
+                            },
+                            0.0,
+                            1.0,
+                            0.02,
+                            move || store.t("player.volume"),
+                            move |v| {
+                                if store.muted.get_untracked() && v > 0.0 {
+                                    store.toggle_mute();
+                                }
+                                store.set_volume(v as f32);
+                            },
+                        )),
+                )
                 .child(
                     icon_button_sized(
                         Icon::Expand,
@@ -2649,6 +2716,14 @@ fn resolve_route_title(store: AppStore) -> SharedString {
             })
             .unwrap_or_else(|| store.t("nav.podcasts")),
         Route::SettingsDetail(section) => store.t(section.title_key()),
+        Route::PluginDetail { ref id } => store
+            .plugins
+            .with(|list| {
+                list.iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| SharedString::from(p.name.clone()))
+            })
+            .unwrap_or_else(|| store.t("settings.section.plugins")),
         other => store.t(other.title_key()),
     }
 }
@@ -2692,7 +2767,10 @@ fn route_matches(current: &Route, target: &Route, custom_nav: &[NavItem]) -> boo
                 a == b
             }
         }
-        (Route::Settings | Route::SettingsDetail(_), Route::Settings) => true,
+        (
+            Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. },
+            Route::Settings,
+        ) => true,
         _ => current == target,
     }
 }

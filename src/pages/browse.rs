@@ -8,8 +8,8 @@ use nsh_music_core::i18n::Locale;
 use nsh_music_core::model::Track;
 
 use crate::pages::{
-    ARTWORK_SIZE_HERO, page_scroll, refresh_pill_button, render_browse_sections, shimmer_card_grid,
-    shimmer_track_list, shuffle_and_play, sized_artwork_url, virtual_track_list,
+    ARTWORK_SIZE_HERO, page_scroll_refreshable, refresh_pill_button, render_browse_sections,
+    shimmer_card_grid, shimmer_track_list, shuffle_and_play, sized_artwork_url, virtual_track_list,
 };
 use crate::state::{AppStore, Route};
 use crate::ui::theme::{font_size, radius};
@@ -39,6 +39,8 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
     let header_title_fallback = title.clone();
     let page_for_refresh = active_page.clone();
     let title_for_refresh = title;
+    let page_for_pull = page_for_refresh.clone();
+    let title_for_pull = title_for_refresh.clone();
 
     let pills_spec = computed(move || {
         let entry = store.active_source_entry();
@@ -168,7 +170,7 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
 
     let content = view()
         .w_full()
-        .gap_5()
+        .gap(px(if form.is_phone() { 14.0 } else { 20.0 }))
         .child(
             view()
                 .w_full()
@@ -342,7 +344,9 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
             })
         }));
 
-    page_scroll(form, content)
+    page_scroll_refreshable(form, content, store.browse_loading, move || {
+        store.refresh_browse(&page_for_pull, &title_for_pull);
+    })
 }
 
 /// Clean Local Files overview page (`Route::Local`) with folder scanner actions
@@ -356,9 +360,9 @@ pub fn local_library_page(store: AppStore, form: DeviceForm) -> View {
     let min_h = px(form.min_touch_target());
     let header_card = view()
         .w_full()
-        .p(px(if is_phone { 16.0 } else { 24.0 }))
-        .gap_3()
-        .rounded(px(radius::XL))
+        .p(px(if is_phone { 14.0 } else { 24.0 }))
+        .gap(px(if is_phone { 10.0 } else { 12.0 }))
+        .rounded(px(if is_phone { radius::LG } else { radius::XL }))
         .bg(theme::card)
         .border_1()
         .border_color(theme::border)
@@ -498,12 +502,16 @@ pub fn local_library_page(store: AppStore, form: DeviceForm) -> View {
         })
     }));
 
-    page_scroll(
+    page_scroll_refreshable(
         form,
         view()
             .w_full()
-            .gap_5()
+            .gap(px(if is_phone { 14.0 } else { 20.0 }))
             .child(header_card)
             .child(tracks_section),
+        store.browse_loading,
+        move || {
+            store.rescan_local_folders();
+        },
     )
 }

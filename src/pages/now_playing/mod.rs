@@ -9,7 +9,7 @@ pub mod retro;
 pub mod stage;
 pub mod wall;
 
-use nsh_base::{SliderValue, button, slider};
+use nsh_base::{SliderValue, button, slider, tab, tabs};
 use nsh_core::element::desktop::title_bar;
 use nsh_core::prelude::*;
 use nsh_music_audio::PlaybackStatus;
@@ -644,9 +644,9 @@ fn pad_portrait_stack_body(store: AppStore, form: DeviceForm) -> View {
 
 fn phone_cover_size() -> f32 {
     let win = window();
-    (win.width.0 - 56.0)
-        .min(win.height.0 * 0.38)
-        .clamp(220.0, 320.0)
+    (win.width.0 - 64.0)
+        .min(win.height.0 * 0.35)
+        .clamp(196.0, 296.0)
 }
 
 fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
@@ -695,7 +695,7 @@ fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
         .flex_1()
         .w_full()
         .h_full()
-        .pt(move || px(safe_area().top.0 + 6.0))
+        .pt(move || px(theme::top_chrome_inset() + 6.0))
         .pb(move || {
             if kb_open.get() {
                 px(keyboard_height().0 + 8.0)
@@ -822,7 +822,7 @@ fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
                 .w_full()
                 .px(px(20.0))
                 .pt_1()
-                .gap(move || if is_art.get() { px(12.0) } else { px(2.0) })
+                .gap(move || if is_art.get() { px(10.0) } else { px(2.0) })
                 .child(when(is_art, move || phone_cover_track_header(store)))
                 .child(
                     view()
@@ -831,7 +831,7 @@ fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
                         .child(stage_scrubber_bar(store, false))
                         .child(phone_scrubber_meta_row(store)),
                 )
-                .child(when(is_art, move || phone_thumb_transport(store, 64.0)))
+                .child(when(is_art, move || phone_thumb_transport(store, 56.0)))
         }))
 }
 
@@ -855,92 +855,75 @@ fn phone_section_switcher(store: AppStore, section: Signal<PhoneSection>) -> Vie
         (PhoneSection::More, "common.more", "np-phone-tab-more"),
     ];
 
-    view()
-        .relative()
-        .h(px(44.0))
-        .flex_row()
-        .items_center()
-        // Sleek 32pt frosted floating pill track centered vertically behind 44pt touch hit-targets
-        .child(
-            view()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(6.0))
-                .h(px(32.0))
-                .rounded_full()
-                .bg(move || theme::np_fg().opacity(0.09))
-                .border_1()
-                .border_color(move || theme::np_fg().opacity(0.08))
-                .pointer_events(PointerEvents::None),
-        )
-        .children(items.iter().copied().map(move |(sec, key, tid)| {
-            let active = move || section.get() == sec;
-            button()
-                .test_id(tid)
-                .selected(active)
-                .accessibility_label(move || Some(store.t(key)))
-                .on_press(move || {
-                    batch(|| {
-                        match sec {
-                            PhoneSection::Lyrics => {
-                                store.set_now_playing_panel(NowPlayingPanel::Lyrics);
-                            }
-                            PhoneSection::Stage => {
-                                store.set_now_playing_panel(NowPlayingPanel::Stage);
-                            }
-                            PhoneSection::More => {
-                                if matches!(
-                                    store.now_playing_panel.get_untracked(),
-                                    NowPlayingPanel::Lyrics | NowPlayingPanel::Stage
-                                ) {
-                                    store.set_now_playing_panel(NowPlayingPanel::Queue);
+    view().h(px(44.0)).items_center().justify_center().child(
+        tabs()
+            .flex_row()
+            .items_center()
+            .h(px(32.0))
+            .p(px(3.0))
+            .rounded_full()
+            .bg(move || theme::np_fg().opacity(0.10))
+            .border_1()
+            .border_color(move || theme::np_fg().opacity(0.08))
+            .backdrop_blur(px(14.0))
+            .indicator_style(|s| {
+                s.top(px(3.0))
+                    .bottom(px(3.0))
+                    .rounded_full()
+                    .bg(move || theme::np_fg().opacity(0.22))
+            })
+            .children(items.iter().copied().map(move |(sec, key, tid)| {
+                let active = move || section.get() == sec;
+                tab()
+                    .test_id(tid)
+                    .selected(active)
+                    .accessibility_label(move || Some(store.t(key)))
+                    .hit_slop(theme::hit_slop_y(9.0))
+                    .on_press(move |_: &()| {
+                        motion::haptic_selection();
+                        batch(|| {
+                            match sec {
+                                PhoneSection::Lyrics => {
+                                    store.set_now_playing_panel(NowPlayingPanel::Lyrics);
                                 }
-                            }
-                            PhoneSection::Art => {}
-                        }
-                        section.set(sec);
-                    });
-                })
-                .min_w(px(44.0))
-                .min_h(px(44.0))
-                .px(px(2.5))
-                .items_center()
-                .justify_center()
-                .bg(colors::TRANSPARENT)
-                .active(|s| s.scale(motion::press_scale))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .child(
-                    view()
-                        .h(px(26.0))
-                        .px(px(8.5))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .bg(move || {
-                            if active() {
-                                theme::np_fg().opacity(0.20)
-                            } else {
-                                colors::TRANSPARENT
-                            }
-                        })
-                        .transition_colors()
-                        .duration(move || motion::transition_ms(140.0))
-                        .child(
-                            text(move || store.t(key))
-                                .number_of_lines(1)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || {
-                                    if active() {
-                                        theme::np_fg()
-                                    } else {
-                                        theme::np_fg().opacity(0.62)
+                                PhoneSection::Stage => {
+                                    store.set_now_playing_panel(NowPlayingPanel::Stage);
+                                }
+                                PhoneSection::More => {
+                                    if matches!(
+                                        store.now_playing_panel.get_untracked(),
+                                        NowPlayingPanel::Lyrics | NowPlayingPanel::Stage
+                                    ) {
+                                        store.set_now_playing_panel(NowPlayingPanel::Queue);
                                     }
-                                }),
-                        ),
-                )
-        }))
+                                }
+                                PhoneSection::Art => {}
+                            }
+                            section.set(sec);
+                        });
+                    })
+                    .h(px(26.0))
+                    .min_w(px(44.0))
+                    .px(px(9.0))
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.scale(motion::press_scale))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                    .child(
+                        text(move || store.t(key))
+                            .number_of_lines(1)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if active() {
+                                    theme::np_fg()
+                                } else {
+                                    theme::np_fg().opacity(0.62)
+                                }
+                            }),
+                    )
+            })),
+    )
 }
 
 /// Compact mini track header rendered at the top of non-Cover Phone tabs so track identity,
@@ -951,17 +934,18 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
     view().w_full().px(px(20.0)).child(
         view()
             .w_full()
-            .min_h(px(56.0))
-            .pl_2p5()
-            .pr_1p5()
-            .py_1p5()
-            .rounded(px(14.0))
+            .min_h(px(48.0))
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .rounded(px(13.0))
             .bg(move || theme::np_fg().opacity(0.08))
             .border_1()
             .border_color(move || theme::np_fg().opacity(0.08))
+            .backdrop_blur(px(14.0))
             .flex_row()
             .items_center()
-            .gap_1p5()
+            .gap_1()
             // Tapping cover/title returns smoothly to Cover view
             .child(
                 button()
@@ -972,21 +956,24 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                                 .unwrap_or_else(|| store.t("player.now_playing"))
                         }))
                     })
-                    .on_press(move || section.set(PhoneSection::Art))
+                    .on_press(move || {
+                        motion::haptic_selection();
+                        section.set(PhoneSection::Art);
+                    })
                     .flex_1()
                     .min_w(px(0.0))
-                    .min_h(px(44.0))
+                    .min_h(px(40.0))
                     .flex_row()
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .bg(colors::TRANSPARENT)
                     .active(|s| s.opacity(0.75))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                     .child(
                         view()
-                            .size(px(40.0))
+                            .size(px(34.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded(px(7.0))
                             .overflow_hidden()
                             .bg(theme::np_surface)
                             .border_1()
@@ -995,7 +982,7 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                             .justify_center()
                             .child(when(
                                 move || !has_art.get(),
-                                || icon(Icon::Disc, 16.0, colors::NP_MUTED).opacity(0.55),
+                                || icon(Icon::Disc, 15.0, colors::NP_MUTED).opacity(0.55),
                             ))
                             .child(when(has_art, move || {
                                 image(move || store.current_artwork_uri.get())
@@ -1019,7 +1006,7 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                                     })
                                 })
                                 .number_of_lines(1)
-                                .text_size(px(14.5))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::np_fg),
                             )
@@ -1040,12 +1027,12 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                                     })
                                 })
                                 .number_of_lines(1)
-                                .text_size(px(12.5))
+                                .text_size(px(11.5))
                                 .text_color(move || theme::np_fg().opacity(0.64)),
                             ),
                     ),
             )
-            // Quick Play/Pause button (>= 44pt hit-target with sleek 34pt inner frosted circle)
+            // Quick Play/Pause button (>= 44pt hit-target with sleek 30pt inner frosted circle)
             .child(
                 button()
                     .accessibility_label(move || {
@@ -1055,7 +1042,10 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                             store.t("player.play")
                         })
                     })
-                    .on_press(move || store.toggle_play())
+                    .on_press(move || {
+                        motion::haptic_light();
+                        store.toggle_play();
+                    })
                     .min_w(px(44.0))
                     .min_h(px(44.0))
                     .flex_shrink_0()
@@ -1067,7 +1057,7 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                     .child(
                         view()
-                            .size(px(34.0))
+                            .size(px(30.0))
                             .rounded_full()
                             .bg(move || theme::np_fg().opacity(0.14))
                             .items_center()
@@ -1075,7 +1065,7 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                             .child(
                                 when(
                                     move || store.playback_status.with(PlaybackStatus::is_loading),
-                                    move || loading_spinner(16.0, theme::np_fg),
+                                    move || loading_spinner(14.5, theme::np_fg),
                                 )
                                 .otherwise(move || {
                                     view()
@@ -1090,18 +1080,18 @@ fn phone_mini_track_bar(store: AppStore, section: Signal<PhoneSection>) -> View 
                                                     Icon::Play
                                                 }
                                             },
-                                            16.0,
+                                            14.5,
                                             theme::np_fg,
                                         ))
                                 }),
                             ),
                     ),
             )
-            .child(song_more_menu(store, 19.0, true)),
+            .child(song_more_menu(store, 18.0, true)),
     )
 }
 
-/// Phone Cover view track header: expressive 20pt bold title + 15pt clickable artist + Like & `···`.
+/// Phone Cover view track header: crisp 18.5pt bold title + 14pt clickable artist + Like & `···`.
 fn phone_cover_track_header(store: AppStore) -> View {
     view()
         .w_full()
@@ -1113,7 +1103,7 @@ fn phone_cover_track_header(store: AppStore) -> View {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .gap_1()
+                .gap_0p5()
                 .child(
                     text(move || {
                         store.current_track.with(|t| {
@@ -1123,12 +1113,12 @@ fn phone_cover_track_header(store: AppStore) -> View {
                         })
                     })
                     .number_of_lines(1)
-                    .text_size(px(20.0))
+                    .text_size(px(18.5))
                     .font_weight(FontWeight::BOLD)
-                    .letter_spacing(px(-0.35))
+                    .letter_spacing(px(-0.3))
                     .text_color(theme::np_fg),
                 )
-                .child(clickable_artist_links(store, 15.0, 0.68)),
+                .child(clickable_artist_links(store, 14.0, 0.68)),
         )
         .child(
             view()
@@ -1136,8 +1126,8 @@ fn phone_cover_track_header(store: AppStore) -> View {
                 .items_center()
                 .flex_shrink_0()
                 .gap_0p5()
-                .child(stage_like_button(store, 22.0, true))
-                .child(song_more_menu(store, 21.0, true)),
+                .child(stage_like_button(store, 20.0, true))
+                .child(song_more_menu(store, 19.0, true)),
         )
 }
 
@@ -1264,18 +1254,24 @@ pub(crate) fn phone_thumb_transport(store: AppStore, play_circle_pt: f32) -> Vie
                         store.t("player.shuffle_off")
                     }
                 },
-                move || store.toggle_shuffle(),
+                move || {
+                    motion::haptic_selection();
+                    store.toggle_shuffle();
+                },
             ))
-            // Previous (48pt)
+            // Previous (46pt)
             .child(stage_icon_button(
                 Icon::Prev,
-                48.0,
+                46.0,
                 skip_glyph,
                 theme::np_fg,
                 move || store.t("player.prev"),
-                move || store.prev_track(),
+                move || {
+                    motion::haptic_light();
+                    store.prev_track();
+                },
             ))
-            // Prominent Play/Pause circle (64pt on Cover, 54pt on Stage/Wall)
+            // Prominent Play/Pause circle (56pt on Cover, 52pt on Stage/Wall)
             .child(Elevated::elevation(
                 button()
                     .accessibility_label(move || {
@@ -1285,7 +1281,10 @@ pub(crate) fn phone_thumb_transport(store: AppStore, play_circle_pt: f32) -> Vie
                             store.t("player.play")
                         })
                     })
-                    .on_press(move || store.toggle_play())
+                    .on_press(move || {
+                        motion::haptic_light();
+                        store.toggle_play();
+                    })
                     .size(px(play_circle_pt))
                     .min_w(px(play_circle_pt))
                     .min_h(px(play_circle_pt))
@@ -1305,7 +1304,7 @@ pub(crate) fn phone_thumb_transport(store: AppStore, play_circle_pt: f32) -> Vie
                         )
                         .otherwise(move || {
                             view()
-                                .pl(move || px(if store.is_playing.get() { 0.0 } else { 2.5 }))
+                                .pl(move || px(if store.is_playing.get() { 0.0 } else { 2.0 }))
                                 .child(icon_reactive(
                                     move || {
                                         if store.is_playing.get() {
@@ -1321,14 +1320,17 @@ pub(crate) fn phone_thumb_transport(store: AppStore, play_circle_pt: f32) -> Vie
                     ),
                 Elevation::Floating,
             ))
-            // Next (48pt)
+            // Next (46pt)
             .child(stage_icon_button(
                 Icon::Next,
-                48.0,
+                46.0,
                 skip_glyph,
                 theme::np_fg,
                 move || store.t("player.next"),
-                move || store.next_track(),
+                move || {
+                    motion::haptic_light();
+                    store.next_track();
+                },
             ))
             // Repeat (>= 44pt) with active indicator dot
             .child(phone_toggle_transport_btn(
@@ -1344,7 +1346,10 @@ pub(crate) fn phone_thumb_transport(store: AppStore, play_circle_pt: f32) -> Vie
                     RepeatMode::All => store.t("player.repeat_all"),
                     RepeatMode::One => store.t("player.repeat_one"),
                 },
-                move || store.cycle_repeat(),
+                move || {
+                    motion::haptic_selection();
+                    store.cycle_repeat();
+                },
             )),
     )
 }
@@ -1487,9 +1492,13 @@ fn phone_subtab_pill(
         .test_id(tid)
         .selected(active)
         .accessibility_label(move || Some(store.t(a11y_key)))
-        .on_press(move || batch(|| store.set_now_playing_panel(panel)))
+        .hit_slop(theme::hit_slop_y(4.0))
+        .on_press(move || {
+            motion::haptic_selection();
+            batch(|| store.set_now_playing_panel(panel));
+        })
         .min_w(px(44.0))
-        .min_h(px(44.0))
+        .min_h(px(36.0))
         .px(px(2.0))
         .items_center()
         .justify_center()
@@ -1498,8 +1507,8 @@ fn phone_subtab_pill(
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(
             view()
-                .h(px(30.0))
-                .px_3p5()
+                .h(px(28.0))
+                .px_3()
                 .rounded_full()
                 .items_center()
                 .justify_center()
@@ -1524,7 +1533,7 @@ fn phone_subtab_pill(
                     text(label_text)
                         .tabular_nums()
                         .number_of_lines(1)
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || {
                             if active() {
@@ -1734,7 +1743,10 @@ fn compact_mode_pills(store: AppStore, touch: bool) -> View {
                 .test_id(tid)
                 .selected(active)
                 .accessibility_label(move || Some(store.t(key)))
-                .on_press(move || batch(|| store.set_now_playing_mode(mode)))
+                .on_press(move || {
+                    motion::haptic_selection();
+                    batch(|| store.set_now_playing_mode(mode));
+                })
                 .min_h(px(if touch { 44.0 } else { 24.0 }))
                 .min_w(px(if touch { 44.0 } else { 0.0 }))
                 .px(px(if touch { 2.0 } else { 0.0 }))
@@ -1745,8 +1757,8 @@ fn compact_mode_pills(store: AppStore, touch: bool) -> View {
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                 .child(
                     view()
-                        .h(px(if touch { 28.0 } else { 24.0 }))
-                        .px(px(if touch { 12.0 } else { 10.0 }))
+                        .h(px(if touch { 26.0 } else { 24.0 }))
+                        .px(px(if touch { 11.0 } else { 10.0 }))
                         .rounded_full()
                         .items_center()
                         .justify_center()
@@ -1773,7 +1785,7 @@ fn compact_mode_pills(store: AppStore, touch: bool) -> View {
                         .child(
                             text(move || store.t(key))
                                 .number_of_lines(1)
-                                .text_size(px(if touch { 12.0 } else { 11.5 }))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || {
                                     if active() {
@@ -2393,7 +2405,10 @@ pub(crate) fn stage_like_button(store: AppStore, glyph_size: f32, touch: bool) -
                 store.t("player.like")
             })
         })
-        .on_press(move || store.toggle_like_current())
+        .on_press(move || {
+            motion::haptic_light();
+            store.toggle_like_current();
+        })
         .min_w(px(target_size))
         .min_h(px(target_size))
         .flex_shrink_0()
@@ -2434,7 +2449,10 @@ fn stage_dismiss_button(store: AppStore, box_size: f32, alpha: f32) -> impl Into
     button()
         .test_id("np-dismiss-btn")
         .accessibility_label(move || Some(store.t("now_playing.minimize")))
-        .on_press(move || store.close_now_playing())
+        .on_press(move || {
+            motion::haptic_soft();
+            store.close_now_playing();
+        })
         .min_w(target_size)
         .min_h(target_size)
         .flex_shrink_0()

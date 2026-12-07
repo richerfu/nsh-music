@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use nsh_music_core::model::{Section, Track};
 
 use crate::pages::{
-    ARTWORK_SIZE_CARD, hero_play_shuffle_buttons, page_scroll, render_browse_sections,
+    ARTWORK_SIZE_CARD, hero_play_shuffle_buttons, page_scroll_refreshable, render_browse_sections,
     shimmer_card_grid, shimmer_track_list, shuffle_and_play, sized_track_cover,
 };
 use crate::state::{AppStore, ArtworkLoader, Route};
@@ -26,7 +26,7 @@ pub fn home_page(store: AppStore, form: DeviceForm) -> View {
 
     let body = view()
         .w_full()
-        .gap_6()
+        .gap(px(if form.is_phone() { 16.0 } else { 24.0 }))
         .children((!form.is_phone()).then(|| top_header(store, form)))
         .child(dynamic(move || {
             let loading = show_skeleton.get();
@@ -153,7 +153,9 @@ pub fn home_page(store: AppStore, form: DeviceForm) -> View {
                     .into_element();
                 }
 
-                let mut stack = view().w_full().gap_6();
+                let mut stack = view()
+                    .w_full()
+                    .gap(px(if form.is_phone() { 16.0 } else { 24.0 }));
 
                 // Highlight a Daily Mix / Featured stacked 3-cover hover fan-out card when
                 // a track-bearing featured/daily section exists.
@@ -173,7 +175,9 @@ pub fn home_page(store: AppStore, form: DeviceForm) -> View {
             })
         }));
 
-    page_scroll(form, body)
+    page_scroll_refreshable(form, body, store.browse_loading, move || {
+        store.refresh_home();
+    })
 }
 
 fn top_header(store: AppStore, form: DeviceForm) -> View {
@@ -299,14 +303,17 @@ fn daily_mix_spotlight_card(
     let tracks_shuffle = tracks;
 
     let is_phone = form.is_phone();
-    let cover_size = if is_phone { 86.0 } else { 104.0 };
-    let vinyl_size = cover_size * 0.92;
-    let stage_w = if is_phone { 164.0 } else { 186.0 };
-    let stage_h = cover_size + 22.0;
+    let cover_size = if is_phone { 68.0 } else { 104.0 };
+    let vinyl_size = cover_size * 0.90;
+    let stage_w = if is_phone { 108.0 } else { 186.0 };
+    let stage_h = cover_size + if is_phone { 14.0 } else { 22.0 };
 
     // Stacked 3-cover fan-out + peeking vinyl behind right edge (clean non-nested button).
     let cover_stack = button()
-        .on_press(move || store.play_list(tracks_cover.clone(), 0))
+        .on_press(move || {
+            motion::haptic_light();
+            store.play_list(tracks_cover.clone(), 0);
+        })
         .accessibility_label(move || Some(store.t("player.play_all")))
         .w(px(stage_w))
         .h(px(stage_h))
@@ -324,7 +331,7 @@ fn daily_mix_spotlight_card(
                 .bg(colors::NP_BG)
                 .border_1()
                 .border_color(colors::NP_BORDER)
-                .translate_x(px(if form.is_phone() { 24.0 } else { 32.0 }))
+                .translate_x(px(if is_phone { 18.0 } else { 32.0 }))
                 .transition_transform()
                 .duration(move || motion::transition_ms(260.0))
                 .group_hover(|s| {
@@ -351,7 +358,7 @@ fn daily_mix_spotlight_card(
                                 .bg(theme::primary)
                                 .items_center()
                                 .justify_center()
-                                .child(view().size(px(6.0)).rounded_full().bg(colors::NP_BG)),
+                                .child(view().size(px(5.0)).rounded_full().bg(colors::NP_BG)),
                         ),
                 ),
         )
@@ -359,7 +366,7 @@ fn daily_mix_spotlight_card(
             // Back-left cover fanning left on hover
             view()
                 .absolute()
-                .translate_x(px(-14.0))
+                .translate_x(px(if is_phone { -10.0 } else { -14.0 }))
                 .translate_y(px(2.0))
                 .rotate(if reduce_motion() { deg(0.0) } else { deg(-8.0) })
                 .transition_transform()
@@ -373,13 +380,18 @@ fn daily_mix_spotlight_card(
                             .rotate(deg(-14.0))
                     }
                 })
-                .child(artwork_box(uri2, seed2, cover_size * 0.88, radius::CONTROL)),
+                .child(artwork_box(
+                    uri2,
+                    seed2,
+                    cover_size * 0.88,
+                    if is_phone { 8.0 } else { radius::CONTROL },
+                )),
         )
         .child(
             // Back-right cover fanning right on hover
             view()
                 .absolute()
-                .translate_x(px(12.0))
+                .translate_x(px(if is_phone { 8.0 } else { 12.0 }))
                 .translate_y(px(2.0))
                 .rotate(if reduce_motion() { deg(0.0) } else { deg(7.0) })
                 .transition_transform()
@@ -393,16 +405,30 @@ fn daily_mix_spotlight_card(
                             .rotate(deg(12.0))
                     }
                 })
-                .child(artwork_box(uri1, seed1, cover_size * 0.90, radius::CONTROL)),
+                .child(artwork_box(
+                    uri1,
+                    seed1,
+                    cover_size * 0.90,
+                    if is_phone { 8.0 } else { radius::CONTROL },
+                )),
         )
         .child(
             // Front lead cover
             Elevated::elevation(
-                artwork_box(uri0, seed0, cover_size, radius::CARD)
-                    .transition_transform()
-                    .duration(move || motion::transition_ms(220.0))
-                    .group_hover(|s| if reduce_motion() { s } else { s.scale(1.04) }),
-                Elevation::Card,
+                artwork_box(
+                    uri0,
+                    seed0,
+                    cover_size,
+                    if is_phone { 10.0 } else { radius::CARD },
+                )
+                .transition_transform()
+                .duration(move || motion::transition_ms(220.0))
+                .group_hover(|s| if reduce_motion() { s } else { s.scale(1.04) }),
+                if is_phone {
+                    Elevation::Subtle
+                } else {
+                    Elevation::Card
+                },
             ),
         );
 
@@ -412,88 +438,132 @@ fn daily_mix_spotlight_card(
         SharedString::from(title)
     };
 
+    let phone_compact_actions = is_phone.then(|| {
+        let play_t = tracks_play.clone();
+        let shuf_t = tracks_shuffle.clone();
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .child(
+                button()
+                    .on_press(move || {
+                        motion::haptic_light();
+                        store.play_list(play_t.clone(), 0);
+                    })
+                    .hit_slop(theme::hit_slop_y(6.0))
+                    .h(px(32.0))
+                    .px_3()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded_full()
+                    .bg(theme::primary)
+                    .active(|s| s.scale(motion::press_scale))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                    .child(icon(Icon::Play, 12.0, colors::PRIMARY_FOREGROUND))
+                    .child(
+                        text(move || store.t("player.play_all"))
+                            .number_of_lines(1)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::primary_fg),
+                    ),
+            )
+            .child(
+                button()
+                    .on_press(move || {
+                        motion::haptic_light();
+                        shuffle_and_play(store, shuf_t.clone());
+                    })
+                    .hit_slop(EdgeInsets::all(px(6.0)))
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme::secondary)
+                    .border_1()
+                    .border_color(theme::border)
+                    .active(|s| s.scale(motion::press_scale))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                    .accessibility_label(move || Some(store.t("player.shuffle_all")))
+                    .child(icon(Icon::Shuffle, 13.5, colors::FOREGROUND)),
+            )
+    });
+
     let info_col = view()
         .flex_1()
         .min_w(px(0.0))
-        .gap_1p5()
-        .when(is_phone, |v| v.w_full().items_center())
+        .gap(px(if is_phone { 4.0 } else { 6.0 }))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .when(is_phone, |v| v.justify_center())
-                .gap_2()
+                .gap_1p5()
                 .child(
                     view()
-                        .px_2p5()
+                        .px_2()
                         .py_0p5()
                         .rounded_full()
                         .bg(theme::primary_soft)
                         .child(
                             text(move || store.t("browse.featured"))
-                                .text_size(px(font_size::MICRO))
+                                .text_size(px(if is_phone { 10.0 } else { font_size::MICRO }))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::primary),
                         ),
                 )
                 .child(
                     text(count_label)
-                        .text_size(px(font_size::CAPTION))
+                        .text_size(px(if is_phone { 11.0 } else { font_size::CAPTION }))
                         .text_color(theme::muted_fg),
                 ),
         )
         .child(
             text(title_text)
                 .number_of_lines(1)
-                .when(is_phone, |t| t.text_center())
-                .text_size(px(if is_phone {
-                    font_size::TITLE
-                } else {
-                    font_size::TITLE_LG
-                }))
+                .text_size(px(if is_phone { 16.0 } else { font_size::TITLE_LG }))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::fg),
         )
         .children((!preview_line.is_empty()).then(|| {
             text(preview_line)
                 .number_of_lines(1)
-                .when(is_phone, |t| t.text_center())
-                .text_size(px(font_size::SUBTITLE))
+                .text_size(px(if is_phone { 12.0 } else { font_size::SUBTITLE }))
                 .text_color(theme::muted_fg)
         }))
-        .child(view().w_full().pt_2().child(hero_play_shuffle_buttons(
-            store,
-            form,
-            false,
-            move || store.play_list(tracks_play.clone(), 0),
-            Some(Rc::new(move || {
-                shuffle_and_play(store, tracks_shuffle.clone());
-            })),
-        )));
+        .child(if let Some(compact) = phone_compact_actions {
+            compact
+        } else {
+            view().w_full().pt_2().child(hero_play_shuffle_buttons(
+                store,
+                form,
+                false,
+                move || store.play_list(tracks_play.clone(), 0),
+                Some(Rc::new(move || {
+                    shuffle_and_play(store, tracks_shuffle.clone());
+                })),
+            ))
+        });
 
-    let layout = if form.is_phone() {
-        view()
-            .w_full()
-            .items_center()
-            .gap_4()
-            .child(cover_stack)
-            .child(info_col.w_full())
-    } else {
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .gap_6()
-            .child(cover_stack)
-            .child(info_col)
-    };
+    let layout = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(if is_phone { 14.0 } else { 24.0 }))
+        .child(cover_stack)
+        .child(info_col);
 
     Elevated::elevation(
         view()
             .group()
             .w_full()
-            .p(px(if form.is_phone() { 16.0 } else { 22.0 }))
-            .rounded(px(radius::XL))
+            .p(px(if is_phone { 12.0 } else { 22.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .bg_linear_to_br()
             .gradient_from(theme::artwork_tint(accent))
             .gradient_to(theme::card())
@@ -502,7 +572,11 @@ fn daily_mix_spotlight_card(
             .transition_colors()
             .duration(move || motion::transition_ms(180.0))
             .hover(|s| s.border_color(theme::primary)),
-        Elevation::Card,
+        if is_phone {
+            Elevation::Subtle
+        } else {
+            Elevation::Card
+        },
     )
     .child(layout)
 }

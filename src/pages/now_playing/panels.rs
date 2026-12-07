@@ -111,7 +111,10 @@ pub fn queue_panel(store: AppStore, form: DeviceForm) -> View {
                     .child(
                         button()
                             .accessibility_label(move || Some(store.t("player.queue_clear")))
-                            .on_press(move || store.clear_queue())
+                            .on_press(move || {
+                                motion::haptic_light();
+                                store.clear_queue();
+                            })
                             .min_h(px(if touch { 44.0 } else { 28.0 }))
                             .min_w(px(if touch { 44.0 } else { 0.0 }))
                             .px(px(if touch { 0.0 } else { 12.0 }))
@@ -167,11 +170,17 @@ pub fn queue_panel(store: AppStore, form: DeviceForm) -> View {
                             .collect::<Vec<_>>()
                     })
                 })
-                .estimated_item_size(px(if touch { 62.0 } else { 58.0 }))
-                .row_gap(px(if is_phone { 4.0 } else { 2.0 }))
+                .estimated_item_size(px(if is_phone {
+                    56.0
+                } else if touch {
+                    62.0
+                } else {
+                    58.0
+                }))
+                .row_gap(px(if is_phone { 3.0 } else { 2.0 }))
                 .content_padding_x(px(if is_phone { 12.0 } else { 0.0 }))
                 .content_padding_top(px(4.0))
-                .content_padding_bottom(px(40.0))
+                .content_padding_bottom(px(if is_phone { 16.0 } else { 24.0 }))
                 .scrollbar(false)
                 .flex_1()
                 .w_full()
@@ -183,7 +192,13 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
     let track_memo = computed(move || store.queue.with(|q| q.get(at.index()).cloned()));
     let is_current = computed(move || store.current_index.get() == Some(at.index()));
 
-    let row_min_h = if touch { 60.0 } else { 58.0 };
+    let row_min_h = if is_phone {
+        54.0
+    } else if touch {
+        60.0
+    } else {
+        58.0
+    };
     let cover_thumb = queue_cover_thumb(track_memo, is_phone);
 
     let main_btn = button()
@@ -192,20 +207,27 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
         })
         .on_press(move || {
             if !is_current.get_untracked() {
+                motion::haptic_selection();
                 store.play_from_queue(at.index());
             }
         })
         .flex_1()
         .min_w(px(0.0))
-        .min_h(px(if touch { 56.0 } else { 48.0 }))
+        .min_h(px(if is_phone {
+            50.0
+        } else if touch {
+            56.0
+        } else {
+            48.0
+        }))
         .flex_row()
         .items_center()
-        .gap(px(if is_phone { 12.0 } else { 14.0 }))
+        .gap(px(if is_phone { 10.0 } else { 14.0 }))
         .active(|s| s.opacity(0.78))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-        // Cover thumbnail (`44x44` Phone, `42x42` Desktop)
+        // Cover thumbnail (`40x40` Phone, `42x42` Desktop)
         .child(cover_thumb)
-        // Title (`14.5pt` Phone / `14pt` Desktop) & Artist (`12.5pt` `white 0.58`)
+        // Title (`14pt`) & Artist (`12pt` Phone / `12.5pt` Desktop)
         .child(
             view()
                 .flex_1()
@@ -220,7 +242,7 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
                         })
                     })
                     .number_of_lines(1)
-                    .text_size(px(if is_phone { 14.5 } else { 14.0 }))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || {
                         if is_current.get() && is_phone {
@@ -249,7 +271,7 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
                         })
                     })
                     .number_of_lines(1)
-                    .text_size(px(12.5))
+                    .text_size(px(if is_phone { 12.0 } else { 12.5 }))
                     .text_color(move || theme::np_fg().opacity(0.58)),
                 ),
         )
@@ -270,7 +292,10 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
     let make_remove_btn = move || {
         button()
             .accessibility_label(move || Some(store.t("common.remove")))
-            .on_press(move || store.remove_from_queue(at.index()))
+            .on_press(move || {
+                motion::haptic_light();
+                store.remove_from_queue(at.index());
+            })
             .size(px(if touch { 44.0 } else { 28.0 }))
             .flex_shrink_0()
             .items_center()
@@ -292,7 +317,7 @@ fn queue_row_cell(store: AppStore, at: Position, touch: bool, is_phone: bool) ->
             .px(px(if is_phone { 8.0 } else { 10.0 }))
             .flex_row()
             .items_center()
-            .gap(px(if is_phone { 12.0 } else { 14.0 }))
+            .gap(px(if is_phone { 10.0 } else { 14.0 }))
             .rounded(px(12.0))
             .bg(move || {
                 if is_current.get() {
@@ -353,7 +378,7 @@ fn queue_cover_thumb(track_memo: Memo<Option<Track>>, is_phone: bool) -> View {
         })
     });
     let has_img = computed(move || cover_uri.with(|u| !u.is_empty()));
-    let thumb_size = if is_phone { 44.0 } else { 42.0 };
+    let thumb_size = if is_phone { 40.0 } else { 42.0 };
 
     view()
         .size(px(thumb_size))
@@ -432,9 +457,15 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                             .return_key_type(ReturnKeyType::Send)
                             .flex_1()
                             .min_w(px(0.0))
-                            .h(px(if touch { 44.0 } else { 36.0 }))
-                            .px(px(if is_phone { 16.0 } else { 12.0 }))
-                            .rounded(px(if is_phone { 22.0 } else { 10.0 }))
+                            .h(px(if is_phone {
+                                38.0
+                            } else if touch {
+                                42.0
+                            } else {
+                                36.0
+                            }))
+                            .px(px(if is_phone { 14.0 } else { 12.0 }))
+                            .rounded(px(if is_phone { 19.0 } else { 10.0 }))
                             .bg(move || theme::np_fg().opacity(0.08))
                             .border_1()
                             .border_color(move || theme::np_fg().opacity(0.12))
@@ -446,24 +477,35 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                         button()
                             .disabled(move || !can_post.get())
                             .accessibility_label(move || Some(store.t("now_playing.comments.post")))
-                            .on_press(submit_comment)
+                            .on_press(move || {
+                                motion::haptic_light();
+                                submit_comment();
+                            })
                             .min_h(px(if touch { 44.0 } else { 34.0 }))
                             .min_w(px(if touch { 44.0 } else { 0.0 }))
-                            .px_4()
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(move || theme::np_fg().opacity(0.16))
-                            .hover(|s| s.bg(move || theme::np_fg().opacity(0.22)))
+                            .bg(colors::TRANSPARENT)
                             .active(|s| s.scale(motion::press_scale))
                             .disabled_style(|s| s.opacity(0.45))
                             .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                             .child(
-                                text(move || store.t("now_playing.comments.post"))
-                                    .number_of_lines(1)
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::np_fg),
+                                view()
+                                    .h(px(34.0))
+                                    .px_3p5()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(move || theme::np_fg().opacity(0.16))
+                                    .hover(|s| s.bg(move || theme::np_fg().opacity(0.22)))
+                                    .child(
+                                        text(move || store.t("now_playing.comments.post"))
+                                            .number_of_lines(1)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::np_fg),
+                                    ),
                             ),
                     )
             },
@@ -585,7 +627,7 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                     .row_gap(px(2.0))
                     .content_padding_x(px(if is_phone { 12.0 } else { 0.0 }))
                     .content_padding_top(px(4.0))
-                    .content_padding_bottom(px(48.0))
+                    .content_padding_bottom(px(if is_phone { 16.0 } else { 24.0 }))
                     .keyboard_taps(KeyboardTaps::Handled)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                     .scrollbar(false)

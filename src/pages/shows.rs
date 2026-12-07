@@ -15,8 +15,9 @@ use nsh_music_core::model::Track;
 use crate::pages::{
     ARTWORK_SIZE_CARD, ARTWORK_SIZE_THUMB, PagesOwner, build_track_context_menu, card_grid,
     detail_hero_custom_subtitle, hero_play_shuffle_buttons, inline_nav_link, lazy_context_menu,
-    lazy_more_menu_button, page_scroll, pagination_footer, refresh_pill_button, shimmer_card_grid,
-    shimmer_detail_hero, shimmer_track_list, sized_artwork_url, sized_track_cover,
+    lazy_more_menu_button, page_scroll, page_scroll_refreshable, pagination_footer,
+    refresh_pill_button, shimmer_card_grid, shimmer_detail_hero, shimmer_track_list,
+    sized_artwork_url, sized_track_cover,
 };
 use crate::state::{AppStore, Route};
 use crate::ui::theme::{colors, font_size, radius};
@@ -125,13 +126,15 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
         })
     }));
 
-    page_scroll(
+    page_scroll_refreshable(
         form,
         view()
             .w_full()
-            .gap_6()
+            .gap(px(if form.is_phone() { 16.0 } else { 24.0 }))
             .children((!form.is_phone()).then_some(header))
             .child(grid),
+        store.browse_loading,
+        move || store.refresh_home(),
     )
 }
 
@@ -395,8 +398,8 @@ fn episode_card_cell(
     let card = Elevated::elevation(
         view()
             .w_full()
-            .p(px(if form.is_phone() { 14.0 } else { 16.0 }))
-            .gap_3()
+            .p(px(if form.is_phone() { 12.0 } else { 16.0 }))
+            .gap(px(if form.is_phone() { 8.0 } else { 12.0 }))
             .rounded(px(radius::CARD))
             .bg(move || {
                 if is_active.get() {
@@ -435,7 +438,7 @@ fn episode_card_cell(
                     }
                 },
                 SharedString::from("podcast-ep"),
-                if form.is_phone() { 54.0 } else { 60.0 },
+                if form.is_phone() { 48.0 } else { 60.0 },
                 radius::CONTROL,
             ))
             .child(
@@ -564,14 +567,24 @@ fn episode_card_cell(
             .child(
                 button()
                     .on_press(move || {
+                        motion::haptic_light();
                         let idx = at.index();
                         if idx < q_play.len() {
                             store.play_list((*q_play).clone(), idx);
                         }
                     })
-                    .min_h(px(form.min_touch_target()))
-                    .px_4()
-                    .py_1p5()
+                    .hit_slop(if form.is_phone() {
+                        theme::hit_slop_y(5.0)
+                    } else {
+                        EdgeInsets::default()
+                    })
+                    .min_h(px(if form.is_phone() {
+                        34.0
+                    } else {
+                        form.min_touch_target()
+                    }))
+                    .px(px(if form.is_phone() { 14.0 } else { 16.0 }))
+                    .py_1()
                     .flex_row()
                     .items_center()
                     .justify_center()
@@ -581,10 +594,14 @@ fn episode_card_cell(
                     .hover(|s| s.bg(theme::primary_hover))
                     .active(|s| s.scale(motion::press_scale))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                    .child(icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND))
+                    .child(icon(Icon::Play, 13.0, colors::PRIMARY_FOREGROUND))
                     .child(
                         text(move || store.t("player.play"))
-                            .text_size(px(font_size::SUBTITLE))
+                            .text_size(px(if form.is_phone() {
+                                12.5
+                            } else {
+                                font_size::SUBTITLE
+                            }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::primary_fg),
                     ),

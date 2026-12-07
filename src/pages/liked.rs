@@ -206,28 +206,36 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
     let hero = Elevated::elevation(
         view()
             .w_full()
-            .p(px(if is_phone { 16.0 } else { 24.0 }))
-            .gap(px(if is_phone { 14.0 } else { 16.0 }))
-            .rounded(px(radius::XL))
+            .p(px(if is_phone { 14.0 } else { 24.0 }))
+            .gap(px(if is_phone { 12.0 } else { 16.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .bg_linear_to_br()
             .gradient_from(theme::primary_soft())
             .gradient_to(theme::card())
             .border_1()
             .border_color(theme::border),
-        Elevation::Card,
+        if is_phone {
+            Elevation::Subtle
+        } else {
+            Elevation::Card
+        },
     )
     .child(
         view()
             .w_full()
             .flex_row()
             .items_center()
-            .gap_3p5()
+            .gap_3()
             .child(
                 Elevated::elevation(
                     view()
-                        .size(px(if is_phone { 60.0 } else { 88.0 }))
+                        .size(px(if is_phone { 38.0 } else { 88.0 }))
                         .flex_shrink_0()
-                        .rounded(px(radius::LG))
+                        .rounded(px(if is_phone {
+                            radius::CONTROL
+                        } else {
+                            radius::LG
+                        }))
                         .bg(theme::primary),
                     if is_phone {
                         Elevation::Subtle
@@ -239,7 +247,7 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
                 .justify_center()
                 .child(icon(
                     Icon::HeartFilled,
-                    if is_phone { 26.0 } else { 38.0 },
+                    if is_phone { 18.0 } else { 38.0 },
                     colors::PRIMARY_FOREGROUND,
                 )),
             )
@@ -247,76 +255,93 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
                 view()
                     .flex_1()
                     .min_w(px(0.0))
-                    .gap_1()
-                    .child(
+                    .gap_0p5()
+                    .children((!is_phone).then(|| {
                         text(move || store.t("nav.liked"))
                             .role(AccessibilityRole::Header)
                             .number_of_lines(1)
-                            .text_size(px(if is_phone {
-                                font_size::TITLE
-                            } else {
-                                font_size::DISPLAY
-                            }))
+                            .text_size(px(font_size::DISPLAY))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::fg),
-                    )
+                            .text_color(theme::fg)
+                    }))
                     .child(
                         text(move || {
                             let count = store.liked_tracks.with(Vec::len).to_string();
                             store.t_fmt("track.count_fmt", &[("count", &count)])
                         })
-                        .text_size(px(font_size::SUBTITLE))
-                        .text_color(theme::muted_fg),
+                        .text_size(px(if is_phone {
+                            font_size::BODY
+                        } else {
+                            font_size::SUBTITLE
+                        }))
+                        .font_weight(if is_phone {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_phone {
+                            theme::fg()
+                        } else {
+                            theme::muted_fg()
+                        }),
                     ),
             ),
     )
     .child(if is_phone {
         view()
             .w_full()
-            .gap_2()
+            .gap_1p5()
             .child(
                 view()
                     .w_full()
                     .flex_row()
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .child(
                         button()
-                            .on_press(play_all)
+                            .on_press(move || {
+                                motion::haptic_light();
+                                play_all();
+                            })
                             .disabled(move || store.liked_tracks.with(Vec::is_empty))
+                            .hit_slop(theme::hit_slop_y(3.0))
                             .flex_1()
-                            .h(px(44.0))
-                            .px_4()
+                            .h(px(38.0))
+                            .px_3p5()
                             .flex_row()
                             .items_center()
                             .justify_center()
-                            .gap_2()
+                            .gap_1p5()
                             .rounded_full()
                             .bg(theme::primary)
                             .hover(|s| s.bg(theme::primary_hover))
                             .active(|s| s.scale(motion::press_scale))
                             .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                             .disabled_style(|s| s.opacity(0.45))
-                            .child(icon(Icon::Play, 15.0, colors::PRIMARY_FOREGROUND))
+                            .child(icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND))
                             .child(
                                 text(move || store.t("player.play_all"))
                                     .number_of_lines(1)
-                                    .text_size(px(font_size::BODY))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::primary_fg),
                             ),
                     )
                     .child(
                         button()
-                            .on_press(shuffle_all)
+                            .on_press(move || {
+                                motion::haptic_light();
+                                shuffle_all();
+                            })
                             .disabled(move || store.liked_tracks.with(Vec::is_empty))
+                            .hit_slop(theme::hit_slop_y(3.0))
                             .flex_1()
-                            .h(px(44.0))
-                            .px_4()
+                            .h(px(38.0))
+                            .px_3p5()
                             .flex_row()
                             .items_center()
                             .justify_center()
-                            .gap_2()
+                            .gap_1p5()
                             .rounded_full()
                             .bg(theme::secondary)
                             .border_1()
@@ -325,11 +350,11 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
                             .active(|s| s.scale(motion::press_scale))
                             .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                             .disabled_style(|s| s.opacity(0.45))
-                            .child(icon(Icon::Shuffle, 15.0, colors::FOREGROUND))
+                            .child(icon(Icon::Shuffle, 14.0, colors::FOREGROUND))
                             .child(
                                 text(move || store.t("player.shuffle_all"))
                                     .number_of_lines(1)
-                                    .text_size(px(font_size::BODY))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::fg),
                             ),
@@ -456,34 +481,36 @@ pub fn recent_page(store: AppStore, form: DeviceForm) -> View {
             .w_full()
             .flex_row()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .child(
                 button()
                     .on_press(move || {
+                        motion::haptic_light();
                         let tracks = store.recent_tracks.get_untracked();
                         if !tracks.is_empty() {
                             store.play_list(tracks, 0);
                         }
                     })
                     .disabled(move || store.recent_tracks.with(Vec::is_empty))
+                    .hit_slop(theme::hit_slop_y(3.0))
                     .flex_1()
-                    .h(px(44.0))
-                    .px_4()
+                    .h(px(38.0))
+                    .px_3p5()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .gap_1p5()
                     .rounded_full()
                     .bg(theme::primary)
                     .hover(|s| s.bg(theme::primary_hover))
                     .active(|s| s.scale(motion::press_scale))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                     .disabled_style(|s| s.opacity(0.45))
-                    .child(icon(Icon::Play, 15.0, colors::PRIMARY_FOREGROUND))
+                    .child(icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND))
                     .child(
                         text(move || store.t("player.play_all"))
                             .number_of_lines(1)
-                            .text_size(px(font_size::BODY))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::primary_fg),
                     ),
@@ -491,17 +518,19 @@ pub fn recent_page(store: AppStore, form: DeviceForm) -> View {
             .child(
                 button()
                     .on_press(move || {
+                        motion::haptic_light();
                         let tracks = store.recent_tracks.get_untracked();
                         shuffle_and_play(store, tracks);
                     })
                     .disabled(move || store.recent_tracks.with(Vec::is_empty))
+                    .hit_slop(theme::hit_slop_y(3.0))
                     .flex_1()
-                    .h(px(44.0))
-                    .px_4()
+                    .h(px(38.0))
+                    .px_3p5()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .gap_1p5()
                     .rounded_full()
                     .bg(theme::secondary)
                     .border_1()
@@ -510,11 +539,11 @@ pub fn recent_page(store: AppStore, form: DeviceForm) -> View {
                     .active(|s| s.scale(motion::press_scale))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                     .disabled_style(|s| s.opacity(0.45))
-                    .child(icon(Icon::Shuffle, 15.0, colors::FOREGROUND))
+                    .child(icon(Icon::Shuffle, 14.0, colors::FOREGROUND))
                     .child(
                         text(move || store.t("player.shuffle_all"))
                             .number_of_lines(1)
-                            .text_size(px(font_size::BODY))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::fg),
                     ),
@@ -774,14 +803,14 @@ fn phone_library_page(store: AppStore, form: DeviceForm) -> View {
         view()
             .w_full()
             .h(px(1.0))
-            .pl(px(62.0))
+            .pl(px(52.0))
             .child(view().w_full().h_full().bg(theme::border))
     };
 
     let primary_group = Elevated::elevation(
         view()
             .w_full()
-            .rounded(px(radius::XL))
+            .rounded(px(radius::LG))
             .overflow_hidden()
             .bg(theme::card)
             .border_1()
@@ -919,15 +948,18 @@ fn phone_library_row(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
-        .on_press(on_press)
+        .on_press(move || {
+            motion::haptic_selection();
+            on_press();
+        })
         .w_full()
-        .min_h(px(56.0))
-        .px_4()
-        .py_2p5()
+        .min_h(px(48.0))
+        .px_3p5()
+        .py_1p5()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap_2p5()
         .bg(colors::TRANSPARENT)
         .transition_colors()
         .duration(move || motion::transition_ms(120.0))
@@ -940,16 +972,16 @@ fn phone_library_row(
                 .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .gap_2p5()
                 .child(
                     view()
-                        .size(px(34.0))
+                        .size(px(28.0))
                         .flex_shrink_0()
-                        .rounded(px(radius::CONTROL))
+                        .rounded(px(8.0))
                         .bg(badge_bg)
                         .items_center()
                         .justify_center()
-                        .child(icon(glyph, 17.0, tint)),
+                        .child(icon(glyph, 15.0, tint)),
                 )
                 .child(
                     text(title)
@@ -965,7 +997,7 @@ fn phone_library_row(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .flex_shrink_0()
                 .child(
                     text(trailing_value)
@@ -973,7 +1005,7 @@ fn phone_library_row(
                         .text_size(px(font_size::CAPTION))
                         .text_color(theme::muted_fg),
                 )
-                .child(icon(Icon::ChevronRight, 16.0, colors::MUTED_FOREGROUND)),
+                .child(icon(Icon::ChevronRight, 14.0, colors::MUTED_FOREGROUND)),
         )
 }
 

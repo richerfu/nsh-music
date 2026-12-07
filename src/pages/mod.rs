@@ -95,7 +95,7 @@ pub(crate) fn is_lossless_track(track: &Track) -> bool {
 fn is_settings_route(route: &Route) -> bool {
     matches!(
         route,
-        Route::Settings | Route::SettingsDetail(_) | Route::Plugins
+        Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. } | Route::Plugins
     )
 }
 
@@ -139,6 +139,7 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
                     Route::SettingsDetail(section) => {
                         settings::settings_detail_page(store, form, section)
                     }
+                    Route::PluginDetail { id } => settings::plugin_detail_page(store, form, id),
                     Route::Plugins => settings::settings_page(store, form, true),
                 };
                 match remount_key {
@@ -420,17 +421,18 @@ fn source_switcher_modal(store: AppStore) -> View {
                     .test_id(&format!("source-switcher-item-{source_id}"))
                     .on_press(move || {
                         dismiss_keyboard();
+                        motion::haptic_selection();
                         store.select_source(&source_id_press);
                         store.close_modal();
                     })
                     .w_full()
-                    .min_h(px(56.0))
-                    .px_3p5()
-                    .py_2p5()
+                    .min_h(px(if is_phone { 48.0 } else { 56.0 }))
+                    .px(px(if is_phone { 12.0 } else { 14.0 }))
+                    .py(px(if is_phone { 8.0 } else { 10.0 }))
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2p5()
                     .rounded(px(radius::CARD))
                     .border_1()
                     .border_color(move || {
@@ -493,15 +495,19 @@ fn source_switcher_modal(store: AppStore) -> View {
                                     })),
                             ),
                     )
-                    .child(when(is_active, || {
+                    .child(when(is_active, move || {
                         view()
-                            .size(px(26.0))
+                            .size(px(if is_phone { 22.0 } else { 26.0 }))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(theme::primary)
                             .items_center()
                             .justify_center()
-                            .child(icon(Icon::Check, 14.0, colors::PRIMARY_FOREGROUND))
+                            .child(icon(
+                                Icon::Check,
+                                if is_phone { 12.0 } else { 14.0 },
+                                colors::PRIMARY_FOREGROUND,
+                            ))
                     }))
             },
         )))
@@ -571,7 +577,7 @@ pub(crate) fn grid_columns(store: AppStore, form: DeviceForm) -> u16 {
 
 /// Responsive `MediaCard` grid adapting cleanly across Desktop, Pad, and Phone.
 pub(crate) fn card_grid(store: AppStore, form: DeviceForm, cards: Vec<AnyElement>) -> View {
-    let gap_pt = if form.is_phone() { 12.0 } else { 14.0 };
+    let gap_pt = if form.is_phone() { 10.0 } else { 14.0 };
     view()
         .w_full()
         .grid()
@@ -580,13 +586,13 @@ pub(crate) fn card_grid(store: AppStore, form: DeviceForm, cards: Vec<AnyElement
         .children(cards)
 }
 
-/// Horizontal peeking carousel (`148pt` card width, ~2.3 cards visible) for multi-item
+/// Horizontal peeking carousel (`124pt` card width, ~2.85 cards visible) for multi-item
 /// shelves on Phone, falling back cleanly to [`card_grid`] on Desktop/Pad or small shelves.
 fn phone_carousel_or_grid(store: AppStore, form: DeviceForm, cards: Vec<AnyElement>) -> View {
     if form.is_phone() && cards.len() >= 3 {
-        let mut row = view().flex_row().items_start().gap_3().py_0p5();
+        let mut row = view().flex_row().items_start().gap_2p5().py_0p5();
         for card in cards {
-            row = row.child(view().w(px(148.0)).flex_shrink_0().child(card));
+            row = row.child(view().w(px(124.0)).flex_shrink_0().child(card));
         }
         return view()
             .w_full()
@@ -669,7 +675,7 @@ pub(crate) fn shimmer_detail_hero(form: DeviceForm, circular: bool) -> View {
     let art_size = match form {
         DeviceForm::Desktop => 200.0,
         DeviceForm::Pad { .. } => 176.0,
-        DeviceForm::Phone => 184.0,
+        DeviceForm::Phone => 144.0,
     };
     let art_radius = if circular { radius::PILL } else { radius::XL };
     let art = view()
@@ -749,80 +755,106 @@ pub(crate) fn shimmer_detail_hero(form: DeviceForm, circular: bool) -> View {
 /// deduplicated scroll-edge header reporting (`store.page_scrolled`), and bottom
 /// clearance so desktop/floating player bars never occlude the last row or card.
 pub(crate) fn page_scroll(form: DeviceForm, content: View) -> View {
+    page_scroll_inner(form, content, None)
+}
+
+/// Same as [`page_scroll`], additionally enabling native mobile pull-to-refresh
+/// (ArkUI `Refresh` on HarmonyOS, `UIRefreshControl` on iOS, `SwipeRefreshLayout`
+/// on Android) on touch form factors.
+pub(crate) fn page_scroll_refreshable(
+    form: DeviceForm,
+    content: View,
+    refreshing: impl IntoReactive<bool>,
+    on_refresh: impl Fn() + 'static,
+) -> View {
+    if form.is_desktop() {
+        return page_scroll_inner(form, content, None);
+    }
+    let rx = refreshing.into_reactive();
+    let cb: Rc<dyn Fn()> = Rc::new(on_refresh);
+    page_scroll_inner(form, content, Some((rx, cb)))
+}
+
+type PullRefresh = (Reactive<bool>, Rc<dyn Fn()>);
+
+fn page_scroll_inner(form: DeviceForm, content: View, pull_refresh: Option<PullRefresh>) -> View {
     let store = crate::state::use_store();
-    let pad_x = if form.is_phone() {
-        16.0
-    } else {
-        form.page_padding_x()
-    };
+    let pad_x = form.page_padding_x();
     let pad_top = match form {
         DeviceForm::Desktop => 24.0,
-        DeviceForm::Pad { .. } => 18.0,
-        DeviceForm::Phone => 12.0,
+        DeviceForm::Pad { .. } => 16.0,
+        DeviceForm::Phone => 8.0,
     };
     let pad_bottom = match form {
-        DeviceForm::Desktop => 56.0,
-        DeviceForm::Pad { .. } => 104.0,
-        DeviceForm::Phone => 112.0,
+        DeviceForm::Desktop => 28.0,
+        DeviceForm::Pad { .. } => 24.0,
+        DeviceForm::Phone => 20.0,
     };
 
+    let mut scroller = scroll()
+        .flex_1()
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+        .keyboard_taps(KeyboardTaps::Handled)
+        .on_scroll(move |ev: &ScrollEvent| {
+            let scrolled = ev.offset.y.0 > 18.0;
+            if store.page_scrolled.get_untracked() != scrolled {
+                store.page_scrolled.set(scrolled);
+            }
+        });
+
+    if let Some((refreshing, on_refresh)) = pull_refresh {
+        scroller = scroller
+            .refreshing(move || refreshing.get())
+            .on_refresh(move || {
+                motion::haptic_light();
+                on_refresh();
+            });
+    }
+
     view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
-        scroll()
-            .flex_1()
-            .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-            .keyboard_taps(KeyboardTaps::Handled)
-            .on_scroll(move |ev: &ScrollEvent| {
-                let scrolled = ev.offset.y.0 > 24.0;
-                if store.page_scrolled.get_untracked() != scrolled {
-                    store.page_scrolled.set(scrolled);
-                }
-            })
-            .child(
-                view()
-                    .w_full()
-                    .max_w(px(1360.0))
-                    .self_center()
-                    .pl(move || {
-                        px(pad_x
-                            + if form.is_desktop() {
-                                0.0
+        scroller.child(
+            view()
+                .w_full()
+                .max_w(px(1360.0))
+                .self_center()
+                .pl(move || {
+                    px(pad_x
+                        + if form.is_desktop() {
+                            0.0
+                        } else {
+                            safe_area().left.0
+                        })
+                })
+                .pr(move || {
+                    px(pad_x
+                        + if form.is_desktop() {
+                            0.0
+                        } else {
+                            safe_area().right.0
+                        })
+                })
+                .pt(px(pad_top))
+                .pb(move || {
+                    let kb = keyboard_height().0;
+                    let kb_open = kb > safe_area().bottom.0 + 24.0;
+                    match form {
+                        // All three shells place bottom docks/tab-bars/safe-area spacers
+                        // as in-flow siblings below the scroll viewport, so only crisp
+                        // breathing room is needed here (plus IME height on Pad where the
+                        // shell root does not shrink for the keyboard).
+                        DeviceForm::Desktop | DeviceForm::Phone => px(pad_bottom),
+                        DeviceForm::Pad { .. } => {
+                            if kb_open {
+                                px(pad_bottom + kb)
                             } else {
-                                safe_area().left.0
-                            })
-                    })
-                    .pr(move || {
-                        px(pad_x
-                            + if form.is_desktop() {
-                                0.0
-                            } else {
-                                safe_area().right.0
-                            })
-                    })
-                    .pt(px(pad_top))
-                    .pb(move || {
-                        let kb = keyboard_height().0;
-                        let kb_open = kb > safe_area().bottom.0 + 24.0;
-                        match form {
-                            DeviceForm::Desktop => px(pad_bottom),
-                            DeviceForm::Phone => {
-                                if kb_open {
-                                    px(24.0)
-                                } else {
-                                    px(pad_bottom + safe_area().bottom.0)
-                                }
-                            }
-                            DeviceForm::Pad { .. } => {
-                                if kb_open {
-                                    px(28.0 + kb)
-                                } else {
-                                    px(pad_bottom + safe_area().bottom.0)
-                                }
+                                px(pad_bottom)
                             }
                         }
-                    })
-                    .gap_6()
-                    .child(content),
-            ),
+                    }
+                })
+                .gap(px(if form.is_phone() { 16.0 } else { 24.0 }))
+                .child(content),
+        ),
     )
 }
 
@@ -1203,7 +1235,7 @@ pub(crate) fn build_track_context_menu(
 /// Wraps `trigger` in a right-click / long-press context menu whose items are
 /// evaluated lazily only when the menu actually opens.
 pub(crate) fn lazy_context_menu(
-    trigger: impl IntoElement,
+    trigger: View,
     build_actions: impl Fn() -> Vec<ContextMenuAction> + 'static,
 ) -> impl IntoElement {
     styled_lazy_context_menu(trigger, build_actions)
@@ -1217,11 +1249,13 @@ pub(crate) fn lazy_more_menu_button(
     build_actions: impl Fn() -> Vec<ContextMenuAction> + 'static,
 ) -> impl IntoElement {
     let a11y_rx = a11y_label.into_reactive();
-    let trigger_size = if form.is_touch() { 44.0 } else { 32.0 };
+    let visual_size = if form.is_pad() { 36.0 } else { 32.0 };
+    let slop = ((form.min_touch_target() - visual_size) * 0.5).max(0.0);
     let trigger = view()
         .role(AccessibilityRole::Button)
         .label(move || a11y_rx.get())
-        .size(px(trigger_size))
+        .hit_slop(EdgeInsets::all(px(slop)))
+        .size(px(visual_size))
         .rounded_full()
         .items_center()
         .justify_center()
@@ -1304,37 +1338,43 @@ pub(crate) fn virtual_track_list(
             if let Some(tr) = tracks_play.get(idx)
                 && !tr.unavailable
             {
+                motion::haptic_selection();
                 store.play_list((*tracks_play).clone(), idx);
             }
         });
         let play_leading = Rc::clone(&play_action);
         let play_title = Rc::clone(&play_action);
 
-        let leading_index = view()
-            .test_id("track-row-index")
-            .w(px(28.0))
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .child(
-                when(is_active_playing, move || {
-                    mini_equalizer(store.spectrum, store.is_playing)
-                })
-                .otherwise(move || {
-                    when(is_active, || icon(Icon::Play, 13.0, colors::PRIMARY)).otherwise(
-                        move || {
-                            text(move || format!("{}", at.index() + 1))
-                                .tabular_nums()
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(theme::muted_fg)
-                        },
-                    )
-                }),
-            );
+        let is_phone = form.is_phone();
+        let show_leading_index = !is_phone || !show_cover;
+        let leading_index = show_leading_index.then(|| {
+            view()
+                .test_id("track-row-index")
+                .w(px(if is_phone { 22.0 } else { 28.0 }))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    when(is_active_playing, move || {
+                        mini_equalizer(store.spectrum, store.is_playing)
+                    })
+                    .otherwise(move || {
+                        when(is_active, || icon(Icon::Play, 13.0, colors::PRIMARY)).otherwise(
+                            move || {
+                                text(move || format!("{}", at.index() + 1))
+                                    .tabular_nums()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(theme::muted_fg)
+                            },
+                        )
+                    }),
+                )
+        });
 
         let cover_thumb = show_cover.then(|| {
-            let size_pt = if form.is_desktop() { 40.0 } else { 44.0 };
-            artwork_box(
+            let size_pt = if form.is_desktop() { 40.0 } else { 42.0 };
+            let corner = if is_phone { 8.0 } else { radius::SM };
+            let thumb = artwork_box(
                 move || {
                     tr_memo.with(|t| {
                         t.as_ref()
@@ -1344,8 +1384,34 @@ pub(crate) fn virtual_track_list(
                 },
                 SharedString::from("track-row-cover"),
                 size_pt,
-                radius::SM,
-            )
+                corner,
+            );
+            if is_phone {
+                // On Phone, overlay live equalizer directly on active cover art instead of wasting 28pt on a track index column.
+                view()
+                    .relative()
+                    .size(px(size_pt))
+                    .flex_shrink_0()
+                    .child(thumb)
+                    .child(when(is_active, move || {
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(corner))
+                            .bg(colors::MEDIA_BADGE_BG)
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                when(is_active_playing, move || {
+                                    mini_equalizer(store.spectrum, store.is_playing)
+                                })
+                                .otherwise(|| icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND)),
+                            )
+                    }))
+            } else {
+                thumb
+            }
         });
 
         let leading_btn = button()
@@ -1359,11 +1425,11 @@ pub(crate) fn virtual_track_list(
             .min_h(px(form.min_touch_target()))
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap(px(if is_phone { 8.0 } else { 12.0 }))
             .flex_shrink_0()
             .active(|s| s.opacity(0.75))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-            .child(leading_index)
+            .children(leading_index)
             .children(cover_thumb);
 
         let title_btn = button()
@@ -1390,11 +1456,7 @@ pub(crate) fn virtual_track_list(
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .number_of_lines(1)
-                .text_size(px(if form.is_phone() {
-                    font_size::BODY_MOBILE
-                } else {
-                    font_size::BODY
-                }))
+                .text_size(px(font_size::BODY))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if is_active.get() {
@@ -1586,12 +1648,58 @@ pub(crate) fn virtual_track_list(
             )
         });
 
-        let trailing = view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .child(heart_button(
+        let trailing_like: AnyElement = if is_phone {
+            let scale = animated_value(1.0);
+            let was_liked = stored(untracked(|| is_liked.get()));
+            effect(move || {
+                let now = is_liked.get();
+                if was_liked.replace(now) != now && now {
+                    motion::pulse_pop(&scale);
+                }
+            });
+            button()
+                .selected(is_liked)
+                .accessibility_label(move || Some(store.t("player.like")))
+                .on_press(move || {
+                    motion::haptic_light();
+                    if let Some(tr) = tracks_like.get(at.index()).cloned() {
+                        store.toggle_like(tr);
+                    }
+                })
+                .hit_slop(EdgeInsets::all(px(6.0)))
+                .size(px(32.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(colors::TRANSPARENT)
+                .active(|s| s.bg(theme::press))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .child(
+                    view()
+                        .pointer_events(PointerEvents::None)
+                        .bind_scale(&scale)
+                        .child(crate::ui::icon_reactive(
+                            move || {
+                                if is_liked.get() {
+                                    Icon::HeartFilled
+                                } else {
+                                    Icon::Heart
+                                }
+                            },
+                            16.0,
+                            move || {
+                                if is_liked.get() {
+                                    theme::primary()
+                                } else {
+                                    theme::muted_fg()
+                                }
+                            },
+                        )),
+                )
+                .into_element()
+        } else {
+            heart_button(
                 is_liked,
                 move || store.t("player.like"),
                 move || {
@@ -1599,8 +1707,17 @@ pub(crate) fn virtual_track_list(
                         store.toggle_like(tr);
                     }
                 },
-            ))
-            .children((!form.is_phone()).then(|| {
+            )
+            .into_element()
+        };
+
+        let trailing = view()
+            .flex_row()
+            .items_center()
+            .gap(px(if is_phone { 0.0 } else { 4.0 }))
+            .flex_shrink_0()
+            .child(trailing_like)
+            .children((!is_phone).then(|| {
                 text(move || {
                     tr_memo.with(|t| {
                         t.as_ref()
@@ -1621,11 +1738,11 @@ pub(crate) fn virtual_track_list(
         let row_view = view()
             .w_full()
             .min_h(px(row_h))
-            .px_2p5()
+            .px(px(if is_phone { 6.0 } else { 10.0 }))
             .py_1()
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap(px(if is_phone { 10.0 } else { 12.0 }))
             .rounded(px(radius::CONTROL))
             .bg(move || {
                 if is_active.get() {
@@ -1644,6 +1761,7 @@ pub(crate) fn virtual_track_list(
             .transition_colors()
             .duration(move || motion::transition_ms(120.0))
             .hover(|s| s.bg(theme::hover))
+            .active(|s| s.bg(theme::press))
             .child(leading_btn)
             .child(title_col)
             .children(album_col)
@@ -1665,12 +1783,12 @@ pub(crate) fn virtual_track_list(
     .viewport(ListViewport::Parent)
     .keys(move || keys.clone())
     .estimated_item_size(px(row_h))
-    .row_gap(px(4.0))
+    .row_gap(px(if form.is_phone() { 2.0 } else { 4.0 }))
     .w_full();
 
     view()
         .w_full()
-        .p_2()
+        .p(px(if form.is_phone() { 6.0 } else { 8.0 }))
         .gap_1()
         .rounded(px(radius::CARD))
         .bg(theme::card)
@@ -1685,7 +1803,8 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
     if form.is_phone() {
         return view();
     }
-    let action_btn_w = form.min_touch_target();
+    let like_btn_w = form.min_touch_target();
+    let more_btn_w = if form.is_pad() { 36.0 } else { 32.0 };
     view()
         .w_full()
         .px_2p5()
@@ -1739,7 +1858,7 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
-                .child(view().w(px(action_btn_w)))
+                .child(view().w(px(like_btn_w)))
                 .child(
                     text(move || store.t("track.column.duration"))
                         .test_id("track-header-duration")
@@ -1749,7 +1868,7 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::muted_fg),
                 )
-                .child(view().w(px(action_btn_w))),
+                .child(view().w(px(more_btn_w))),
         )
 }
 
@@ -1795,8 +1914,8 @@ pub(crate) fn detail_hero(
 }
 
 /// Renders the primary Play / Shuffle action row on detail heroes:
-/// - **Phone**: balanced side-by-side equal-width rounded-pill buttons (`44pt` tall)
-///   with leading Play / Shuffle glyphs.
+/// - **Phone**: balanced side-by-side equal-width rounded-pill buttons (`38pt` tall
+///   with `hit_slop` expanding to `44pt` touch area) with leading Play / Shuffle glyphs.
 /// - **Desktop / Pad**: crisp inline primary + ghost buttons.
 pub(crate) fn hero_play_shuffle_buttons(
     store: AppStore,
@@ -1807,15 +1926,19 @@ pub(crate) fn hero_play_shuffle_buttons(
 ) -> View {
     if form.is_phone() {
         let play_pill = button()
-            .on_press(on_play)
+            .on_press(move || {
+                motion::haptic_light();
+                on_play();
+            })
             .disabled(disabled)
+            .hit_slop(theme::hit_slop_y(3.0))
             .flex_1()
-            .h(px(44.0))
-            .px_4()
+            .h(px(38.0))
+            .px_3p5()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap_1p5()
             .rounded_full()
             .bg(theme::primary)
             .transition_all()
@@ -1824,11 +1947,11 @@ pub(crate) fn hero_play_shuffle_buttons(
             .active(|s| s.scale(motion::press_scale))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
             .disabled_style(|s| s.opacity(0.45))
-            .child(icon(Icon::Play, 15.0, colors::PRIMARY_FOREGROUND))
+            .child(icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND))
             .child(
                 text(move || store.t("player.play_all"))
                     .number_of_lines(1)
-                    .text_size(px(font_size::BODY))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::primary_fg),
             );
@@ -1837,19 +1960,23 @@ pub(crate) fn hero_play_shuffle_buttons(
             .w_full()
             .flex_row()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .child(play_pill)
             .children(on_shuffle.map(|shuf| {
                 button()
-                    .on_press(move || shuf())
+                    .on_press(move || {
+                        motion::haptic_light();
+                        shuf();
+                    })
                     .disabled(disabled)
+                    .hit_slop(theme::hit_slop_y(3.0))
                     .flex_1()
-                    .h(px(44.0))
-                    .px_4()
+                    .h(px(38.0))
+                    .px_3p5()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .gap_1p5()
                     .rounded_full()
                     .bg(theme::secondary)
                     .border_1()
@@ -1860,11 +1987,11 @@ pub(crate) fn hero_play_shuffle_buttons(
                     .active(|s| s.scale(motion::press_scale))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                     .disabled_style(|s| s.opacity(0.45))
-                    .child(icon(Icon::Shuffle, 15.0, colors::FOREGROUND))
+                    .child(icon(Icon::Shuffle, 14.0, colors::FOREGROUND))
                     .child(
                         text(move || store.t("player.shuffle_all"))
                             .number_of_lines(1)
-                            .text_size(px(font_size::BODY))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::fg),
                     )
@@ -1902,10 +2029,12 @@ pub(crate) fn detail_hero_custom_subtitle(
     let art_size = match form {
         DeviceForm::Desktop => 200.0,
         DeviceForm::Pad { .. } => 176.0,
-        DeviceForm::Phone => 184.0,
+        DeviceForm::Phone => 144.0,
     };
     let art_radius = if circular_art {
         radius::PILL
+    } else if form.is_phone() {
+        radius::LG
     } else {
         radius::XL
     };
@@ -1950,11 +2079,7 @@ pub(crate) fn detail_hero_custom_subtitle(
                 .role(AccessibilityRole::Header)
                 .number_of_lines(2)
                 .when(is_phone, |t| t.text_center())
-                .text_size(px(if is_phone {
-                    font_size::TITLE_LG
-                } else {
-                    font_size::DISPLAY
-                }))
+                .text_size(px(if is_phone { 19.0 } else { font_size::DISPLAY }))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::fg),
         )
@@ -1972,12 +2097,17 @@ pub(crate) fn detail_hero_custom_subtitle(
         }))
         .children((!description.is_empty()).then(|| {
             text(description)
-                .number_of_lines(3)
+                .number_of_lines(if is_phone { 2 } else { 3 })
                 .when(is_phone, |t| t.text_center())
-                .text_size(px(font_size::SUBTITLE))
+                .text_size(px(if is_phone { 12.5 } else { font_size::SUBTITLE }))
                 .text_color(theme::muted_fg)
         }))
-        .child(view().w_full().pt_2().child(actions));
+        .child(
+            view()
+                .w_full()
+                .pt(px(if is_phone { 4.0 } else { 8.0 }))
+                .child(actions),
+        );
 
     // Phone Level-2 pages already provide native `<` back chrome in `phone_top_header`.
     let back_bar = (!is_phone).then(|| {
@@ -2018,7 +2148,7 @@ pub(crate) fn detail_hero_custom_subtitle(
         view()
             .w_full()
             .items_center()
-            .gap_4()
+            .gap_3()
             .child(art_box)
             .child(info_col)
     } else {
@@ -2034,16 +2164,20 @@ pub(crate) fn detail_hero_custom_subtitle(
     Elevated::elevation(
         view()
             .w_full()
-            .p(px(if is_phone { 16.0 } else { 24.0 }))
-            .gap(px(if is_phone { 14.0 } else { 16.0 }))
-            .rounded(px(radius::XL))
+            .p(px(if is_phone { 14.0 } else { 24.0 }))
+            .gap(px(if is_phone { 10.0 } else { 16.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .overflow_hidden()
             .bg_linear_to_br()
             .gradient_from(theme::artwork_tint(accent))
             .gradient_to(theme::card())
             .border_1()
             .border_color(theme::artwork_wash(accent, 0.25)),
-        Elevation::Card,
+        if is_phone {
+            Elevation::Subtle
+        } else {
+            Elevation::Card
+        },
     )
     .children(back_bar)
     .child(body)
@@ -2059,7 +2193,7 @@ pub(crate) fn render_browse_sections(
 ) -> View {
     let tasks = PagesOwner::capture();
     let is_phone = form.is_phone();
-    let mut container = view().w_full().gap(px(if is_phone { 20.0 } else { 24.0 }));
+    let mut container = view().w_full().gap(px(if is_phone { 16.0 } else { 24.0 }));
 
     for sec in sections {
         let has_any = !sec.playlists.is_empty()
@@ -2092,7 +2226,7 @@ pub(crate) fn render_browse_sections(
         let action_label = action_cb.as_ref().map(|_| store.t("common.see_all"));
         let subtitle = (!sec.subtitle.is_empty()).then(|| SharedString::from(sec.subtitle.clone()));
 
-        let mut sec_view = view().w_full().gap_3();
+        let mut sec_view = view().w_full().gap(px(if is_phone { 8.0 } else { 12.0 }));
         if !sec.title.is_empty() {
             sec_view = sec_view.child(section_header(
                 sec.title.clone(),
@@ -2319,7 +2453,11 @@ pub(crate) fn render_browse_sections(
                 DeviceForm::Pad { .. } => 2u16,
                 DeviceForm::Phone => 1u16,
             };
-            let mut grid = view().w_full().grid().grid_cols(link_cols).gap_3();
+            let mut grid = view()
+                .w_full()
+                .grid()
+                .grid_cols(link_cols)
+                .gap(px(if is_phone { 8.0 } else { 12.0 }));
             for link in &sec.links {
                 let target_page = link.page.clone();
                 let target_title = link.title.clone();
@@ -2327,21 +2465,25 @@ pub(crate) fn render_browse_sections(
                 let accent = ArtworkLoader::accent_for_seed(&seed);
                 grid = grid.child(
                     button()
-                        .on_press(move || match target_page.as_str() {
-                            "radio" => store.navigate(Route::Radio),
-                            "podcasts" => store.navigate(Route::Podcasts),
-                            "local" => store.navigate(Route::Local),
-                            _ => store.navigate(Route::Browse {
-                                page: target_page.clone(),
-                                title: target_title.clone(),
-                            }),
+                        .on_press(move || {
+                            motion::haptic_selection();
+                            match target_page.as_str() {
+                                "radio" => store.navigate(Route::Radio),
+                                "podcasts" => store.navigate(Route::Podcasts),
+                                "local" => store.navigate(Route::Local),
+                                _ => store.navigate(Route::Browse {
+                                    page: target_page.clone(),
+                                    title: target_title.clone(),
+                                }),
+                            }
                         })
                         .w_full()
-                        .min_h(px(76.0))
-                        .p_3p5()
+                        .min_h(px(if is_phone { 52.0 } else { 76.0 }))
+                        .px(px(if is_phone { 12.0 } else { 14.0 }))
+                        .py(px(if is_phone { 8.0 } else { 14.0 }))
                         .flex_row()
                         .items_center()
-                        .gap_3()
+                        .gap(px(if is_phone { 10.0 } else { 12.0 }))
                         .rounded(px(radius::CARD))
                         .bg_linear_to_br()
                         .gradient_from(theme::artwork_tint(accent))
@@ -2357,7 +2499,7 @@ pub(crate) fn render_browse_sections(
                         .child(artwork_box(
                             sized_artwork_url(&link.image_url, ARTWORK_SIZE_THUMB),
                             seed.into(),
-                            48.0,
+                            if is_phone { 36.0 } else { 48.0 },
                             radius::SM,
                         ))
                         .child(
@@ -2368,7 +2510,11 @@ pub(crate) fn render_browse_sections(
                                 .child(
                                     text(link.title.clone())
                                         .number_of_lines(1)
-                                        .text_size(px(font_size::BODY))
+                                        .text_size(px(if is_phone {
+                                            13.5
+                                        } else {
+                                            font_size::BODY
+                                        }))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::fg),
                                 )
@@ -2379,7 +2525,7 @@ pub(crate) fn render_browse_sections(
                                         .text_color(theme::muted_fg)
                                 })),
                         )
-                        .child(icon(Icon::ChevronRight, 16.0, colors::MUTED_FOREGROUND)),
+                        .child(icon(Icon::ChevronRight, 15.0, colors::MUTED_FOREGROUND)),
                 );
             }
             sec_view = sec_view.child(grid);
@@ -2399,45 +2545,62 @@ pub(crate) fn refresh_pill_button(
     loading: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let is_phone = form.is_phone();
     button()
-        .on_press(on_press)
+        .group()
+        .on_press(move || {
+            motion::haptic_light();
+            on_press();
+        })
         .disabled(move || loading.get())
         .min_h(px(form.min_touch_target()))
-        .px_3p5()
-        .py_1p5()
-        .flex_row()
-        .items_center()
         .justify_center()
-        .gap_2()
-        .rounded(px(radius::CONTROL))
-        .bg(theme::secondary)
-        .border_1()
-        .border_color(theme::border)
-        .transition_all()
+        .rounded_full()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
         .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::accent))
         .active(|s| s.scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .disabled_style(|s| s.opacity(0.65))
         .child(
-            when(
-                move || loading.get(),
-                || crate::ui::loading_spinner(14.0, colors::PRIMARY),
-            )
-            .otherwise(|| icon(Icon::Refresh, 14.0, colors::MUTED_FOREGROUND)),
-        )
-        .child(
-            text(move || {
-                if loading.get() {
-                    store.t("common.loading")
+            view()
+                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .px(px(if is_phone { 12.0 } else { 14.0 }))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(if is_phone {
+                    radius::PILL
                 } else {
-                    store.t("common.refresh")
-                }
-            })
-            .number_of_lines(1)
-            .text_size(px(font_size::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::fg),
+                    radius::CONTROL
+                }))
+                .bg(theme::secondary)
+                .border_1()
+                .border_color(theme::border)
+                .transition_colors()
+                .duration(move || motion::transition_ms(140.0))
+                .group_hover(|s| s.bg(theme::accent))
+                .child(
+                    when(
+                        move || loading.get(),
+                        || crate::ui::loading_spinner(13.5, colors::PRIMARY),
+                    )
+                    .otherwise(|| icon(Icon::Refresh, 13.5, colors::MUTED_FOREGROUND)),
+                )
+                .child(
+                    text(move || {
+                        if loading.get() {
+                            store.t("common.loading")
+                        } else {
+                            store.t("common.refresh")
+                        }
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::fg),
+                ),
         )
 }
 

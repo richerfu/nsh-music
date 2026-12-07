@@ -93,9 +93,10 @@ pub fn stage_style_menu_button(store: AppStore, form: DeviceForm) -> impl IntoEl
         }
         actions.push(sparks_act);
 
-        let trigger = button()
+        let trigger = view()
             .test_id("stage-style-menu-btn")
-            .accessibility_label(move || Some(store.t("now_playing.stage_style")))
+            .role(AccessibilityRole::Button)
+            .label(move || store.t("now_playing.stage_style"))
             .min_h(px(min_h))
             .pl_3p5()
             .pr_2p5()

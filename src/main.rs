@@ -77,17 +77,42 @@ const APP_URL_SCHEMES: &[&str] = &["nsh-music", "mygo-music"];
     target_os = "macos",
     target_os = "windows"
 ))]
+fn resolve_initial_window_size() -> (i32, i32) {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--phone") {
+        return (393, 852);
+    }
+    if args.iter().any(|a| a == "--pad") {
+        return (768, 1024);
+    }
+    if let Ok(raw) = std::env::var("NSH_MUSIC_WINDOW_SIZE")
+        && let Some((w, h)) = raw.split_once('x').or_else(|| raw.split_once('X'))
+        && let (Ok(w), Ok(h)) = (w.trim().parse::<i32>(), h.trim().parse::<i32>())
+        && w >= 320
+        && h >= 480
+    {
+        return (w, h);
+    }
+    (1280, 820)
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "windows"
+))]
 fn main() -> impl std::process::Termination {
     env_logger::init();
     platform::set_ui_sets(vec![nsh_base::registry(), nsh_app_music::registry()]);
     let app_id = "com.richerfu.nshmusic";
+    let window_size = resolve_initial_window_size();
 
     #[cfg(target_os = "macos")]
     let options = platform::AppOptions {
         title: "NSH Music".to_owned(),
         app_id: app_id.to_owned(),
         icon: resolve_app_icon_path(),
-        size: (1280, 820),
+        size: window_size,
         keep_alive_on_close: true,
         ..Default::default()
     };
@@ -97,7 +122,7 @@ fn main() -> impl std::process::Termination {
         title: "NSH Music".to_owned(),
         app_id: app_id.to_owned(),
         icon: resolve_app_icon_path(),
-        size: (1280, 820),
+        size: (window_size.0 as u32, window_size.1 as u32),
         schemes: APP_URL_SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
         single_instance: true,
         ..Default::default()
@@ -107,7 +132,7 @@ fn main() -> impl std::process::Termination {
     let options = platform::AppOptions {
         title: "NSH Music".to_owned(),
         app_id: app_id.to_owned(),
-        size: (1280, 820),
+        size: (window_size.0 as u32, window_size.1 as u32),
         schemes: APP_URL_SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
         single_instance: true,
         ..Default::default()
