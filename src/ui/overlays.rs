@@ -394,6 +394,9 @@ pub const MAIN_WINDOW_ID: &str = "main";
 pub const SETTINGS_WINDOW_ID: &str = "settings";
 
 thread_local! {
+    // Already uses `const { ... }`; allow avoids a clippy false positive on targets
+    // without native `target_thread_local` (such as `aarch64-unknown-linux-ohos`).
+    #[allow(clippy::missing_const_for_thread_local)]
     static ACTIVE_WINDOW_SCOPE: RefCell<Option<SharedString>> = const { RefCell::new(None) };
 }
 

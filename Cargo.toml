@@ -15,23 +15,23 @@ edition = "2024"
 license = "AGPL-3.0"
 
 [workspace.dependencies]
-nsh-core = { version = "0.7" }
-nsh-base = { version = "0.7", default-features = false }
-nsh-engine = { version = "0.7", default-features = false }
-nsh-testing = { version = "0.7", default-features = false }
-nsh-platform-macos = { version = "0.7", default-features = false, features = ["shader", "svg"] }
-nsh-platform-linux = { version = "0.7", default-features = false, features = [
+nsh-core = { version = "0.8" }
+nsh-base = { version = "0.8", default-features = false }
+nsh-engine = { version = "0.8", default-features = false }
+nsh-testing = { version = "0.8", default-features = false }
+nsh-platform-macos = { version = "0.8", default-features = false, features = ["shader", "svg"] }
+nsh-platform-linux = { version = "0.8", default-features = false, features = [
   "shader",
   "svg",
   "net",
   "sound",
 ] }
-nsh-platform-windows = { version = "0.7", default-features = false, features = [
+nsh-platform-windows = { version = "0.8", default-features = false, features = [
   "shader",
   "svg",
   "net",
 ] }
-nsh-platform-harmonyos = { version = "0.7", default-features = false }
+nsh-platform-harmonyos = { version = "0.8", default-features = false }
 
 nsh-music-platforms = { path = "platforms" }
 nsh-music-core = { path = "crates/nsh-music-core" }
@@ -153,6 +153,7 @@ nsh-testing = { workspace = true, features = ["live"] }
 
 [package.metadata.nsh.harmonyos]
 querySchemes = ["https", "http"]
+backgroundModes = ["audioPlayback"]
 
 [[package.metadata.nsh.harmonyos.permissions]]
 name = "ohos.permission.INTERNET"
