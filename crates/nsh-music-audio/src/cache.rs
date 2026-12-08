@@ -2483,22 +2483,34 @@ mod tests {
 
         // 2. Streaming a new track after external deletion must transparently recreate
         //    `cache_dir` instead of failing with `I/O error: No such file or directory`.
-        let payload = b"RECOVERED-AFTER-EXTERNAL-CACHE-WIPE-PAYLOAD".repeat(16);
+        //    Hold the second half of the HTTP body behind a oneshot gate so we also
+        //    deterministically test concurrent `cache.clear()` while `.part` is in-flight.
+        let half1 = b"RECOVERED-PART-ONE-".repeat(16);
+        let half2 = b"RECOVERED-PART-TWO-".repeat(16);
+        let mut payload = half1.clone();
+        payload.extend_from_slice(&half2);
         let logical_key =
             cache_key_for_track("demo-source", "recovered-track-1", Quality::High).expect("key");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let srv_payload = payload.clone();
+        let (first_half_sent_tx, first_half_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_second_tx, release_second_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_half1 = half1.clone();
+        let srv_half2 = half2.clone();
+        let total_len = payload.len();
         let srv = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut buf = [0u8; 1024];
             let _ = socket.read(&mut buf).await;
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                srv_payload.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
             );
             socket.write_all(hdr.as_bytes()).await.expect("hdr");
-            socket.write_all(&srv_payload).await.expect("body");
+            socket.write_all(&srv_half1).await.expect("half1");
+            socket.flush().await.expect("flush half1");
+            let _ = first_half_sent_tx.send(());
+            let _ = release_second_rx.await;
+            socket.write_all(&srv_half2).await.expect("half2");
             let _ = socket.shutdown().await;
         });
 
@@ -2506,8 +2518,11 @@ mod tests {
         let mut stream = cache
             .open_progressive_with_key(&url, Vec::new(), Some(&logical_key), None)
             .expect("open_progressive must recover when cache_dir was deleted externally");
-        // Calling in-app clear() while a stream is actively reading must not break it.
+        // Wait until first half is in flight, then run in-app clear() deterministically
+        // BEFORE EOF; active `.part` must be preserved so streaming and promotion succeed.
+        let _ = first_half_sent_rx.await;
         cache.clear().expect("concurrent clear while streaming");
+        let _ = release_second_tx.send(());
         let mut out = Vec::new();
         stream.read_to_end(&mut out).expect("read stream");
         assert_eq!(out, payload);
