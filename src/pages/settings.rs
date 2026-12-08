@@ -1214,9 +1214,22 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
     ))
 }
 
+fn format_prefetch_count_label(store: AppStore, count: u32) -> SharedString {
+    match count {
+        0 => store.t("settings.prefetch_count.off"),
+        1 => store.t("settings.prefetch_count.one"),
+        n => {
+            let s = n.to_string();
+            store.t_fmt("settings.prefetch_count.tracks", &[("count", &s)])
+        }
+    }
+}
+
 fn build_playback_section(store: AppStore, form: DeviceForm, query: &str) -> Option<View> {
     let sec_title = store.t("settings.section.playback");
     let quality_lbl = store.t("settings.quality");
+    let prefetch_lbl = store.t("settings.prefetch_count");
+    let prefetch_desc = store.t("settings.prefetch_count.desc");
     let rg_lbl = store.t("settings.replay_gain");
     let rg_desc = store.t("settings.replay_gain.desc");
     let cf_lbl = store.t("settings.crossfade");
@@ -1239,6 +1252,24 @@ fn build_playback_section(store: AppStore, form: DeviceForm, query: &str) -> Opt
                 "无损",
             ],
         );
+    let show_prefetch = section_hit
+        || matches_filter(
+            query,
+            &[
+                &prefetch_lbl,
+                &prefetch_desc,
+                "preload",
+                "prefetch",
+                "queue",
+                "playlist",
+                "cache",
+                "预加载",
+                "预缓存",
+                "播放列表",
+                "队列",
+                "缓存",
+            ],
+        );
     let show_rg = section_hit
         || matches_filter(
             query,
@@ -1259,7 +1290,14 @@ fn build_playback_section(store: AppStore, form: DeviceForm, query: &str) -> Opt
     let show_engine =
         section_hit || matches_filter(query, &["engine", "symphonia", "ffmpeg", "decoder", "解码"]);
 
-    if !show_quality && !show_rg && !show_cf && !show_hot && !show_sparks && !show_engine {
+    if !show_quality
+        && !show_prefetch
+        && !show_rg
+        && !show_cf
+        && !show_hot
+        && !show_sparks
+        && !show_engine
+    {
         return None;
     }
 
@@ -1288,6 +1326,44 @@ fn build_playback_section(store: AppStore, form: DeviceForm, query: &str) -> Opt
                     move |val| {
                         if let Some(v) = val {
                             store.set_quality(Quality::from_str_lossy(&v));
+                        }
+                    },
+                )),
+        ));
+    }
+
+    if show_prefetch {
+        let mut presets = vec![0u32, 1, 2, 3, 5, 10, 20];
+        let current = store
+            .settings
+            .with_untracked(|s| s.clamped_prefetch_count());
+        if !presets.contains(&current) {
+            presets.push(current);
+            presets.sort_unstable();
+        }
+        let prefetch_items: Vec<SelectItem> = presets
+            .into_iter()
+            .map(|n| SelectItem::new(n.to_string(), format_prefetch_count_label(store, n)))
+            .collect();
+        body = body.child(setting_row(
+            move || store.t("settings.prefetch_count"),
+            Some(store.t("settings.prefetch_count.desc")),
+            view()
+                .test_id("settings-prefetch-count-select")
+                .w(px(if form.is_phone() { 180.0 } else { 220.0 }))
+                .child(styled_select(
+                    prefetch_items,
+                    move || {
+                        let n = store.settings.with(|s| s.clamped_prefetch_count());
+                        Some(SharedString::from(n.to_string()))
+                    },
+                    move || store.t("settings.prefetch_count"),
+                    move || store.t("settings.prefetch_count"),
+                    move |val| {
+                        if let Some(v) = val
+                            && let Ok(n) = v.parse::<u32>()
+                        {
+                            store.set_prefetch_count(n);
                         }
                     },
                 )),

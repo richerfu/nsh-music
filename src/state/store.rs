@@ -871,11 +871,14 @@ impl AppStore {
         plugin_mgr.set_plugin_proxies(&settings.plugin_proxies);
         let _ = plugin_mgr.load_all();
 
+        let prefetch_count = settings.clamped_prefetch_count() as usize;
         let mut audio_cfg = AudioEngineConfig {
             initial_volume: session.volume,
             replay_gain_enabled: settings.replay_gain,
             crossfade_ms: settings.clamped_crossfade_ms(),
             quality: settings.audio_quality,
+            prefetch_next: prefetch_count > 0,
+            prefetch_count,
             ..AudioEngineConfig::default()
         };
         if use_sandbox {
@@ -4187,6 +4190,15 @@ impl AppStore {
         self.persist_settings();
     }
 
+    pub fn set_prefetch_count(&self, count: u32) {
+        let clamped = count.min(nsh_music_core::MAX_PREFETCH_COUNT);
+        self.audio.with(|a| a.set_prefetch_count(clamped as usize));
+        self.settings.update(|s| {
+            s.prefetch_count = clamped;
+        });
+        self.persist_settings();
+    }
+
     pub fn set_cache_max_mb(&self, mb: u64) {
         let clamped = mb.clamp(128, 4096);
         let _ = self
@@ -6896,7 +6908,12 @@ impl AppStore {
                 .expect("init isolated plugin manager"),
         );
         plugin_mgr.set_mobile_virtual_compat(settings.mobile_virtual_compat);
-        let mut audio_cfg = AudioEngineConfig::default();
+        let prefetch_count = settings.clamped_prefetch_count() as usize;
+        let mut audio_cfg = AudioEngineConfig {
+            prefetch_next: prefetch_count > 0,
+            prefetch_count,
+            ..AudioEngineConfig::default()
+        };
         audio_cfg.cache.cache_dir = sandbox.audio_cache_dir.clone();
         let audio =
             AudioEngine::with_output(audio_cfg, Box::new(nsh_music_audio::NullOutput::new()))
