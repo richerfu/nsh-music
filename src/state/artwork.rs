@@ -424,9 +424,22 @@ fn resolve_local_uri(uri: &str) -> Option<PathBuf> {
     if uri.is_empty() || uri.starts_with("http://") || uri.starts_with("https://") {
         return None;
     }
-    let path_str = uri.strip_prefix("file://").unwrap_or(uri);
-    let path = PathBuf::from(path_str);
-    if path.is_file() { Some(path) } else { None }
+    if let Some(rest) = uri.strip_prefix("file://") {
+        if let Ok(parsed) = url::Url::parse(uri)
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return path.is_file().then_some(path);
+        }
+        // Fallback for Windows `file:///C:/...` URIs (strip leading `/` before drive letter).
+        let normalized = rest
+            .strip_prefix('/')
+            .filter(|tail| tail.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(rest);
+        let path = PathBuf::from(normalized);
+        return path.is_file().then_some(path);
+    }
+    let path = PathBuf::from(uri);
+    path.is_file().then_some(path)
 }
 
 fn path_to_file_uri(path: &Path) -> String {
