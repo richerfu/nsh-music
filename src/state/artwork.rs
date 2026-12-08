@@ -140,13 +140,44 @@ impl ArtworkLoader {
         &self.cache_dir
     }
 
+    fn ensure_cache_dir(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.cache_dir)
+    }
+
+    /// Returns a live in-memory cached entry, evicting it if an external cleaner
+    /// removed the backing file from disk while the app was running.
+    fn lookup_mem_valid(&self, key: &str) -> Option<ResolvedArtwork> {
+        let hit = self.mem.read().ok()?.get(key).cloned()?;
+        let uri = hit.uri.as_str();
+        let is_remote = uri.starts_with("http://") || uri.starts_with("https://");
+        if !is_remote && resolve_local_uri(uri).is_none() {
+            if let Ok(mut guard) = self.mem.write() {
+                guard.remove(key);
+            }
+            return None;
+        }
+        Some(hit)
+    }
+
+    /// Prunes in-memory entries whose local cache files were removed externally.
+    pub fn prune_missing(&self) {
+        if let Ok(mut guard) = self.mem.write() {
+            guard.retain(|_, v| {
+                let uri = v.uri.as_str();
+                uri.starts_with("http://")
+                    || uri.starts_with("https://")
+                    || resolve_local_uri(uri).is_some()
+            });
+        }
+    }
+
     /// Synchronous cache lookup checking in-memory cache first, then disk
     /// cover + persisted `.accent` sidecar (without decoding image pixels on
     /// the UI thread), populating the in-memory cache on disk hit.
     pub fn cached(&self, raw_url: &str, size_px: u32) -> Option<ResolvedArtwork> {
         let expanded = Self::resolve_template(raw_url.trim(), size_px);
         let key = cache_key(&expanded, size_px);
-        if let Some(hit) = self.mem.read().ok().and_then(|m| m.get(&key).cloned()) {
+        if let Some(hit) = self.lookup_mem_valid(&key) {
             return Some(hit);
         }
         if expanded.is_empty() {
@@ -184,6 +215,7 @@ impl ArtworkLoader {
                 }
             }
         }
+        let _ = self.ensure_cache_dir();
     }
 
     /// Resolves artwork asynchronously (safe to run inside `tokio` / `background`).
@@ -214,7 +246,7 @@ impl ArtworkLoader {
         let expanded = Self::resolve_template(raw_url.trim(), size_px);
         let cache_id = cache_key(if expanded.is_empty() { seed } else { &expanded }, size_px);
 
-        if let Some(hit) = self.mem.read().ok().and_then(|m| m.get(&cache_id).cloned()) {
+        if let Some(hit) = self.lookup_mem_valid(&cache_id) {
             return hit;
         }
 
@@ -275,7 +307,8 @@ impl ArtworkLoader {
     pub fn generate_fallback(&self, key: &str, seed: &str) -> ResolvedArtwork {
         let (hsla_a, _) = theme::fallback_cover_gradient(seed);
         let path = self.cache_dir.join(format!("fallback-{key}.svg"));
-        if !path.exists() {
+        if !path.is_file() {
+            let _ = self.ensure_cache_dir();
             let svg = theme::fallback_cover_svg(seed);
             let _ = std::fs::write(&path, svg.as_bytes());
         }
@@ -315,8 +348,12 @@ impl ArtworkLoader {
         let ext = guess_extension(&content_type, &bytes);
         let dest = self.cache_dir.join(format!("{cache_id}.{ext}"));
         let tmp = self.cache_dir.join(format!("{cache_id}.{ext}.part"));
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &dest);
+        self.ensure_cache_dir().map_err(|e| e.to_string())?;
+        if let Err(err) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &dest)) {
+            let _ = std::fs::remove_file(&tmp);
+            if !dest.is_file() {
+                return Err(err.to_string());
+            }
         }
 
         let accent = extract_accent_from_bytes(&bytes, url);
@@ -341,6 +378,7 @@ impl ArtworkLoader {
         let Ok(bytes) = serde_json::to_vec(&CachedAccent::from(accent)) else {
             return;
         };
+        let _ = self.ensure_cache_dir();
         let dest = self.accent_sidecar_path(cache_id);
         let tmp = self.cache_dir.join(format!("{cache_id}.accent.part"));
         if std::fs::write(&tmp, &bytes).is_ok() {
@@ -386,9 +424,22 @@ fn resolve_local_uri(uri: &str) -> Option<PathBuf> {
     if uri.is_empty() || uri.starts_with("http://") || uri.starts_with("https://") {
         return None;
     }
-    let path_str = uri.strip_prefix("file://").unwrap_or(uri);
-    let path = PathBuf::from(path_str);
-    if path.is_file() { Some(path) } else { None }
+    if let Some(rest) = uri.strip_prefix("file://") {
+        if let Ok(parsed) = url::Url::parse(uri)
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return path.is_file().then_some(path);
+        }
+        // Fallback for Windows `file:///C:/...` URIs (strip leading `/` before drive letter).
+        let normalized = rest
+            .strip_prefix('/')
+            .filter(|tail| tail.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(rest);
+        let path = PathBuf::from(normalized);
+        return path.is_file().then_some(path);
+    }
+    let path = PathBuf::from(uri);
+    path.is_file().then_some(path)
 }
 
 fn path_to_file_uri(path: &Path) -> String {
@@ -695,5 +746,48 @@ mod tests {
             super::ArtworkLoader::resolve_template(literal, 600),
             "https://cdn.example.com/600/600x600.webp"
         );
+    }
+
+    #[test]
+    fn external_cache_dir_deletion_invalidates_mem_and_recreates_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-music-artwork-external-wipe-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let url = "https://cdn.example.com/album/{size}/wipe.png";
+        let expanded = super::ArtworkLoader::resolve_template(url, 400);
+        let key = super::cache_key(&expanded, 400);
+        let png = encode_solid_png(220, 60, 90);
+        let accent = extract_accent_from_bytes(&png, &expanded);
+
+        let loader = super::ArtworkLoader::new(dir.clone());
+        std::fs::write(dir.join(format!("{key}.png")), &png).expect("write png");
+        loader.write_accent_sidecar(&key, accent);
+
+        // Populate in-memory cache from disk.
+        assert!(loader.cached(url, 400).is_some());
+
+        // Simulate an external cleaner deleting the entire artwork cache directory.
+        std::fs::remove_dir_all(&dir).expect("externally delete artwork cache dir");
+        assert!(!dir.exists());
+
+        // cached() must detect the missing file, evict the dead mem entry, and return None.
+        assert!(
+            loader.cached(url, 400).is_none(),
+            "cached() must not return dead file:// URIs after external cache cleanup"
+        );
+
+        // Generating fallback artwork & writing accent sidecars must recreate cache_dir cleanly.
+        let fb = loader.generate_fallback("seed-key", "seed-title");
+        let fb_path = super::resolve_local_uri(fb.uri.as_str())
+            .expect("fallback SVG must exist on disk after recreating cache_dir");
+        assert!(fb_path.is_file());
+
+        loader.write_accent_sidecar("seed-key", accent);
+        assert!(loader.read_accent_sidecar("seed-key").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

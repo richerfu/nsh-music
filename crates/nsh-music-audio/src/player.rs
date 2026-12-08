@@ -187,6 +187,7 @@ enum EngineCommand {
     },
     SetStreamResolver(Option<StreamResolver>),
     SetRadioRefill(Option<RadioRefillCallback>),
+    AbortPrefetch,
     OutputEvent(AudioOutputEvent),
     Shutdown,
 }
@@ -579,8 +580,16 @@ impl AudioEngine {
         self.inner.cache.total_bytes()
     }
 
-    /// Removes all cached audio files from disk and clears in-memory resolved stream entries.
+    /// Reconciles cached audio entries against disk (pruning files deleted by
+    /// external cache cleaners) and returns the accurate remaining byte count.
+    pub fn reconcile_cache_used_bytes(&self) -> u64 {
+        self.inner.cache.reconcile_disk()
+    }
+
+    /// Removes all cached audio files from disk, aborts any in-flight next-track
+    /// prefetch, and clears in-memory resolved stream entries.
     pub fn clear_cache(&self) -> AudioResult<()> {
+        let _ = self.inner.cmd_tx.send(EngineCommand::AbortPrefetch);
         clear_resolved_stream_cache(&self.inner.resolved_stream_cache);
         self.inner.cache.clear()
     }
@@ -1293,6 +1302,10 @@ impl EngineActor {
             EngineCommand::SetRadioRefill(cb) => {
                 self.radio_refill = cb;
             }
+            EngineCommand::AbortPrefetch => {
+                self.abort_active_prefetch();
+                self.last_prefetched_id = None;
+            }
             EngineCommand::OutputEvent(ev) => match ev {
                 AudioOutputEvent::DeviceDisconnected => {
                     self.paused_by_interrupt = false;
@@ -1559,11 +1572,14 @@ impl EngineActor {
                 }
                 Err(err) => {
                     log::warn!(
-                        "cached audio file {:?} failed to open for '{}' ({}): {err}; falling back to resolver",
+                        "cached audio file {:?} failed to open for '{}' ({}): {err}; evicting stale cache entry and falling back to resolver",
                         cached_path,
                         track.name,
                         track.id
                     );
+                    if let Some(ref lk) = logical_key {
+                        self.cache.evict_key(lk);
+                    }
                 }
             }
             if self.is_epoch_stale(load_epoch) {

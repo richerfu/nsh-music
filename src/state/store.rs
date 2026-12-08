@@ -4200,20 +4200,24 @@ impl AppStore {
     }
 
     pub fn refresh_cache_stats(&self) {
-        let audio_bytes = self.audio.with(|a| a.cache_used_bytes());
-        self.last_audio_cache_bytes.replace(audio_bytes);
-        let art_dir = self.artwork.with(|a| a.cache_dir().to_path_buf());
+        let audio_cache = self.audio.with(|a| a.cache().clone());
+        let artwork = self.artwork.get();
+        let art_dir = artwork.cache_dir().to_path_buf();
         let lyrics_dir = self.lyrics_cache_dir.get();
         let catalog_dir = self.catalog_cache_dir.get();
         let store = *self;
         self.spawn_app(async move {
-            let extra_bytes = blocking(move || {
-                dir_file_bytes(&art_dir)
+            let (audio_bytes, extra_bytes) = blocking(move || {
+                let audio_bytes = audio_cache.reconcile_disk();
+                artwork.prune_missing();
+                let extra = dir_file_bytes(&art_dir)
                     .saturating_add(dir_file_bytes(&lyrics_dir))
-                    .saturating_add(dir_file_bytes(&catalog_dir))
+                    .saturating_add(dir_file_bytes(&catalog_dir));
+                (audio_bytes, extra)
             })
             .await
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+            store.last_audio_cache_bytes.replace(audio_bytes);
             store
                 .cache_used_bytes
                 .set(audio_bytes.saturating_add(extra_bytes));
@@ -4346,30 +4350,49 @@ impl AppStore {
         self.spawn_app(async move {
             // Fast path: if this track is already in the logical track-keyed audio disk cache,
             // open SaveDialog immediately and copy the cached file with zero network wait.
+            // If an external cleaner removed the cached file while the dialog was open, fall
+            // through seamlessly to downloading from the remote stream into the chosen path.
+            let mut chosen_dest: Option<PathBuf> = None;
             let cached_track = store
                 .audio
                 .with(|a| a.cache().get_cached_track(&source_id, &track.id, quality))
                 .filter(|(p, _)| p.is_file());
             if let Some((cached_path, meta)) = cached_track {
                 let ext = infer_audio_ext(&meta.media_type, &cached_path.to_string_lossy());
-                let dialog = build_download_save_dialog(&track, &ext, title_label, btn_label);
+                let dialog = build_download_save_dialog(
+                    &track,
+                    &ext,
+                    title_label.clone(),
+                    btn_label.clone(),
+                );
                 let Ok(Some(dest)) = pick_save_path(dialog).await else {
                     return;
                 };
-                store.toasts.info(downloading_msg);
+                store.toasts.info(downloading_msg.clone());
+                let cached_path_check = cached_path.clone();
+                let dest_copy = dest.clone();
                 let write_res =
-                    blocking(move || copy_file_atomic(&cached_path, &dest).map(|()| dest)).await;
+                    blocking(move || copy_file_atomic(&cached_path_check, &dest_copy)).await;
                 match write_res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(())) => {
                         store
                             .toasts
                             .success(store.t_fmt("track.downloaded", &[("name", &track.name)]));
+                        return;
+                    }
+                    _ if !cached_path.is_file() => {
+                        if let Some(lk) =
+                            nsh_music_audio::cache_key_for_track(&source_id, &track.id, quality)
+                        {
+                            store.audio.with(|a| a.cache().evict_key(&lk));
+                        }
+                        chosen_dest = Some(dest);
                     }
                     _ => {
                         store.toasts.error(store.t("track.download_failed"));
+                        return;
                     }
                 }
-                return;
             }
 
             let track_id = track.id.clone();
@@ -4385,14 +4408,17 @@ impl AppStore {
                 store.toasts.error(store.t("track.download_failed"));
                 return;
             }
-            let ext = infer_audio_ext(&stream.media_type, &stream.url);
-            let dialog = build_download_save_dialog(&track, &ext, title_label, btn_label);
-
-            let Ok(Some(dest)) = pick_save_path(dialog).await else {
-                return;
+            let dest = if let Some(existing_dest) = chosen_dest {
+                existing_dest
+            } else {
+                let ext = infer_audio_ext(&stream.media_type, &stream.url);
+                let dialog = build_download_save_dialog(&track, &ext, title_label, btn_label);
+                let Ok(Some(dest)) = pick_save_path(dialog).await else {
+                    return;
+                };
+                store.toasts.info(downloading_msg);
+                dest
             };
-
-            store.toasts.info(downloading_msg);
             let src_dl = store.source_by_id(&source_id);
             let stream_proxy = stream.proxy.clone().unwrap_or_else(|| {
                 store
@@ -6531,8 +6557,11 @@ fn download_stream_to_target(
     {
         let ext = infer_audio_ext(&stream.media_type, url);
         let dest = resolve_download_dest(&dest_mode, track, &ext)?;
-        copy_file_atomic(cached, &dest)?;
-        return Ok(dest);
+        match copy_file_atomic(cached, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(_) if !cached.is_file() => {}
+            Err(err) => return Err(err),
+        }
     }
     if let Some(local_path) = url.strip_prefix("file://") {
         let local_p = url::Url::parse(url)
@@ -6689,7 +6718,7 @@ fn download_track_to_sandbox_blocking(
     lyrics_dir: &Path,
     cached_lrc: Option<String>,
 ) -> Result<PathBuf, String> {
-    let dest = if let Some((cached_path, meta)) = audio_cache
+    let cached_dest = if let Some((cached_path, meta)) = audio_cache
         .get_cached_track(source_id, &track.id, quality)
         .filter(|(p, _)| p.is_file())
     {
@@ -6699,7 +6728,23 @@ fn download_track_to_sandbox_blocking(
             track,
             &ext,
         )?;
-        copy_file_atomic(&cached_path, &dest)?;
+        match copy_file_atomic(&cached_path, &dest) {
+            Ok(()) => Some(dest),
+            Err(_) if !cached_path.is_file() => {
+                if let Some(lk) =
+                    nsh_music_audio::cache_key_for_track(source_id, &track.id, quality)
+                {
+                    audio_cache.evict_key(&lk);
+                }
+                None
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    let dest = if let Some(dest) = cached_dest {
         dest
     } else {
         let stream = src.stream(&track.id, quality).map_err(|e| e.to_string())?;
