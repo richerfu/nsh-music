@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -415,7 +415,9 @@ struct AudioCacheInner {
     client: Client,
     loopback_client: Client,
     access_seq: AtomicU64,
+    part_seq: AtomicU64,
     entries: Mutex<HashMap<String, CacheEntry>>,
+    active_parts: Mutex<HashSet<PathBuf>>,
 }
 
 /// Thread-safe, clonable progressive HTTP audio cache with LRU byte eviction.
@@ -451,7 +453,9 @@ impl AudioCache {
                 client,
                 loopback_client,
                 access_seq: AtomicU64::new(1),
+                part_seq: AtomicU64::new(1),
                 entries: Mutex::new(HashMap::new()),
+                active_parts: Mutex::new(HashSet::new()),
             }),
         };
         cache.scan_existing()?;
@@ -524,22 +528,155 @@ impl AudioCache {
 
     pub fn contains(&self, url: &str) -> bool {
         let key = cache_key_for_url(url);
+        let Ok(mut guard) = self.inner.entries.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.get(&key) else {
+            return false;
+        };
+        if !entry.path.is_file() {
+            let meta_path = self.meta_path_for_key(&key);
+            guard.remove(&key);
+            let _ = fs::remove_file(meta_path);
+            return false;
+        }
+        true
+    }
+
+    /// Removes a specific cache entry from memory and deletes its sidecar metadata,
+    /// e.g. when a cached file was externally deleted or corrupted.
+    pub fn evict_key(&self, key: &str) {
+        if let Ok(mut guard) = self.inner.entries.lock() {
+            guard.remove(key);
+        }
+        let _ = fs::remove_file(self.meta_path_for_key(key));
+    }
+
+    /// Reconciles the in-memory index against files actually present on disk,
+    /// pruning entries removed by external cache cleaners and returning the
+    /// accurate remaining disk byte total.
+    pub fn reconcile_disk(&self) -> u64 {
+        let Ok(mut guard) = self.inner.entries.lock() else {
+            return 0;
+        };
+        let missing_keys: Vec<String> = guard
+            .iter()
+            .filter_map(|(key, entry)| (!entry.path.is_file()).then_some(key.clone()))
+            .collect();
+        for key in missing_keys {
+            guard.remove(&key);
+            let _ = fs::remove_file(self.meta_path_for_key(&key));
+        }
+        guard.values().map(|v| v.size).sum()
+    }
+
+    /// Ensures the configured cache directory exists (recreating it transparently
+    /// if an external tool or OS cache cleaner removed it at runtime).
+    fn ensure_cache_dir(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.inner.cache_dir)
+    }
+
+    fn register_active_part(&self, path: &Path) {
+        if let Ok(mut guard) = self.inner.active_parts.lock() {
+            guard.insert(path.to_path_buf());
+        }
+    }
+
+    fn unregister_active_part(&self, path: &Path) {
+        if let Ok(mut guard) = self.inner.active_parts.lock() {
+            guard.remove(path);
+        }
+    }
+
+    fn is_active_part(&self, path: &Path) -> bool {
         self.inner
-            .entries
+            .active_parts
             .lock()
-            .map(|e| {
-                e.get(&key)
-                    .map(|entry| entry.path.exists())
-                    .unwrap_or(false)
-            })
+            .map(|g| g.contains(path))
             .unwrap_or(false)
+    }
+
+    /// Opens a `(writer, reader)` file-handle pair for a progressive download `.part`
+    /// file, recreating `cache_dir` if an external cleaner deleted it and retrying once
+    /// if a concurrent external cleanup removed the file between create and open.
+    ///
+    /// Returns `(part_path, writer, reader, in_cache_dir)`. If the primary `cache_dir`
+    /// cannot be recreated at all, falls back to the OS temp directory (`in_cache_dir = false`)
+    /// so playback still succeeds without surfacing an I/O error.
+    fn open_part_file_pair(&self, key: &str) -> io::Result<(PathBuf, File, File, bool)> {
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..2 {
+            if let Err(err) = self.ensure_cache_dir() {
+                last_err = Some(err);
+                break;
+            }
+            let part_path = self.part_path_for_key(key);
+            self.register_active_part(&part_path);
+            let writer = match OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&part_path)
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    self.unregister_active_part(&part_path);
+                    let retryable = err.kind() == io::ErrorKind::NotFound;
+                    last_err = Some(err);
+                    if retryable {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            match File::open(&part_path) {
+                Ok(reader) => return Ok((part_path, writer, reader, true)),
+                Err(err) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&part_path);
+                    self.unregister_active_part(&part_path);
+                    let retryable = err.kind() == io::ErrorKind::NotFound;
+                    last_err = Some(err);
+                    if retryable {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Degraded fallback: if the primary cache directory cannot be recreated (e.g.
+        // revoked permissions or unmounted parent), stream through a temp directory so
+        // playback still works instead of failing with ENOENT.
+        let fallback_dir = std::env::temp_dir().join("nsh-music-audio-cache");
+        if fs::create_dir_all(&fallback_dir).is_ok() {
+            let part_path = self.part_path_in_dir(&fallback_dir, key);
+            if let Ok(writer) = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&part_path)
+            {
+                match File::open(&part_path) {
+                    Ok(reader) => return Ok((part_path, writer, reader, false)),
+                    Err(_) => {
+                        drop(writer);
+                        let _ = fs::remove_file(&part_path);
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| io::Error::other("failed to create audio cache part file")))
     }
 
     /// Looks up a cached entry by its raw SHA-256 `key`, updating its LRU timestamp.
     fn get_cached_by_key(&self, key: &str) -> Option<(PathBuf, Option<CachedStreamMeta>)> {
         let mut guard = self.inner.entries.lock().ok()?;
         let entry = guard.get_mut(key)?;
-        if !entry.path.exists() {
+        if !entry.path.is_file() {
             let meta_path = self.meta_path_for_key(key);
             guard.remove(key);
             let _ = fs::remove_file(meta_path);
@@ -571,20 +708,25 @@ impl AudioCache {
     /// Directly inserts raw bytes into the disk cache under `url` (useful for tests or offline saves),
     /// then enforces LRU byte eviction.
     pub fn put_bytes(&self, url: &str, bytes: &[u8]) -> AudioResult<PathBuf> {
+        self.ensure_cache_dir()?;
         let key = cache_key_for_url(url);
         let final_path = self.final_path_for_key(&key);
         let tmp_path = self.part_path_for_key(&key);
+        let mut part_guard = PartFileGuard::new(self.clone(), tmp_path.clone());
         {
             let mut file = File::create(&tmp_path)?;
             file.write_all(bytes)?;
             file.flush()?;
         }
+        self.ensure_cache_dir()?;
         fs::rename(&tmp_path, &final_path)?;
+        part_guard.disarm();
         self.register_complete_entry(key, final_path.clone(), bytes.len() as u64)?;
         Ok(final_path)
     }
 
-    /// Removes all cached entries, metadata sidecars, and leftover `.part` files from disk.
+    /// Removes all cached entries, metadata sidecars, and leftover `.part` files from disk,
+    /// preserving any `.part` files actively being streamed and ensuring `cache_dir` exists.
     pub fn clear(&self) -> AudioResult<()> {
         let mut guard = self
             .inner
@@ -600,14 +742,18 @@ impl AudioCache {
         if let Ok(read_dir) = fs::read_dir(&self.inner.cache_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
-                if matches!(
-                    path.extension().and_then(|s| s.to_str()),
-                    Some("part" | "json" | "audio")
-                ) {
-                    let _ = fs::remove_file(&path);
+                match path.extension().and_then(|s| s.to_str()) {
+                    Some("part") if !self.is_active_part(&path) => {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Some("json" | "audio") => {
+                        let _ = fs::remove_file(&path);
+                    }
+                    _ => {}
                 }
             }
         }
+        let _ = self.ensure_cache_dir();
         Ok(())
     }
 
@@ -620,6 +766,16 @@ impl AudioCache {
             .entries
             .lock()
             .map_err(|_| AudioError::Other("cache mutex poisoned".into()))?;
+        // Prune entries already removed externally before enforcing the LRU byte cap.
+        let missing_keys: Vec<String> = guard
+            .iter()
+            .filter_map(|(k, e)| (!e.path.is_file()).then_some(k.clone()))
+            .collect();
+        for key in missing_keys {
+            guard.remove(&key);
+            let _ = fs::remove_file(self.meta_path_for_key(&key));
+        }
+
         let mut total: u64 = guard.values().map(|e| e.size).sum();
         if total <= max_bytes {
             return Ok(0);
@@ -736,34 +892,41 @@ impl AudioCache {
         let is_loopback = is_loopback_url(&parsed);
 
         if let Some(lk) = logical_key {
-            if let Some((cached_path, cached_meta)) = self.get_cached_by_key(lk)
-                && let Ok(file) = File::open(&cached_path)
-            {
-                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let ct = cached_meta.and_then(|m| {
-                    if m.media_type.contains('/') {
-                        Some(m.media_type)
-                    } else {
-                        None
+            if let Some((cached_path, cached_meta)) = self.get_cached_by_key(lk) {
+                match File::open(&cached_path) {
+                    Ok(file) => {
+                        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                        let ct = cached_meta.and_then(|m| {
+                            if m.media_type.contains('/') {
+                                Some(m.media_type)
+                            } else {
+                                None
+                            }
+                        });
+                        return Ok(ProgressiveStream::from_local_file(file, len, ct));
                     }
-                });
-                return Ok(ProgressiveStream::from_local_file(file, len, ct));
+                    Err(_) => {
+                        self.evict_key(lk);
+                    }
+                }
             }
-        } else if !is_loopback
-            && let Some(cached_path) = self.get_cached_path(url)
-            && let Ok(file) = File::open(&cached_path)
-        {
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            return Ok(ProgressiveStream::from_local_file(file, len, None));
+        } else if !is_loopback && let Some(cached_path) = self.get_cached_path(url) {
+            match File::open(&cached_path) {
+                Ok(file) => {
+                    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    return Ok(ProgressiveStream::from_local_file(file, len, None));
+                }
+                Err(_) => {
+                    self.evict_key(&cache_key_for_url(url));
+                }
+            }
         }
 
         let key = logical_key
             .map(str::to_owned)
             .unwrap_or_else(|| cache_key_for_url(url));
         let has_key_override = logical_key.is_some();
-        let persist_on_eof = has_key_override || !is_loopback;
         let final_path = self.final_path_for_key(&key);
-        let part_path = self.part_path_for_key(&key);
 
         let rt = io_runtime_handle();
         let client = self.client_for_url_with_proxy(&parsed, proxy)?;
@@ -797,13 +960,8 @@ impl AudioCache {
             )));
         }
 
-        let part_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&part_path)?;
-        let read_file = File::open(&part_path)?;
+        let (part_path, part_file, read_file, in_cache_dir) = self.open_part_file_pair(&key)?;
+        let persist_on_eof = in_cache_dir && (has_key_override || !is_loopback);
 
         let shared = Arc::new(ProgressiveShared {
             state: Mutex::new(ProgressiveProgress {
@@ -828,6 +986,7 @@ impl AudioCache {
         let mut response = redirected.response;
 
         rt.spawn(async move {
+            let _active_guard = ActivePartRegistration::new(bg_cache.clone(), bg_part_path.clone());
             let mut writer = part_file;
             let mut total_written = 0u64;
             let promote_or_cleanup = |writer: File, total_written: u64, completed: bool| {
@@ -840,6 +999,7 @@ impl AudioCache {
                     && persist_on_eof
                     && bg_cache.max_bytes() > 0
                     && total_written > 0
+                    && bg_cache.ensure_cache_dir().is_ok()
                     && fs::rename(&bg_part_path, &bg_final_path).is_ok()
                 {
                     let _ = bg_cache.register_complete_entry_with_meta(
@@ -848,7 +1008,8 @@ impl AudioCache {
                         total_written,
                         bg_meta,
                     );
-                } else if !is_loopback
+                } else if !in_cache_dir
+                    || !is_loopback
                     || has_key_override
                     || bg_shared.cancelled.load(Ordering::Acquire)
                 {
@@ -915,11 +1076,12 @@ impl AudioCache {
             }
         });
 
-        let cleanup_part_path = if is_loopback && !(has_key_override && self.max_bytes() > 0) {
-            Some(part_path)
-        } else {
-            None
-        };
+        let cleanup_part_path =
+            if !in_cache_dir || (is_loopback && !(has_key_override && self.max_bytes() > 0)) {
+                Some(part_path)
+            } else {
+                None
+            };
 
         Ok(ProgressiveStream::from_remote(RemoteStreamInner {
             cache: self.clone(),
@@ -1049,11 +1211,12 @@ impl AudioCache {
             )));
         }
 
+        self.ensure_cache_dir()?;
         let key = logical_key.unwrap_or_else(|| cache_key_for_url(&url));
         let final_path = self.final_path_for_key(&key);
         let part_path = self.part_path_for_key(&key);
         // Declared before `file` so on abort/error `file` closes before `part_guard` unlinks `.part`.
-        let mut part_guard = PartFileGuard::new(part_path.clone());
+        let mut part_guard = PartFileGuard::new(self.clone(), part_path.clone());
         let mut file = File::create(&part_path)?;
         let mut written = 0u64;
         loop {
@@ -1093,6 +1256,7 @@ impl AudioCache {
                 .map(|total| written >= total)
                 .unwrap_or(false);
         if is_complete {
+            self.ensure_cache_dir()?;
             fs::rename(&part_path, &final_path)?;
             part_guard.disarm();
             let final_meta = effective_cached_meta(meta, resp.content_type.as_deref());
@@ -1112,11 +1276,16 @@ impl AudioCache {
     }
 
     fn part_path_for_key(&self, key: &str) -> PathBuf {
+        self.part_path_in_dir(&self.inner.cache_dir, key)
+    }
+
+    fn part_path_in_dir(&self, dir: &Path, key: &str) -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        self.inner.cache_dir.join(format!("{key}.{stamp}.part"))
+        let seq = self.inner.part_seq.fetch_add(1, Ordering::Relaxed);
+        dir.join(format!("{key}.{stamp}.{seq}.part"))
     }
 
     fn write_meta_sidecar(&self, key: &str, meta: &CachedStreamMeta) {
@@ -1126,6 +1295,7 @@ impl AudioCache {
         let tmp_path = self.part_path_for_key(&format!("{key}.meta"));
         let final_meta_path = self.meta_path_for_key(key);
         let write_res = (|| -> io::Result<()> {
+            self.ensure_cache_dir()?;
             let mut file = File::create(&tmp_path)?;
             file.write_all(&json_bytes)?;
             file.flush()?;
@@ -1250,25 +1420,51 @@ impl AudioCache {
     }
 }
 
+struct ActivePartRegistration {
+    cache: AudioCache,
+    path: PathBuf,
+}
+
+impl ActivePartRegistration {
+    fn new(cache: AudioCache, path: PathBuf) -> Self {
+        cache.register_active_part(&path);
+        Self { cache, path }
+    }
+}
+
+impl Drop for ActivePartRegistration {
+    fn drop(&mut self) {
+        self.cache.unregister_active_part(&self.path);
+    }
+}
+
 struct PartFileGuard {
-    path: Option<PathBuf>,
+    cache: AudioCache,
+    registered_path: PathBuf,
+    unlink_path: Option<PathBuf>,
 }
 
 impl PartFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+    fn new(cache: AudioCache, path: PathBuf) -> Self {
+        cache.register_active_part(&path);
+        Self {
+            cache,
+            registered_path: path.clone(),
+            unlink_path: Some(path),
+        }
     }
 
     fn disarm(&mut self) {
-        self.path = None;
+        self.unlink_path = None;
     }
 }
 
 impl Drop for PartFileGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.path {
+        if let Some(ref p) = self.unlink_path {
             let _ = fs::remove_file(p);
         }
+        self.cache.unregister_active_part(&self.registered_path);
     }
 }
 
@@ -2259,6 +2455,118 @@ mod tests {
         cache2.clear().expect("clear");
         assert!(!reloaded_path.exists());
         assert!(!cache2.meta_path_for_key(&logical_key).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_external_cache_dir_deletion_recovers_for_stream_put_prefetch_and_reconcile() {
+        let dir = test_cache_dir("external-cleaner-recovery");
+        let cache = AudioCache::with_dir(dir.clone(), 4 * 1024 * 1024).expect("cache");
+
+        // 1. Seed a cached entry, then externally remove the entire cache directory
+        //    (simulating macOS/mobile cleaners or `rm -rf` while the app is running).
+        let seeded_url = "https://cdn.example/seeded.flac";
+        cache
+            .put_bytes(seeded_url, b"SEEDED-AUDIO-BYTES")
+            .expect("initial put_bytes");
+        assert!(cache.contains(seeded_url));
+        assert!(cache.total_bytes() > 0);
+
+        fs::remove_dir_all(&dir).expect("simulate external cleaner deleting cache dir");
+        assert!(!dir.exists());
+
+        // Reconciling must prune ghost entries and report 0 bytes; contains() must miss.
+        assert_eq!(cache.reconcile_disk(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(!cache.contains(seeded_url));
+
+        // 2. Streaming a new track after external deletion must transparently recreate
+        //    `cache_dir` instead of failing with `I/O error: No such file or directory`.
+        let payload = b"RECOVERED-AFTER-EXTERNAL-CACHE-WIPE-PAYLOAD".repeat(16);
+        let logical_key =
+            cache_key_for_track("demo-source", "recovered-track-1", Quality::High).expect("key");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_payload = payload.clone();
+        let srv = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                srv_payload.len()
+            );
+            socket.write_all(hdr.as_bytes()).await.expect("hdr");
+            socket.write_all(&srv_payload).await.expect("body");
+            let _ = socket.shutdown().await;
+        });
+
+        let url = format!("http://{addr}/recovered.mp3");
+        let mut stream = cache
+            .open_progressive_with_key(&url, Vec::new(), Some(&logical_key), None)
+            .expect("open_progressive must recover when cache_dir was deleted externally");
+        // Calling in-app clear() while a stream is actively reading must not break it.
+        cache.clear().expect("concurrent clear while streaming");
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).expect("read stream");
+        assert_eq!(out, payload);
+        drop(stream);
+        srv.await.expect("srv");
+        // Wait briefly for the background writer task to finish promoting/unregistering
+        // before simulating another external directory wipe.
+        for _ in 0..40 {
+            if cache.get_cached_by_key(&logical_key).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(dir.is_dir(), "cache_dir should be recreated automatically");
+        assert!(
+            cache.get_cached_by_key(&logical_key).is_some(),
+            "completed stream should be persisted after recreating cache_dir"
+        );
+
+        // 3. Delete cache_dir externally again and verify put_bytes + prefetch also recover.
+        fs::remove_dir_all(&dir).expect("delete cache dir second time");
+        assert!(!dir.exists());
+        cache
+            .put_bytes("https://cdn.example/after-wipe.mp3", b"OK-AFTER-WIPE")
+            .expect("put_bytes must recreate deleted cache_dir");
+        assert!(cache.contains("https://cdn.example/after-wipe.mp3"));
+
+        fs::remove_dir_all(&dir).expect("delete cache dir third time");
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let pf_payload = b"PREFETCH-AFTER-EXTERNAL-WIPE".to_vec();
+        let pf_srv_payload = pf_payload.clone();
+        let srv2 = tokio::spawn(async move {
+            let (mut socket, _) = listener2.accept().await.expect("accept2");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                pf_srv_payload.len()
+            );
+            socket.write_all(hdr.as_bytes()).await.expect("hdr2");
+            socket.write_all(&pf_srv_payload).await.expect("body2");
+            let _ = socket.shutdown().await;
+        });
+        let pf_key =
+            cache_key_for_track("demo-source", "prefetch-recovered", Quality::High).expect("pfkey");
+        let pf_path = cache
+            .prefetch_with_key(
+                format!("http://{addr2}/pf.m4a"),
+                Vec::new(),
+                None,
+                Some(pf_key),
+                None,
+            )
+            .await
+            .expect("join prefetch")
+            .expect("prefetch must recreate deleted cache_dir");
+        srv2.await.expect("srv2");
+        assert_eq!(fs::read(&pf_path).expect("read prefetched"), pf_payload);
 
         let _ = fs::remove_dir_all(&dir);
     }
