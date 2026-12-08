@@ -122,7 +122,7 @@ fn main() -> impl std::process::Termination {
         title: "NSH Music".to_owned(),
         app_id: app_id.to_owned(),
         icon: resolve_app_icon_path(),
-        size: (window_size.0 as u32, window_size.1 as u32),
+        size: window_size,
         schemes: APP_URL_SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
         single_instance: true,
         ..Default::default()
@@ -132,7 +132,7 @@ fn main() -> impl std::process::Termination {
     let options = platform::AppOptions {
         title: "NSH Music".to_owned(),
         app_id: app_id.to_owned(),
-        size: (window_size.0 as u32, window_size.1 as u32),
+        size: window_size,
         schemes: APP_URL_SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
         single_instance: true,
         ..Default::default()
