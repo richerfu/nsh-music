@@ -110,7 +110,7 @@ fn pad_left_rail(store: AppStore) -> View {
         .w(move || px(PAD_RAIL_WIDTH + safe_area().left.0))
         .flex_shrink_0()
         .h_full()
-        .pt(move || px(safe_area().top.0 + 10.0))
+        .pt(move || px(theme::top_chrome_inset() + 10.0))
         .pb(move || px(safe_area().bottom.0 + 12.0))
         .pl(move || px(safe_area().left.0 + 8.0))
         .pr_2()
@@ -350,7 +350,7 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
         .test_id("pad-top-bar")
         .w_full()
         .flex_shrink_0()
-        .pt(move || px(safe_area().top.0 + 8.0))
+        .pt(move || px(theme::top_chrome_inset() + 8.0))
         .pb_2()
         .pl(move || {
             if show_drawer_btn {
@@ -473,7 +473,9 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
                         move || {
                             if matches!(
                                 store.route.get(),
-                                Route::Settings | Route::SettingsDetail(_)
+                                Route::Settings
+                                    | Route::SettingsDetail(_)
+                                    | Route::PluginDetail { .. }
                             ) {
                                 theme::primary()
                             } else {
@@ -798,7 +800,7 @@ fn pad_drawer_sheet(store: AppStore) -> impl IntoElement {
             view()
                 .flex_1()
                 .w_full()
-                .pt(move || px(safe_area().top.0 + 16.0))
+                .pt(move || px(theme::top_chrome_inset() + 16.0))
                 .pb(move || px(safe_area().bottom.0 + 16.0))
                 .pl(move || px(safe_area().left.0 + 12.0))
                 .pr_3()
@@ -1166,7 +1168,10 @@ fn pad_route_matches(current: &Route, target: &Route, custom_nav: &[NavItem]) ->
                 a == b
             }
         }
-        (Route::Settings | Route::SettingsDetail(_), Route::Settings) => true,
+        (
+            Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. },
+            Route::Settings,
+        ) => true,
         _ => current == target,
     }
 }

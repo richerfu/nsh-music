@@ -273,6 +273,9 @@ pub enum Route {
     Local,
     Settings,
     SettingsDetail(SettingsSection),
+    PluginDetail {
+        id: String,
+    },
     Plugins,
 }
 
@@ -296,6 +299,7 @@ impl Route {
             Self::Local => "local".to_owned(),
             Self::Settings => "settings".to_owned(),
             Self::SettingsDetail(section) => format!("settings:{}", section.key()),
+            Self::PluginDetail { id } => format!("plugin:{id}"),
             Self::Plugins => "plugins".to_owned(),
         }
     }
@@ -319,6 +323,7 @@ impl Route {
             Self::Local => "nav.local",
             Self::Settings => "nav.settings",
             Self::SettingsDetail(section) => section.title_key(),
+            Self::PluginDetail { .. } => "settings.section.plugins",
             Self::Plugins => "nav.plugins",
         }
     }
@@ -1311,6 +1316,10 @@ impl AppStore {
                 self.settings_section.set(section);
                 Route::SettingsDetail(section)
             }
+            Route::PluginDetail { id } => {
+                self.settings_section.set(SettingsSection::Plugins);
+                Route::PluginDetail { id }
+            }
             other => other,
         };
 
@@ -1764,6 +1773,14 @@ impl AppStore {
             Route::SettingsDetail(section) => (
                 Route::SettingsDetail(section),
                 vec![Route::Settings, Route::SettingsDetail(section)],
+            ),
+            Route::PluginDetail { id } => (
+                Route::PluginDetail { id: id.clone() },
+                vec![
+                    Route::Settings,
+                    Route::SettingsDetail(SettingsSection::Plugins),
+                    Route::PluginDetail { id },
+                ],
             ),
             Route::Settings => (Route::Settings, vec![Route::Settings]),
             Route::Plugins => (Route::Plugins, vec![Route::Plugins]),
@@ -5964,6 +5981,7 @@ impl AppStore {
             self.route.get_untracked(),
             Route::Settings
                 | Route::SettingsDetail(_)
+                | Route::PluginDetail { .. }
                 | Route::Plugins
                 | Route::Radio
                 | Route::Podcasts

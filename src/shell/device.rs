@@ -202,6 +202,7 @@ pub fn device_shell(store: AppStore) -> View {
                     let threshold = (h * 0.20).clamp(96.0, 180.0);
                     if dy > threshold || (dy > 24.0 && ev.gesture.vy > 700.0) {
                         let _ = drag_offset.replace(dy);
+                        motion::haptic_soft();
                         store.close_now_playing();
                     } else {
                         let _ = drag_offset.replace(0.0);

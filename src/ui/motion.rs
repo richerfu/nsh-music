@@ -2,6 +2,7 @@
 //! Motion Inventory in `DESIGN.md`.
 
 use nsh_core::{
+    Haptic, HapticImpact, HapticNotification,
     animation::{Curve, EaseMode},
     prelude::*,
 };
@@ -168,4 +169,33 @@ pub fn pulse_pop(scale: &AnimatedValue) {
     }
     scale.set(1.26);
     let _ = scale.spring(1.0, SPRING_POP);
+}
+
+/// Tactile selection feedback on mobile platforms (iOS, Android, HarmonyOS);
+/// no-op on desktop.
+pub fn haptic_selection() {
+    if !os().is_desktop() {
+        haptic(Haptic::Selection);
+    }
+}
+
+/// Subtle light-impact tactile feedback for mobile playback controls and pills.
+pub fn haptic_light() {
+    if !os().is_desktop() {
+        haptic(Haptic::Impact(HapticImpact::Light));
+    }
+}
+
+/// Soft-impact tactile feedback for sheet/modal snap and swipe-dismiss transitions.
+pub fn haptic_soft() {
+    if !os().is_desktop() {
+        haptic(Haptic::Impact(HapticImpact::Soft));
+    }
+}
+
+/// Success notification haptic for completed mobile actions (refresh/save/download).
+pub fn haptic_success() {
+    if !os().is_desktop() {
+        haptic(Haptic::Notification(HapticNotification::Success));
+    }
 }

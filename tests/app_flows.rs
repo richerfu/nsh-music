@@ -4509,7 +4509,19 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
     app.wait_for_gone("id:confirm-plugin-install-btn", GONE_TIMEOUT)
         .unwrap();
 
-    // Verify multiline inputs (`scriptUrls`, `script`) render taller (>= 84pt) while single-line (`platform`) stays compact (<= 44pt).
+    // Plugins list shows standardized card info and keeps custom plugin settings off the list.
+    app.wait_for("id:plugin-card-lx-fixture").unwrap();
+    app.wait_for("id:plugin-card-detail-lx-fixture").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:plugin-setting-lx-fixture-scriptUrls")
+            .unwrap(),
+        "custom plugin settings should live in the deeper plugin detail page, not inline on the list"
+    );
+
+    // Drill into the deeper Plugin Detail page and verify multiline/single-line custom settings.
+    app.press("id:plugin-card-detail-lx-fixture").unwrap();
+    app.wait_for("id:plugin-detail-back-btn").unwrap();
     app.wait_for("id:plugin-setting-lx-fixture-scriptUrls")
         .unwrap();
     app.wait_for("id:plugin-setting-lx-fixture-script").unwrap();
@@ -4532,6 +4544,12 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
         "platform should stay single-line on macOS, got {plat_w}x{plat_h}"
     );
 
+    // Back button exits cleanly to the Plugins list.
+    app.press("id:plugin-detail-back-btn").unwrap();
+    app.wait_for_gone("id:plugin-detail-back-btn", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:plugin-card-lx-fixture").unwrap();
+
     // Switch to LX Fixture BEFORE configuring scriptUrls so Home caches `"No source yet"`.
     app.press_window_close("settings").unwrap();
     app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
@@ -4541,11 +4559,13 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
     app.press("role:button[/LX Fixture/]").unwrap();
     app.wait_for("No source yet").unwrap();
 
-    // Re-open Settings -> Plugins while LX Fixture is active, enter scriptUrls, save inline,
-    // and verify the already-active Home view refreshes automatically without switching sources.
+    // Re-open Settings -> Plugins -> LX Fixture detail while LX Fixture is active, enter scriptUrls,
+    // save, and verify the already-active Home view refreshes automatically without switching sources.
     app.press("id:nav-settings").unwrap();
     app.wait_for("id:settings-nav-plugins").unwrap();
     app.press("id:settings-nav-plugins").unwrap();
+    app.wait_for("id:plugin-card-detail-lx-fixture").unwrap();
+    app.press("id:plugin-card-detail-lx-fixture").unwrap();
     app.wait_for("id:plugin-setting-lx-fixture-scriptUrls")
         .unwrap();
     app.type_text(
@@ -4565,6 +4585,41 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
     app.wait_for("Loaded: https://cdn.example/lx-source.js")
         .unwrap();
     app.wait_for("Mac Verify Song").unwrap();
+    drop(app);
+
+    // Phone viewport: verify Level-2 Plugins list shows only standard card content and tapping
+    // `设置 ›` pushes Level-3 `Route::PluginDetail` with `<` back navigation.
+    let mut phone = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    phone.wait_for("id:shell-phone").unwrap();
+    phone.press("id:tab-settings").unwrap();
+    phone.wait_for("id:phone-settings-plugins").unwrap();
+    phone.press("id:phone-settings-plugins").unwrap();
+    phone.wait_for("id:phone-settings-detail").unwrap();
+    phone.wait_for("id:plugin-card-lx-fixture").unwrap();
+    phone.wait_for("id:plugin-card-detail-lx-fixture").unwrap();
+    assert!(
+        !phone
+            .screen()
+            .matches("id:plugin-setting-lx-fixture-scriptUrls")
+            .unwrap(),
+        "Phone Plugins list must hide inline custom settings"
+    );
+
+    phone.press("id:plugin-card-detail-lx-fixture").unwrap();
+    phone.wait_for("id:plugin-detail-page").unwrap();
+    phone
+        .wait_for("id:phone-header >> text:LX Fixture")
+        .unwrap();
+    phone
+        .wait_for("id:plugin-setting-lx-fixture-scriptUrls")
+        .unwrap();
+
+    phone.press("id:phone-back-btn").unwrap();
+    phone
+        .wait_for_gone("id:plugin-detail-page", GONE_TIMEOUT)
+        .unwrap();
+    phone.wait_for("id:phone-settings-detail").unwrap();
+    phone.wait_for("id:plugin-card-lx-fixture").unwrap();
 }
 
 #[test]
@@ -4683,4 +4738,136 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
             "InstallPlugin modal must render once even on a narrow desktop window"
         );
     }
+}
+
+#[test]
+fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // 1. Desktop player bar stays completely unclipped across narrow/short/wide viewports
+    //    both with the sidebar expanded and collapsed.
+    for (w, h) in [
+        (900.0_f32, 600.0_f32),
+        (1040.0, 700.0),
+        (1120.0, 760.0),
+        (1280.0, 800.0),
+    ] {
+        let mut app = start_viewport(w, h, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:player-bar").unwrap();
+        app.wait_for("id:desktop-expand-btn").unwrap();
+
+        for collapsed in [false, true] {
+            if collapsed {
+                app.press("id:desktop-sidebar-toggle").unwrap();
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let (bar_x, bar_y, bar_w, bar_h) = node_bounds(&app, "player-bar").unwrap();
+            assert!(
+                bar_x + bar_w <= w + 0.5 && bar_y + bar_h <= h + 0.5,
+                "player-bar overflow at {w}x{h} (collapsed={collapsed}): bar=({bar_x:.1},{bar_y:.1},{bar_w:.1}x{bar_h:.1})"
+            );
+            for tid in [
+                "desktop-now-playing-trigger",
+                "desktop-shuffle-btn",
+                "desktop-prev-btn",
+                "desktop-next-btn",
+                "desktop-repeat-btn",
+                "desktop-lyrics-btn",
+                "desktop-queue-btn",
+                "desktop-mute-btn",
+                "desktop-expand-btn",
+            ] {
+                let (x, y, cw, ch) = node_bounds(&app, tid).unwrap_or_else(|e| {
+                    panic!("missing {tid} at {w}x{h} (collapsed={collapsed}): {e}")
+                });
+                assert!(
+                    x >= bar_x - 0.5
+                        && x + cw <= bar_x + bar_w + 0.5
+                        && y >= bar_y - 0.5
+                        && y + ch <= bar_y + bar_h + 0.5,
+                    "{tid} clipped at {w}x{h} (collapsed={collapsed}): item=({x:.1},{y:.1},{cw:.1}x{ch:.1}) bar=({bar_x:.1},{bar_y:.1},{bar_w:.1}x{bar_h:.1})"
+                );
+            }
+            let (rep_x, _, rep_w, _) = node_bounds(&app, "desktop-repeat-btn").unwrap();
+            let (lyr_x, _, _, _) = node_bounds(&app, "desktop-lyrics-btn").unwrap();
+            assert!(
+                rep_x + rep_w <= lyr_x + 0.5,
+                "transport collides with right utilities at {w}x{h} (collapsed={collapsed}): repeat_right={:.1} lyrics_left={:.1}",
+                rep_x + rep_w,
+                lyr_x
+            );
+        }
+    }
+
+    // 2. Phone secondary pages must never duplicate the top navigation bar title inside the body,
+    //    and mobile toasts must render centered at the top of the screen.
+    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let (up_to_date_url, server) = spawn_mock_release_server(&current_tag, "Up to date", 1);
+    let _env_guard = UpdateApiEnvGuard::set(&up_to_date_url);
+    {
+        let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+        app.wait_for("id:shell-phone").unwrap();
+        app.press("id:tab-settings").unwrap();
+        app.wait_for("id:phone-settings-list").unwrap();
+
+        for (row_id, title) in [
+            ("phone-settings-about", "关于"),
+            ("phone-settings-general", "通用"),
+            ("phone-settings-playback", "播放"),
+            ("phone-settings-cache", "缓存"),
+            ("phone-settings-experiments", "实验性功能"),
+            ("phone-settings-plugins", "插件"),
+        ] {
+            app.press(&format!("id:{row_id}")).unwrap();
+            app.wait_for("id:phone-settings-detail").unwrap();
+            app.wait_for(&format!("id:phone-header >> text:{title}"))
+                .unwrap();
+            assert_eq!(
+                app.screen()
+                    .count(&format!("id:phone-main-viewport >> text:{title}"))
+                    .unwrap(),
+                0,
+                "Phone settings detail `{row_id}` must not duplicate `{title}` inside body"
+            );
+
+            // Verify top-center mobile toast from About -> Check for Updates.
+            if row_id == "phone-settings-about" {
+                app.press("id:about-check-update-btn").unwrap();
+                app.wait_for("id:toast-overlay-main >> text:/当前已是最新版本/")
+                    .unwrap();
+                let (tx, ty, tw, _th) = node_bounds(&app, "toast-item").unwrap();
+                let toast_cx = tx + tw * 0.5;
+                assert!(
+                    ty < 120.0,
+                    "Mobile toast must appear near top of screen, got y={ty:.1}"
+                );
+                assert!(
+                    (toast_cx - 195.0).abs() < 28.0,
+                    "Mobile toast must be horizontally centered on 390pt viewport, got cx={toast_cx:.1}"
+                );
+            }
+
+            app.press("id:phone-back-btn").unwrap();
+            app.wait_for("id:phone-settings-list").unwrap();
+        }
+
+        // Library -> Liked Songs must not duplicate `我喜欢的音乐` inside body.
+        app.press("id:tab-library").unwrap();
+        app.wait_for("id:phone-main-viewport >> text:我喜欢的音乐")
+            .unwrap();
+        app.press("id:phone-main-viewport >> text:我喜欢的音乐")
+            .unwrap();
+        app.wait_for("id:phone-header >> text:我喜欢的音乐")
+            .unwrap();
+        assert_eq!(
+            app.screen()
+                .count("id:phone-main-viewport >> text:我喜欢的音乐")
+                .unwrap(),
+            0,
+            "Phone Liked Songs page must not duplicate `我喜欢的音乐` inside body"
+        );
+    }
+
+    drop(_env_guard);
+    let _ = server.join();
 }

@@ -11,7 +11,7 @@ use nsh_music_audio::PlaybackStatus;
 use nsh_music_core::model::{Station, Track};
 
 use crate::pages::{
-    ARTWORK_SIZE_CARD, ARTWORK_SIZE_HERO, artist_links_row, card_grid, page_scroll,
+    ARTWORK_SIZE_CARD, ARTWORK_SIZE_HERO, artist_links_row, card_grid, page_scroll_refreshable,
     refresh_pill_button, shimmer_card_grid, sized_artwork_url, sized_track_cover,
 };
 use crate::state::{AppStore, ArtworkLoader};
@@ -125,7 +125,9 @@ pub fn stations_page(store: AppStore, form: DeviceForm) -> View {
             })
         }));
 
-    page_scroll(form, body)
+    page_scroll_refreshable(form, body, store.browse_loading, move || {
+        store.refresh_home();
+    })
 }
 
 fn compact_radio_switcher(
@@ -234,7 +236,7 @@ fn tilted_radio_hero(
 
     let accent = ArtworkLoader::accent_for_seed(&front_seed);
     let is_phone = form.is_phone();
-    let art_size = if is_phone { 132.0 } else { 172.0 };
+    let art_size = if is_phone { 108.0 } else { 172.0 };
     let reduced = reduce_motion();
 
     let dual_cover = view()
@@ -467,7 +469,7 @@ fn tilted_radio_hero(
         view()
             .w_full()
             .items_center()
-            .gap_4()
+            .gap_3()
             .child(dual_cover)
             .child(details.w_full())
     } else {
@@ -483,15 +485,19 @@ fn tilted_radio_hero(
     Elevated::elevation(
         view()
             .w_full()
-            .p(px(if is_phone { 16.0 } else { 28.0 }))
-            .rounded(px(radius::XL))
+            .p(px(if is_phone { 14.0 } else { 28.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .overflow_hidden()
             .bg_linear_to_br()
             .gradient_from(theme::artwork_tint(accent))
             .gradient_to(theme::card())
             .border_1()
             .border_color(theme::artwork_wash(accent, 0.25)),
-        Elevation::Card,
+        if is_phone {
+            Elevation::Subtle
+        } else {
+            Elevation::Card
+        },
     )
     .child(inner)
 }

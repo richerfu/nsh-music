@@ -498,6 +498,7 @@ impl IntoElement for Scrubber {
                     })
                     .on_change_end(move |v: &SliderValue| {
                         let target = v.start().max(0.0) as u64;
+                        motion::haptic_selection();
                         batch(|| {
                             if let Some(cb) = &seek_cb {
                                 cb(target);
@@ -512,7 +513,7 @@ impl IntoElement for Scrubber {
                         s.w_full()
                             .h(move || {
                                 if theme::detect_device_form().is_touch() {
-                                    px(44.0)
+                                    px(32.0)
                                 } else {
                                     px(20.0)
                                 }
@@ -525,7 +526,9 @@ impl IntoElement for Scrubber {
                                 if theme::detect_device_form().is_touch()
                                     && drag_preview.get().is_some()
                                 {
-                                    px(6.0)
+                                    px(5.5)
+                                } else if theme::detect_device_form().is_phone() {
+                                    px(3.5)
                                 } else {
                                     px(4.0)
                                 }
@@ -543,13 +546,7 @@ impl IntoElement for Scrubber {
                     })
                     .thumb_class("active:opacity-100 active:scale-125 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-ring")
                     .thumb_style(move |s| {
-                        s.size(move || {
-                            if theme::detect_device_form().is_touch() {
-                                px(14.0)
-                            } else {
-                                px(12.0)
-                            }
-                        })
+                        s.size(px(12.0))
                             .rounded_full()
                             .bg(if on_dark_stage {
                                 colors::NP_FG

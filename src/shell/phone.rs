@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-const MINI_PLAYER_HEIGHT: f32 = 64.0;
+const MINI_PLAYER_HEIGHT: f32 = 54.0;
 
 /// Renders the compact mobile Phone shell (`w < 600pt`, including `390×844` tests).
 pub fn phone_shell(store: AppStore) -> View {
@@ -74,9 +74,12 @@ fn phone_refresh_button(store: AppStore) -> impl IntoElement {
         .test_id("phone-refresh-btn")
         .accessibility_label(move || Some(store.t("common.refresh")))
         .disabled(move || loading.get())
-        .on_press(move || match store.route.get_untracked() {
-            Route::Browse { page, title } => store.refresh_browse(&page, &title),
-            _ => store.refresh_home(),
+        .on_press(move || {
+            motion::haptic_light();
+            match store.route.get_untracked() {
+                Route::Browse { page, title } => store.refresh_browse(&page, &title),
+                _ => store.refresh_home(),
+            }
         })
         .min_w(px(44.0))
         .min_h(px(44.0))
@@ -92,9 +95,9 @@ fn phone_refresh_button(store: AppStore) -> impl IntoElement {
         .child(
             when(
                 move || loading.get(),
-                move || loading_spinner(18.0, theme::muted_fg),
+                move || loading_spinner(17.0, theme::muted_fg),
             )
-            .otherwise(move || icon_reactive(Icon::Refresh, 18.0, theme::fg)),
+            .otherwise(move || icon_reactive(Icon::Refresh, 17.0, theme::fg)),
         )
 }
 
@@ -115,23 +118,36 @@ fn phone_top_header(store: AppStore) -> View {
         })
     });
     let route_title = computed(move || resolve_phone_route_title(store));
+    let hide_title_until_scrolled = computed(move || {
+        matches!(
+            store.route.get(),
+            Route::PlaylistDetail { .. }
+                | Route::AlbumDetail { .. }
+                | Route::ArtistDetail { .. }
+                | Route::ShowDetail { .. }
+        )
+    });
 
     view()
         .test_id("phone-header")
         .w_full()
         .flex_shrink_0()
-        .pt(move || px(safe_area().top.0 + 4.0))
-        .pb_1p5()
-        .pl(move || px(safe_area().left.0 + if is_secondary.get() { 8.0 } else { 16.0 }))
-        .pr(move || px(safe_area().right.0 + if is_secondary.get() { 8.0 } else { 16.0 }))
-        .min_h(px(50.0))
+        .pt(move || px(theme::top_chrome_inset() + 2.0))
+        .pb_1()
+        .pl(move || px(safe_area().left.0 + if is_secondary.get() { 6.0 } else { 14.0 }))
+        .pr(move || px(safe_area().right.0 + if is_secondary.get() { 6.0 } else { 10.0 }))
+        .min_h(px(46.0))
         .bg(move || {
             if store.page_scrolled.get() {
-                theme::card()
+                theme::glass_bar()
             } else {
                 theme::bg()
             }
         })
+        .style_when(
+            move || store.page_scrolled.get() && !store.now_playing_open.get(),
+            |s| s.backdrop_blur(px(22.0)),
+        )
         .border_b_1()
         .border_color(move || {
             if store.page_scrolled.get() {
@@ -151,12 +167,13 @@ fn phone_top_header(store: AppStore) -> View {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         icon_button(
                             Icon::ChevronLeft,
                             move || store.t("common.back"),
                             move || {
+                                motion::haptic_selection();
                                 let _ = store.go_back();
                             },
                         )
@@ -173,9 +190,20 @@ fn phone_top_header(store: AppStore) -> View {
                             .child(
                                 text(move || route_title.get())
                                     .number_of_lines(1)
-                                    .text_size(px(17.0))
+                                    .text_size(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::fg),
+                                    .text_color(theme::fg)
+                                    .opacity(move || {
+                                        if hide_title_until_scrolled.get()
+                                            && !store.page_scrolled.get()
+                                        {
+                                            0.0_f32
+                                        } else {
+                                            1.0_f32
+                                        }
+                                    })
+                                    .transition_opacity()
+                                    .duration(move || motion::transition_ms(160.0)),
                             ),
                     )
                     .child(
@@ -191,7 +219,10 @@ fn phone_top_header(store: AppStore) -> View {
                                         Icon::Plus,
                                         theme::primary,
                                         move || store.t("plugins.install"),
-                                        move || store.open_modal(ActiveModal::InstallPlugin),
+                                        move || {
+                                            motion::haptic_light();
+                                            store.open_modal(ActiveModal::InstallPlugin);
+                                        },
                                     )
                                     .min_w(px(44.0))
                                     .min_h(px(44.0))
@@ -211,11 +242,11 @@ fn phone_top_header(store: AppStore) -> View {
                         .min_h(px(44.0))
                         .flex_row()
                         .items_center()
-                        .pl_1()
+                        .pl_0p5()
                         .child(
                             text(move || store.t("settings.title"))
                                 .number_of_lines(1)
-                                .text_size(px(24.0))
+                                .text_size(px(21.0))
                                 .font_weight(FontWeight::BOLD)
                                 .letter_spacing(px(-0.3))
                                 .text_color(theme::fg),
@@ -228,12 +259,12 @@ fn phone_top_header(store: AppStore) -> View {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             text(move || route_title.get())
                                 .flex_shrink_0()
                                 .number_of_lines(1)
-                                .text_size(px(23.0))
+                                .text_size(px(20.0))
                                 .font_weight(FontWeight::BOLD)
                                 .letter_spacing(px(-0.3))
                                 .text_color(theme::fg),
@@ -245,7 +276,6 @@ fn phone_top_header(store: AppStore) -> View {
                                 .flex_row()
                                 .items_center()
                                 .justify_end()
-                                .gap_0p5()
                                 .child(
                                     source_pill(
                                         move || store.active_source_name(),
@@ -254,7 +284,7 @@ fn phone_top_header(store: AppStore) -> View {
                                             store.open_modal(ActiveModal::SourceSwitcher);
                                         },
                                     )
-                                    .max_w(px(140.0))
+                                    .max_w(px(128.0))
                                     .min_w(px(44.0))
                                     .min_h(px(44.0))
                                     .test_id("phone-source-switcher"),
@@ -265,7 +295,10 @@ fn phone_top_header(store: AppStore) -> View {
                                         Icon::Search,
                                         theme::fg,
                                         move || store.t("nav.search"),
-                                        move || store.navigate(Route::Search),
+                                        move || {
+                                            motion::haptic_selection();
+                                            store.navigate(Route::Search);
+                                        },
                                     )
                                     .min_w(px(44.0))
                                     .min_h(px(44.0))
@@ -278,11 +311,86 @@ fn phone_top_header(store: AppStore) -> View {
 }
 
 fn phone_main_viewport(store: AppStore) -> View {
+    let slide_x = animated_value(0.0);
+    let fade = animated_value(1.0);
+    let prev_route = stored(untracked(|| store.route.get()));
+
+    effect(move || {
+        let next = store.route.get();
+        let prev = prev_route.replace(next.clone());
+        if prev == next {
+            return;
+        }
+        if reduce_motion() {
+            slide_x.set(0.0);
+            fade.set(1.0);
+            return;
+        }
+        let prev_l2 = AppStore::is_phone_secondary_route(&prev);
+        let next_l2 = AppStore::is_phone_secondary_route(&next);
+        if next_l2 && !prev_l2 {
+            // Pushing into a Level-2 page: subtle mobile slide-in from right.
+            slide_x.set(24.0);
+            fade.set(0.75);
+            motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
+            motion::animate_timing(&fade, 1.0, motion::timing_instant());
+        } else if !next_l2 && prev_l2 {
+            // Returning to a root tab: gentle settle from left.
+            slide_x.set(-14.0);
+            fade.set(0.84);
+            motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
+            motion::animate_timing(&fade, 1.0, motion::timing_instant());
+        } else {
+            // Switching root tabs or Level-2 -> Level-2: crisp cross-fade.
+            slide_x.set(0.0);
+            fade.set(0.88);
+            motion::animate_timing(&fade, 1.0, motion::timing_instant());
+        }
+    });
+
     view()
         .test_id("phone-main-viewport")
         .flex_1()
         .min_h(px(0.0))
         .w_full()
+        .overflow_hidden()
+        .bind_translate_x(&slide_x)
+        .bind_opacity(&fade)
+        // Left-edge swipe-back gesture on Level-2 pushed screens (native iOS/HarmonyOS feel).
+        .claim_touches(TouchClaim::on_pan(
+            PanActivation::default().edge(PanEdge::Left),
+        ))
+        .on_responder_move(move |ev: &ResponderEvent| {
+            if !store
+                .route
+                .with_untracked(AppStore::is_phone_secondary_route)
+            {
+                return;
+            }
+            let dx = ev.gesture.delta.x.0.max(0.0);
+            slide_x.set((dx * 0.65).min(180.0));
+            fade.set((1.0 - (dx / 420.0)).clamp(0.65, 1.0));
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            if !store
+                .route
+                .with_untracked(AppStore::is_phone_secondary_route)
+            {
+                return;
+            }
+            let dx = ev.gesture.delta.x.0.max(0.0);
+            if dx > 72.0 || (dx > 20.0 && ev.gesture.vx > 550.0) {
+                motion::haptic_light();
+                let _ = store.go_back();
+            } else {
+                motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
+                motion::animate_timing(&fade, 1.0, motion::timing_instant());
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
+            motion::animate_timing(&fade, 1.0, motion::timing_instant());
+        })
         .child(pages::render_route(store, DeviceForm::Phone))
 }
 
@@ -334,16 +442,19 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
             }
         });
 
+        let mini_drag_x = animated_value(0.0);
+        let mini_drag_y = animated_value(0.0);
+
         view()
             .w_full()
-            .pl(move || px(safe_area().left.0 + 12.0))
-            .pr(move || px(safe_area().right.0 + 12.0))
-            .pt_1()
+            .pl(move || px(safe_area().left.0 + 10.0))
+            .pr(move || px(safe_area().right.0 + 10.0))
+            .pt_0p5()
             .pb(move || {
                 if store.route.with(AppStore::is_phone_secondary_route) {
-                    px(safe_area().bottom.0 + 10.0)
+                    px(safe_area().bottom.0 + 8.0)
                 } else {
-                    px(8.0)
+                    px(6.0)
                 }
             })
             .flex_shrink_0()
@@ -353,47 +464,91 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                         .test_id("phone-mini-player-dock")
                         .w_full()
                         .h(px(MINI_PLAYER_HEIGHT))
-                        .rounded(px(radius::XL))
+                        .rounded(px(16.0))
                         .overflow_hidden()
                         .bg(move || theme::mini_player_surface(store.current_accent.get()))
                         .style_when(
                             move || !store.now_playing_open.get(),
-                            |s| s.backdrop_blur(px(20.0)),
+                            |s| s.backdrop_blur(px(22.0)),
                         )
                         .border_1()
                         .border_color(move || theme::mini_player_border(store.current_accent.get()))
                         .transition_colors()
-                        .duration(move || motion::transition_ms(220.0)),
+                        .duration(move || motion::transition_ms(220.0))
+                        .bind_translate_x(&mini_drag_x)
+                        .bind_translate_y(&mini_drag_y)
+                        // Mobile mini-player gestures: swipe left/right to skip track, swipe up to expand.
+                        .claim_touches(TouchClaim::on_pan(
+                            PanActivation::default()
+                                .active_offset_x(px(12.0))
+                                .active_offset_y(px(14.0)),
+                        ))
+                        .on_responder_move(move |ev: &ResponderEvent| {
+                            let dx = ev.gesture.delta.x.0;
+                            let dy = ev.gesture.delta.y.0;
+                            if dx.abs() >= dy.abs() {
+                                mini_drag_x.set((dx * 0.42).clamp(-56.0, 56.0));
+                                mini_drag_y.set(0.0);
+                            } else if dy < 0.0 {
+                                mini_drag_x.set(0.0);
+                                mini_drag_y.set((dy * 0.36).clamp(-26.0, 0.0));
+                            }
+                        })
+                        .on_responder_release(move |ev: &ResponderEvent| {
+                            let dx = ev.gesture.delta.x.0;
+                            let dy = ev.gesture.delta.y.0;
+                            if dx.abs() >= dy.abs() {
+                                if dx <= -44.0 || (dx <= -18.0 && ev.gesture.vx < -480.0) {
+                                    motion::haptic_light();
+                                    store.next_track();
+                                } else if dx >= 44.0 || (dx >= 18.0 && ev.gesture.vx > 480.0) {
+                                    motion::haptic_light();
+                                    store.prev_track();
+                                }
+                            } else if dy <= -24.0 || (dy <= -10.0 && ev.gesture.vy < -400.0) {
+                                motion::haptic_light();
+                                store.open_now_playing();
+                            }
+                            motion::animate_spring(&mini_drag_x, 0.0, motion::spring_snappy());
+                            motion::animate_spring(&mini_drag_y, 0.0, motion::spring_snappy());
+                        })
+                        .on_responder_terminate(move |_: &ResponderEvent| {
+                            motion::animate_spring(&mini_drag_x, 0.0, motion::spring_snappy());
+                            motion::animate_spring(&mini_drag_y, 0.0, motion::spring_snappy());
+                        }),
                     Elevation::Floating,
                 )
                 .child(
                     view()
                         .flex_1()
                         .w_full()
-                        .pl_2p5()
-                        .pr_1p5()
+                        .pl_2()
+                        .pr_1()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             button()
                                 .test_id("phone-mini-player")
                                 .accessibility_label(move || Some(store.t("now_playing.expand")))
-                                .on_press(move || store.open_now_playing())
+                                .on_press(move || {
+                                    motion::haptic_soft();
+                                    store.open_now_playing();
+                                })
                                 .flex_1()
                                 .min_w(px(44.0))
                                 .min_h(px(44.0))
                                 .flex_row()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_2()
                                 .active(|s| s.opacity(0.78))
                                 .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
                                 .child(
                                     Elevated::elevation(
                                         view()
-                                            .size(px(44.0))
-                                            .rounded(px(radius::CONTROL))
+                                            .size(px(38.0))
+                                            .rounded(px(8.0))
                                             .overflow_hidden()
                                             .flex_shrink_0(),
                                         Elevation::Subtle,
@@ -404,8 +559,8 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                             artwork_box(
                                                 store.current_artwork_uri,
                                                 seed,
-                                                44.0,
-                                                radius::CONTROL,
+                                                38.0,
+                                                8.0,
                                             )
                                         })
                                     }))
@@ -413,7 +568,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                         view()
                                             .absolute()
                                             .inset_0()
-                                            .rounded(px(radius::CONTROL))
+                                            .rounded(px(8.0))
                                             .border_1()
                                             .border_color(theme::glass_rim)
                                             .pointer_events(PointerEvents::None),
@@ -423,7 +578,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                     view()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .gap_0p5()
+                                        .gap(px(1.0))
                                         .child(
                                             text(move || {
                                                 store.current_track.with(|t| match t {
@@ -432,7 +587,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                 })
                                             })
                                             .number_of_lines(1)
-                                            .text_size(px(14.5))
+                                            .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .letter_spacing(px(-0.15))
                                             .text_color(theme::fg),
@@ -443,9 +598,9 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                 .min_w(px(0.0))
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1p5()
+                                                .gap_1()
                                                 .child(when(is_loading, move || {
-                                                    loading_spinner(11.0, theme::muted_fg)
+                                                    loading_spinner(10.0, theme::muted_fg)
                                                 }))
                                                 .child(
                                                     text(move || {
@@ -475,7 +630,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                     .flex_1()
                                                     .min_w(px(0.0))
                                                     .number_of_lines(1)
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(11.5))
                                                     .text_color(move || {
                                                         if matches!(
                                                             store.playback_status.get(),
@@ -494,7 +649,6 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_0p5()
                                 .flex_shrink_0()
                                 .child(
                                     button()
@@ -508,7 +662,10 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                 store.t("player.play")
                                             })
                                         })
-                                        .on_press(move || store.toggle_play())
+                                        .on_press(move || {
+                                            motion::haptic_light();
+                                            store.toggle_play();
+                                        })
                                         .min_w(px(44.0))
                                         .min_h(px(44.0))
                                         .items_center()
@@ -523,7 +680,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                         })
                                         .child(
                                             view()
-                                                .size(px(36.0))
+                                                .size(px(32.0))
                                                 .rounded_full()
                                                 .items_center()
                                                 .justify_center()
@@ -544,7 +701,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                 .pointer_events(PointerEvents::None)
                                                 .child(
                                                     when(is_loading, move || {
-                                                        loading_spinner(16.0, move || {
+                                                        loading_spinner(14.0, move || {
                                                             theme::mini_player_accent(
                                                                 store.current_accent.get(),
                                                             )
@@ -552,7 +709,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                     })
                                                     .otherwise(move || {
                                                         view()
-                                                            .size(px(19.0))
+                                                            .size(px(16.0))
                                                             .items_center()
                                                             .justify_center()
                                                             .pointer_events(PointerEvents::None)
@@ -577,7 +734,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                                     )
                                                                     .child(icon_reactive(
                                                                         Icon::Play,
-                                                                        17.0,
+                                                                        15.0,
                                                                         move || {
                                                                             theme::mini_player_accent(
                                                                                 store
@@ -607,7 +764,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                                     )
                                                                     .child(icon_reactive(
                                                                         Icon::Pause,
-                                                                        17.0,
+                                                                        15.0,
                                                                         move || {
                                                                             theme::mini_player_accent(
                                                                                 store
@@ -626,7 +783,10 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                         Icon::Next,
                                         move || theme::fg().opacity(0.84),
                                         move || store.t("player.next"),
-                                        move || store.next_track(),
+                                        move || {
+                                            motion::haptic_light();
+                                            store.next_track();
+                                        },
                                     )
                                     .test_id("phone-next-btn"),
                                 ),
@@ -635,8 +795,8 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
-                        .h(px(2.5))
-                        .bg(move || theme::track_rail().opacity(0.65))
+                        .h(px(2.0))
+                        .bg(move || theme::track_rail().opacity(0.6))
                         .child(
                             view()
                                 .absolute()
@@ -644,7 +804,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                 .bottom_0()
                                 .left_0()
                                 .w(move || relative(buffered_ratio.get()))
-                                .bg(move || theme::track_buffered().opacity(0.55)),
+                                .bg(move || theme::track_buffered().opacity(0.5)),
                         )
                         .child(
                             view()
@@ -671,11 +831,15 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_around()
-                .pt_1p5()
-                .pb(move || px(safe_area().bottom.0 + 4.0))
-                .pl(move || px(safe_area().left.0 + 8.0))
-                .pr(move || px(safe_area().right.0 + 8.0))
-                .bg(theme::card)
+                .pt_1()
+                .pb(move || px(safe_area().bottom.0 + 2.0))
+                .pl(move || px(safe_area().left.0 + 6.0))
+                .pr(move || px(safe_area().right.0 + 6.0))
+                .bg(theme::glass_bar)
+                .style_when(
+                    move || !store.now_playing_open.get(),
+                    |s| s.backdrop_blur(px(24.0)),
+                )
                 .border_t_1()
                 .border_color(theme::border)
                 .child(phone_tab_item(
@@ -733,7 +897,10 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                     |r| {
                         matches!(
                             r,
-                            Route::Settings | Route::SettingsDetail(_) | Route::Plugins
+                            Route::Settings
+                                | Route::SettingsDetail(_)
+                                | Route::PluginDetail { .. }
+                                | Route::Plugins
                         )
                     },
                     || Route::Settings,
@@ -767,34 +934,64 @@ fn phone_tab_item(
     make_route: fn() -> Route,
 ) -> impl IntoElement {
     let active = computed(move || store.route.with(is_active));
+    let icon_scale = animated_value(1.0);
+    let was_active = stored(untracked(|| active.get()));
+    effect(move || {
+        let now = active.get();
+        if was_active.replace(now) != now && now && !reduce_motion() {
+            icon_scale.set(0.88);
+            motion::animate_spring(&icon_scale, 1.0, motion::spring_snappy());
+        }
+    });
 
     button()
         .test_id(test_id)
         .selected(active)
         .accessibility_label(move || Some(store.t(label_key)))
-        .on_press(move || store.switch_tab(make_route()))
+        .on_press(move || {
+            motion::haptic_selection();
+            store.switch_tab(make_route());
+        })
         .flex_1()
         .min_w(px(44.0))
-        .min_h(px(48.0))
-        .py_1()
+        .min_h(px(44.0))
+        .py_0p5()
         .items_center()
         .justify_center()
-        .gap_0p5()
+        .gap(px(2.0))
         .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
-        .active(|s| s.bg(theme::hover).scale(motion::press_scale))
+        .active(|s| s.scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-        .child(icon_reactive(glyph, 21.0, move || {
-            if active.get() {
-                theme::primary()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(
+            view()
+                .w(px(44.0))
+                .h(px(24.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if active.get() {
+                        theme::primary_soft()
+                    } else {
+                        colors::TRANSPARENT
+                    }
+                })
+                .transition_colors()
+                .duration(move || motion::transition_ms(160.0))
+                .bind_scale(&icon_scale)
+                .child(icon_reactive(glyph, 18.5, move || {
+                    if active.get() {
+                        theme::primary()
+                    } else {
+                        theme::muted_fg()
+                    }
+                })),
+        )
         .child(
             text(move || store.t(label_key))
                 .number_of_lines(1)
-                .text_size(px(10.5))
+                .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
@@ -836,6 +1033,14 @@ fn resolve_phone_route_title(store: AppStore) -> SharedString {
             })
             .unwrap_or_else(|| store.t("nav.podcasts")),
         Route::SettingsDetail(section) => store.t(section.title_key()),
+        Route::PluginDetail { ref id } => store
+            .plugins
+            .with(|list| {
+                list.iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| SharedString::from(p.name.clone()))
+            })
+            .unwrap_or_else(|| store.t("settings.section.plugins")),
         other => store.t(other.title_key()),
     }
 }

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{SelectItem, button, input};
+use nsh_base::{SelectItem, button, input, tab, tabs};
 use nsh_core::element::desktop::title_bar;
 use nsh_core::geometry::percentage;
 use nsh_core::prelude::*;
@@ -34,7 +34,7 @@ use nsh_music_plugin::{
 };
 use qrcode::{Color as QrColor, QrCode};
 
-use crate::pages::{PagesOwner, page_scroll, refresh_pill_button};
+use crate::pages::{PagesOwner, page_scroll, page_scroll_refreshable, refresh_pill_button};
 use crate::state::{
     ActiveModal, AppStore, AppUpdateState, NowPlayingMode, NowPlayingStageStyle, RelaunchStrategy,
     Route, SettingsSection, web_cookies,
@@ -42,9 +42,9 @@ use crate::state::{
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
     DeviceForm, Elevated, Elevation, Icon, compat_badge_text, confirm_destructive, empty_state,
-    empty_state_with_actions, format_bytes, ghost_button, icon, icon_button_sized, loading_spinner,
-    motion, pill_button, primary_button, styled_input, styled_multiline_input, styled_select,
-    styled_slider, styled_switch, theme,
+    empty_state_with_actions, format_bytes, ghost_button, icon, icon_button_sized, icon_reactive,
+    loading_spinner, motion, pill_button, primary_button, styled_input, styled_multiline_input,
+    styled_select, styled_slider, styled_switch, theme,
 };
 
 const WEB_SIGN_IN_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
@@ -167,13 +167,52 @@ pub fn settings_detail_page(store: AppStore, form: DeviceForm, section: Settings
     let body = view()
         .test_id("phone-settings-detail")
         .w_full()
-        .gap_5()
+        .gap(px(if form.is_phone() { 14.0 } else { 20.0 }))
         .child(dynamic(move || {
             let _loc = store.locale.get();
-            untracked(move || render_section_pane(store, form, section, "").into_element())
+            untracked(move || render_section_pane(store, form, section, "", None).into_element())
         }));
 
-    page_scroll(form, body)
+    if section == SettingsSection::Plugins {
+        page_scroll_refreshable(form, body, store.plugin_busy, move || {
+            store.refresh_sources();
+        })
+    } else {
+        page_scroll(form, body)
+    }
+}
+
+/// Renders the Level-3 deeper single-plugin detail page (`Route::PluginDetail { id }`)
+/// showing standard overview, custom `plugin.settings` form, network proxy, and management actions.
+pub fn plugin_detail_page(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
+    let tasks = PagesOwner::capture();
+    let mobile_ui = is_mobile_ui(store, form);
+    let pid_check = plugin_id.clone();
+
+    // Auto-pop cleanly if the plugin is uninstalled while viewing its detail page.
+    effect(move || {
+        let exists = store
+            .plugins
+            .with(|list| list.iter().any(|p| p.id == pid_check));
+        if !exists
+            && matches!(
+                store.route.get_untracked(),
+                Route::PluginDetail { ref id } if id == &pid_check
+            )
+        {
+            let _ = store.go_back();
+        }
+    });
+
+    page_scroll(
+        form,
+        view()
+            .test_id("plugin-detail-page")
+            .w_full()
+            .child(plugin_detail_view(
+                store, form, tasks, plugin_id, mobile_ui, None,
+            )),
+    )
 }
 
 /// Renders the Desktop Settings child window content (`src/shell/desktop.rs`):
@@ -183,6 +222,7 @@ pub fn settings_detail_page(store: AppStore, form: DeviceForm, section: Settings
 pub fn settings_window_content(store: AppStore) -> View {
     store.refresh_cache_stats();
     let filter_query = signal(String::new());
+    let selected_plugin = signal(None::<String>);
     let form = DeviceForm::Desktop;
 
     let top_drag_bar = view()
@@ -218,6 +258,17 @@ pub fn settings_window_content(store: AppStore) -> View {
                     text(move || {
                         if filter_query.with(|q| !q.trim().is_empty()) {
                             store.t("nav.search")
+                        } else if store.settings_section.get() == SettingsSection::Plugins
+                            && let Some(pid) = selected_plugin.get()
+                        {
+                            store
+                                .plugins
+                                .with(|list| {
+                                    list.iter()
+                                        .find(|p| p.id == pid)
+                                        .map(|p| SharedString::from(p.name.clone()))
+                                })
+                                .unwrap_or_else(|| store.t("settings.section.plugins"))
                         } else {
                             store.t(store.settings_section.get().title_key())
                         }
@@ -232,6 +283,7 @@ pub fn settings_window_content(store: AppStore) -> View {
                     move || {
                         filter_query.with(|q| q.trim().is_empty())
                             && store.settings_section.get() == SettingsSection::Plugins
+                            && selected_plugin.with(Option::is_none)
                     },
                     move || {
                         view().window_drag(false).child(
@@ -284,7 +336,13 @@ pub fn settings_window_content(store: AppStore) -> View {
         );
 
     for section in SettingsSection::ALL {
-        sidebar = sidebar.child(settings_nav_item(store, section, filter_query, false));
+        sidebar = sidebar.child(settings_nav_item(
+            store,
+            section,
+            filter_query,
+            selected_plugin,
+            false,
+        ));
     }
 
     let detail_pane = view()
@@ -305,7 +363,12 @@ pub fn settings_window_content(store: AppStore) -> View {
                         .pt_5()
                         .pb_8()
                         .gap_5()
-                        .child(settings_detail_body(store, form, filter_query)),
+                        .child(settings_detail_body(
+                            store,
+                            form,
+                            filter_query,
+                            selected_plugin,
+                        )),
                 ),
         );
 
@@ -330,6 +393,7 @@ pub fn settings_window_content(store: AppStore) -> View {
 /// Renders the iPadOS 2-column split Settings screen (`DeviceForm::Pad`).
 fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
     let filter_query = signal(String::new());
+    let selected_plugin = signal(None::<String>);
 
     let mut sidebar = view()
         .test_id("settings-sidebar")
@@ -339,7 +403,7 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
         .pl(move || px(12.0 + safe_area().left.0))
         .pr_3()
         .pt_4()
-        .pb(move || px(104.0 + safe_area().bottom.0))
+        .pb(px(20.0))
         .gap_1p5()
         .bg(theme::sidebar)
         .border_r_1()
@@ -361,7 +425,13 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
         );
 
     for section in SettingsSection::ALL {
-        sidebar = sidebar.child(settings_nav_item(store, section, filter_query, true));
+        sidebar = sidebar.child(settings_nav_item(
+            store,
+            section,
+            filter_query,
+            selected_plugin,
+            true,
+        ));
     }
 
     let detail_pane = view()
@@ -382,12 +452,30 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
                         .pl_6()
                         .pr(move || px(24.0 + safe_area().right.0))
                         .pt_5()
-                        .pb(move || px(112.0 + safe_area().bottom.0))
+                        .pb(move || {
+                            let kb = keyboard_height().0;
+                            if kb > safe_area().bottom.0 + 24.0 {
+                                px(24.0 + kb)
+                            } else {
+                                px(24.0)
+                            }
+                        })
                         .gap_5()
                         .child(
                             text(move || {
                                 if filter_query.with(|q| !q.trim().is_empty()) {
                                     store.t("nav.search")
+                                } else if store.settings_section.get() == SettingsSection::Plugins
+                                    && let Some(pid) = selected_plugin.get()
+                                {
+                                    store
+                                        .plugins
+                                        .with(|list| {
+                                            list.iter()
+                                                .find(|p| p.id == pid)
+                                                .map(|p| SharedString::from(p.name.clone()))
+                                        })
+                                        .unwrap_or_else(|| store.t("settings.section.plugins"))
                                 } else {
                                     store.t(store.settings_section.get().title_key())
                                 }
@@ -397,7 +485,12 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::fg),
                         )
-                        .child(settings_detail_body(store, form, filter_query)),
+                        .child(settings_detail_body(
+                            store,
+                            form,
+                            filter_query,
+                            selected_plugin,
+                        )),
                 ),
         );
 
@@ -496,7 +589,7 @@ fn phone_settings_list(store: AppStore, form: DeviceForm) -> View {
             if q.is_empty() {
                 untracked(|| grouped_menu.clone().into_element())
             } else {
-                untracked(move || render_search_results(store, form, &q).into_element())
+                untracked(move || render_search_results(store, form, &q, None).into_element())
             }
         }));
 
@@ -518,7 +611,7 @@ fn phone_settings_group(header: impl IntoReactive<SharedString>, rows: Vec<View>
     let mut card = Elevated::elevation(
         view()
             .w_full()
-            .rounded(px(radius::XL))
+            .rounded(px(radius::LG))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border)
@@ -530,7 +623,7 @@ fn phone_settings_group(header: impl IntoReactive<SharedString>, rows: Vec<View>
             card = card.child(
                 view()
                     .w_full()
-                    .pl(px(60.0))
+                    .pl(px(52.0))
                     .child(view().w_full().h(px(1.0)).bg(theme::border)),
             );
         }
@@ -538,13 +631,13 @@ fn phone_settings_group(header: impl IntoReactive<SharedString>, rows: Vec<View>
     }
     view()
         .w_full()
-        .gap_1p5()
+        .gap_1()
         .child(
             text(header)
-                .px_2()
-                .text_size(px(font_size::MICRO))
+                .px_1p5()
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(0.6))
+                .letter_spacing(px(0.5))
                 .text_color(theme::muted_fg),
         )
         .child(card)
@@ -561,17 +654,18 @@ fn phone_settings_row(
         button()
             .test_id(phone_row_test_id(section))
             .on_press(move || {
+                motion::haptic_selection();
                 store.settings_section.set(section);
                 store.navigate(Route::SettingsDetail(section));
             })
             .w_full()
-            .min_h(px(56.0))
-            .px_4()
-            .py_2p5()
+            .min_h(px(48.0))
+            .px_3p5()
+            .py_1p5()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap_2p5()
             .bg(colors::TRANSPARENT)
             .transition_colors()
             .duration(move || motion::transition_ms(130.0))
@@ -584,16 +678,16 @@ fn phone_settings_row(
                     .min_w(px(0.0))
                     .flex_row()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
                         view()
-                            .size(px(32.0))
+                            .size(px(28.0))
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.0))
+                            .rounded(px(7.0))
                             .bg(move || phone_section_badge_colors(section).0)
-                            .child(icon(glyph, 16.0, phone_section_badge_colors(section).1)),
+                            .child(icon(glyph, 14.5, phone_section_badge_colors(section).1)),
                     )
                     .child(
                         text(move || store.t(title_key))
@@ -610,14 +704,14 @@ fn phone_settings_row(
                     .flex_shrink_0()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         text(value_label)
                             .number_of_lines(1)
                             .text_size(px(font_size::CAPTION))
                             .text_color(theme::muted_fg),
                     )
-                    .child(icon(Icon::ChevronRight, 16.0, colors::MUTED_FOREGROUND)),
+                    .child(icon(Icon::ChevronRight, 14.0, colors::MUTED_FOREGROUND)),
             ),
     )
 }
@@ -629,8 +723,8 @@ fn phone_settings_row(
 /// Single-border search input using borderless `nsh_base::input()` inside one
 /// cleanly bordered container (matching `src/shell/desktop.rs` & `ui_settings.go`).
 fn settings_search_field(store: AppStore, filter_query: Signal<String>, touch_sized: bool) -> View {
-    let field_h = if touch_sized { 44.0 } else { 30.0 };
-    let side_pad = if touch_sized { 14.0 } else { 10.0 };
+    let field_h = if touch_sized { 38.0 } else { 30.0 };
+    let side_pad = if touch_sized { 12.0 } else { 10.0 };
     let input_ref = element_ref();
 
     view()
@@ -729,6 +823,7 @@ fn settings_nav_item(
     store: AppStore,
     section: SettingsSection,
     filter_query: Signal<String>,
+    selected_plugin: Signal<Option<String>>,
     touch_sized: bool,
 ) -> impl IntoElement {
     let is_selected = computed(move || {
@@ -741,6 +836,7 @@ fn settings_nav_item(
         .test_id(desktop_nav_test_id(section))
         .on_press(move || {
             filter_query.set(String::new());
+            selected_plugin.set(None);
             store.settings_section.set(section);
             if section == SettingsSection::Cache {
                 store.refresh_cache_stats();
@@ -803,22 +899,45 @@ fn settings_nav_item(
         )
 }
 
-fn settings_detail_body(store: AppStore, form: DeviceForm, filter_query: Signal<String>) -> View {
+fn settings_detail_body(
+    store: AppStore,
+    form: DeviceForm,
+    filter_query: Signal<String>,
+    selected_plugin: Signal<Option<String>>,
+) -> View {
+    // Reset sub-page selection whenever leaving Plugins or typing a search filter.
+    effect(move || {
+        let sec = store.settings_section.get();
+        let searching = filter_query.with(|q| !q.trim().is_empty());
+        if (sec != SettingsSection::Plugins || searching)
+            && selected_plugin.with_untracked(Option::is_some)
+        {
+            selected_plugin.set(None);
+        }
+    });
+
     view().w_full().child(dynamic(move || {
         let q = filter_query.get().trim().to_ascii_lowercase();
         let active_section = store.settings_section.get();
         let _loc = store.locale.get();
         untracked(move || {
             if q.is_empty() {
-                render_section_pane(store, form, active_section, "").into_element()
+                render_section_pane(store, form, active_section, "", Some(selected_plugin))
+                    .into_element()
             } else {
-                render_search_results(store, form, &q).into_element()
+                render_search_results(store, form, &q, Some((selected_plugin, filter_query)))
+                    .into_element()
             }
         })
     }))
 }
 
-fn render_search_results(store: AppStore, form: DeviceForm, query: &str) -> View {
+fn render_search_results(
+    store: AppStore,
+    form: DeviceForm,
+    query: &str,
+    desktop_plugin_nav: Option<(Signal<Option<String>>, Signal<String>)>,
+) -> View {
     let mut stack = view().w_full().gap_5();
     let mut visible_count = 0usize;
 
@@ -826,7 +945,7 @@ fn render_search_results(store: AppStore, form: DeviceForm, query: &str) -> View
         stack = stack.child(card);
         visible_count += 1;
     }
-    if let Some(card) = build_plugins_section_filtered(store, form, query) {
+    if let Some(card) = build_plugins_section_filtered(store, form, query, desktop_plugin_nav) {
         stack = stack.child(card);
         visible_count += 1;
     }
@@ -867,10 +986,13 @@ fn render_section_pane(
     form: DeviceForm,
     section: SettingsSection,
     query: &str,
+    selected_plugin: Option<Signal<Option<String>>>,
 ) -> View {
     match section {
         SettingsSection::General => build_general_section(store, query).unwrap_or_else(view),
-        SettingsSection::Plugins => plugins_pane_content(store, form, query),
+        SettingsSection::Plugins => {
+            plugins_pane_content(store, form, query, false, selected_plugin, None)
+        }
         SettingsSection::Playback => {
             build_playback_section(store, form, query).unwrap_or_else(view)
         }
@@ -966,67 +1088,58 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
         return None;
     }
 
-    let mut body = view().w_full().gap_4();
+    let is_phone = theme::detect_device_form().is_phone();
+    let mut body = view().w_full().gap(px(if is_phone { 12.0 } else { 16.0 }));
 
     if show_locale {
-        body = body.child(setting_row(
+        body = body.child(setting_option_group(
             move || store.t("settings.locale"),
-            None,
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(pill_button(
+            is_phone,
+            vec![
+                SettingsOption::new(
                     move || store.t("settings.locale.zh_cn"),
                     move || store.locale.get() == Locale::ZhCn,
                     move || store.set_locale(Locale::ZhCn),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("settings.locale.en"),
                     move || store.locale.get() == Locale::En,
                     move || store.set_locale(Locale::En),
-                )),
+                ),
+            ],
         ));
     }
 
     if show_theme {
-        body = body.child(setting_row(
+        body = body.child(setting_option_group(
             move || store.t("settings.theme"),
-            None,
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(pill_button(
+            is_phone,
+            vec![
+                SettingsOption::new(
                     move || store.t("settings.theme.system"),
                     move || store.theme_override.get() == ThemeMode::System,
                     move || store.set_theme(ThemeMode::System),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("settings.theme.light"),
                     move || store.theme_override.get() == ThemeMode::Light,
                     move || store.set_theme(ThemeMode::Light),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("settings.theme.dark"),
                     move || store.theme_override.get() == ThemeMode::Dark,
                     move || store.set_theme(ThemeMode::Dark),
-                )),
+                ),
+            ],
         ));
     }
 
     if show_player_style {
-        body = body.child(setting_row(
+        body = body.child(setting_option_group(
             move || store.t("settings.default_player_style"),
-            None,
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(pill_button(
+            is_phone,
+            vec![
+                SettingsOption::new(
                     move || store.t("now_playing.mode.cover"),
                     move || {
                         store
@@ -1034,8 +1147,8 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_player_style == PlayerStyle::Cover)
                     },
                     move || store.set_now_playing_mode(NowPlayingMode::Cover),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("now_playing.mode.vinyl"),
                     move || {
                         store
@@ -1043,8 +1156,8 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_player_style == PlayerStyle::Vinyl)
                     },
                     move || store.set_now_playing_mode(NowPlayingMode::Vinyl),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("now_playing.mode.cassette"),
                     move || {
                         store
@@ -1052,20 +1165,17 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_player_style == PlayerStyle::Cassette)
                     },
                     move || store.set_now_playing_mode(NowPlayingMode::Cassette),
-                )),
+                ),
+            ],
         ));
     }
 
     if show_stage_style {
-        body = body.child(setting_row(
+        body = body.child(setting_option_group(
             move || store.t("settings.default_stage_style"),
-            None,
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(pill_button(
+            is_phone,
+            vec![
+                SettingsOption::new(
                     move || store.t("now_playing.stage.flow"),
                     move || {
                         store
@@ -1073,8 +1183,8 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_stage_style == StageStyle::Flow)
                     },
                     move || store.set_stage_style(NowPlayingStageStyle::Flow),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("now_playing.stage.steps"),
                     move || {
                         store
@@ -1082,8 +1192,8 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_stage_style == StageStyle::Steps)
                     },
                     move || store.set_stage_style(NowPlayingStageStyle::Steps),
-                ))
-                .child(pill_button(
+                ),
+                SettingsOption::new(
                     move || store.t("now_playing.stage.tilt"),
                     move || {
                         store
@@ -1091,11 +1201,13 @@ fn build_general_section(store: AppStore, query: &str) -> Option<View> {
                             .with(|s| s.default_stage_style == StageStyle::Tilt)
                     },
                     move || store.set_stage_style(NowPlayingStageStyle::Tilt),
-                )),
+                ),
+            ],
         ));
     }
 
-    Some(settings_card(
+    Some(settings_card_labeled(
+        !query.is_empty(),
         move || store.t("settings.section.general"),
         Icon::Sliders,
         body,
@@ -1308,7 +1420,8 @@ fn build_playback_section(store: AppStore, form: DeviceForm, query: &str) -> Opt
         }
     }
 
-    Some(settings_card(
+    Some(settings_card_labeled(
+        !query.is_empty(),
         move || store.t("settings.section.playback"),
         Icon::Music,
         body,
@@ -1437,7 +1550,8 @@ fn build_cache_section(store: AppStore, form: DeviceForm, query: &str) -> Option
         .disabled(move || store.cache_used_bytes.get() == 0),
     );
 
-    Some(settings_card(
+    Some(settings_card_labeled(
+        !query.is_empty(),
         move || store.t("settings.section.cache"),
         Icon::Database,
         view().w_full().gap_4().child(limit_row).child(usage_row),
@@ -1538,7 +1652,8 @@ fn build_experiments_section(store: AppStore, query: &str) -> Option<View> {
         ));
     }
 
-    Some(settings_card(
+    Some(settings_card_labeled(
+        !query.is_empty(),
         move || store.t("settings.section.experiments"),
         Icon::Sparkles,
         body,
@@ -1571,74 +1686,92 @@ fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option
     let app_version = format!("{} v{}", store.t("app.name"), env!("CARGO_PKG_VERSION"));
     let engine_summary = audio_engine_summary(store);
 
+    let is_phone = form.is_phone();
     let update_btn = button()
+        .group()
         .test_id("about-check-update-btn")
-        .on_press(move || match store.app_update_state.get_untracked() {
-            AppUpdateState::Available(_)
-            | AppUpdateState::Downloading { .. }
-            | AppUpdateState::Installing { .. }
-            | AppUpdateState::ReadyToRestart { .. } => {
-                store.open_modal(ActiveModal::AppUpdate);
-            }
-            AppUpdateState::Checking => {}
-            AppUpdateState::Idle
-            | AppUpdateState::UpToDate { .. }
-            | AppUpdateState::Failed { .. } => {
-                store.check_app_update(true);
+        .on_press(move || {
+            motion::haptic_light();
+            match store.app_update_state.get_untracked() {
+                AppUpdateState::Available(_)
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
+                | AppUpdateState::ReadyToRestart { .. } => {
+                    store.open_modal(ActiveModal::AppUpdate);
+                }
+                AppUpdateState::Checking => {}
+                AppUpdateState::Idle
+                | AppUpdateState::UpToDate { .. }
+                | AppUpdateState::Failed { .. } => {
+                    store.check_app_update(true);
+                }
             }
         })
         .disabled(move || matches!(store.app_update_state.get(), AppUpdateState::Checking))
         .min_h(px(form.min_touch_target()))
-        .px_3p5()
-        .py_1p5()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .rounded(px(radius::CONTROL))
-        .bg(move || match store.app_update_state.get() {
-            AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                theme::primary_soft()
-            }
-            _ => theme::secondary(),
-        })
-        .border_1()
-        .border_color(move || match store.app_update_state.get() {
-            AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                theme::primary().opacity(0.35)
-            }
-            _ => theme::border(),
-        })
-        .hover(|s| s.bg(theme::accent))
+        .justify_center()
+        .rounded_full()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
+        .duration(move || motion::transition_ms(140.0))
         .active(|s| s.scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .disabled_style(|s| s.opacity(0.6))
-        .child(when(
-            move || store.app_update_state.with(AppUpdateState::is_busy),
-            || loading_spinner(14.0, colors::PRIMARY),
-        ))
         .child(
-            text(move || match store.app_update_state.get() {
-                AppUpdateState::Checking => store.t("update.checking"),
-                AppUpdateState::Available(info) => store.t_fmt(
-                    "update.available_badge",
-                    &[("version", &info.latest_version)],
+            view()
+                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .px(px(if is_phone { 12.0 } else { 14.0 }))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(if is_phone {
+                    radius::PILL
+                } else {
+                    radius::CONTROL
+                }))
+                .bg(move || match store.app_update_state.get() {
+                    AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                        theme::primary_soft()
+                    }
+                    _ => theme::secondary(),
+                })
+                .border_1()
+                .border_color(move || match store.app_update_state.get() {
+                    AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                        theme::primary().opacity(0.35)
+                    }
+                    _ => theme::border(),
+                })
+                .group_hover(|s| s.bg(theme::accent))
+                .child(when(
+                    move || store.app_update_state.with(AppUpdateState::is_busy),
+                    || loading_spinner(13.0, colors::PRIMARY),
+                ))
+                .child(
+                    text(move || match store.app_update_state.get() {
+                        AppUpdateState::Checking => store.t("update.checking"),
+                        AppUpdateState::Available(info) => store.t_fmt(
+                            "update.available_badge",
+                            &[("version", &info.latest_version)],
+                        ),
+                        AppUpdateState::Downloading { .. } => store.t("update.downloading_simple"),
+                        AppUpdateState::Installing { .. } => store.t("update.installing"),
+                        AppUpdateState::ReadyToRestart { .. } => store.t("update.restart_now"),
+                        AppUpdateState::Idle
+                        | AppUpdateState::UpToDate { .. }
+                        | AppUpdateState::Failed { .. } => store.t("update.check"),
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || match store.app_update_state.get() {
+                        AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                            theme::primary()
+                        }
+                        _ => theme::fg(),
+                    }),
                 ),
-                AppUpdateState::Downloading { .. } => store.t("update.downloading_simple"),
-                AppUpdateState::Installing { .. } => store.t("update.installing"),
-                AppUpdateState::ReadyToRestart { .. } => store.t("update.restart_now"),
-                AppUpdateState::Idle
-                | AppUpdateState::UpToDate { .. }
-                | AppUpdateState::Failed { .. } => store.t("update.check"),
-            })
-            .number_of_lines(1)
-            .text_size(px(font_size::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || match store.app_update_state.get() {
-                AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                    theme::primary()
-                }
-                _ => theme::fg(),
-            }),
         );
 
     let mut body = view()
@@ -1670,7 +1803,8 @@ fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option
         ));
     }
 
-    Some(settings_card(
+    Some(settings_card_labeled(
+        !query.is_empty(),
         move || store.t("settings.section.about"),
         Icon::Info,
         body,
@@ -1681,7 +1815,12 @@ fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option
 // Unified Plugins section inside Settings
 // -----------------------------------------------------------------------------
 
-fn build_plugins_section_filtered(store: AppStore, form: DeviceForm, query: &str) -> Option<View> {
+fn build_plugins_section_filtered(
+    store: AppStore,
+    form: DeviceForm,
+    query: &str,
+    desktop_plugin_nav: Option<(Signal<Option<String>>, Signal<String>)>,
+) -> Option<View> {
     let plugins_title = store.t("settings.section.plugins");
     let install_lbl = store.t("plugins.install");
     let compat_lbl = store.t("plugins.mobile_virtual_compat");
@@ -1714,7 +1853,18 @@ fn build_plugins_section_filtered(store: AppStore, form: DeviceForm, query: &str
     }
 
     let filter = if section_hit { "" } else { query };
-    Some(plugins_pane_content(store, form, filter))
+    let (sel_sig, clear_query) = match desktop_plugin_nav {
+        Some((sel, q)) => (Some(sel), Some(q)),
+        None => (None, None),
+    };
+    Some(plugins_pane_content(
+        store,
+        form,
+        filter,
+        true,
+        sel_sig,
+        clear_query,
+    ))
 }
 
 fn plugin_matches_query(plugin: &PluginSummary, query: &str) -> bool {
@@ -1736,9 +1886,83 @@ fn plugin_matches_query(plugin: &PluginSummary, query: &str) -> bool {
     })
 }
 
-fn plugins_pane_content(store: AppStore, form: DeviceForm, query: &str) -> View {
+fn plugins_pane_content(
+    store: AppStore,
+    form: DeviceForm,
+    query: &str,
+    show_mobile_header: bool,
+    selected_plugin: Option<Signal<Option<String>>>,
+    clear_search_on_open: Option<Signal<String>>,
+) -> View {
     let tasks = PagesOwner::capture();
     let mobile_ui = is_mobile_ui(store, form);
+    let query_owned = query.to_owned();
+    let is_phone = form.is_phone();
+
+    let open_detail_for_id: Rc<dyn Fn(String)> = Rc::new(move |pid: String| {
+        motion::haptic_selection();
+        if let Some(sel) = selected_plugin {
+            if let Some(q) = clear_search_on_open {
+                q.set(String::new());
+            }
+            store.settings_section.set(SettingsSection::Plugins);
+            sel.set(Some(pid));
+        } else {
+            store.navigate(Route::PluginDetail { id: pid });
+        }
+    });
+
+    if let Some(sel) = selected_plugin
+        && clear_search_on_open.is_none()
+    {
+        let open_detail_list = Rc::clone(&open_detail_for_id);
+        let q_clone = query_owned.clone();
+        return view().w_full().child(dynamic(move || {
+            let active_pid = sel.get();
+            let q_inner = q_clone.clone();
+            let open_inner = Rc::clone(&open_detail_list);
+            untracked(move || match active_pid {
+                Some(pid) => {
+                    plugin_detail_view(store, form, tasks, pid, mobile_ui, Some(sel)).into_element()
+                }
+                None => plugins_list_body(
+                    store,
+                    form,
+                    tasks,
+                    &q_inner,
+                    show_mobile_header,
+                    mobile_ui,
+                    is_phone,
+                    open_inner,
+                )
+                .into_element(),
+            })
+        }));
+    }
+
+    plugins_list_body(
+        store,
+        form,
+        tasks,
+        &query_owned,
+        show_mobile_header,
+        mobile_ui,
+        is_phone,
+        open_detail_for_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plugins_list_body(
+    store: AppStore,
+    form: DeviceForm,
+    tasks: PagesOwner,
+    query: &str,
+    show_mobile_header: bool,
+    mobile_ui: bool,
+    is_phone: bool,
+    on_open_detail: Rc<dyn Fn(String)>,
+) -> View {
     let query_owned = query.to_owned();
 
     let busy_banner = when(
@@ -1798,12 +2022,11 @@ fn plugins_pane_content(store: AppStore, form: DeviceForm, query: &str) -> View 
         },
     );
 
-    let is_phone = form.is_phone();
     let virtual_compat_card = Elevated::elevation(
         view()
             .w_full()
-            .p(px(if is_phone { 15.0 } else { 18.0 }))
-            .rounded(px(radius::XL))
+            .p(px(if is_phone { 14.0 } else { 18.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
@@ -1851,76 +2074,113 @@ fn plugins_pane_content(store: AppStore, form: DeviceForm, query: &str) -> View 
             ),
     );
 
-    let installed_section = settings_card(
-        move || store.t("settings.section.plugins"),
-        Icon::Plugin,
-        view().w_full().child(dynamic(move || {
-            let plugins = store.plugins.get();
-            let sources = store.sources.get();
-            let _loc = store.locale.get();
-            let _virtual_compat = store.settings.with(|s| s.mobile_virtual_compat);
-            let q = query_owned.clone();
-            untracked(move || {
-                let filtered: Vec<PluginSummary> = plugins
-                    .into_iter()
-                    .filter(|p| plugin_matches_query(p, &q))
-                    .collect();
+    let list_body = view().w_full().child(dynamic(move || {
+        let plugins = store.plugins.get();
+        let sources = store.sources.get();
+        let _loc = store.locale.get();
+        let _virtual_compat = store.settings.with(|s| s.mobile_virtual_compat);
+        let q = query_owned.clone();
+        let open_detail = Rc::clone(&on_open_detail);
+        untracked(move || {
+            let filtered: Vec<PluginSummary> = plugins
+                .into_iter()
+                .filter(|p| plugin_matches_query(p, &q))
+                .collect();
 
-                if filtered.is_empty() {
-                    let empty_sub = if mobile_ui {
-                        store.t("dialog.install_plugin.desc")
-                    } else {
-                        store.t("plugins.empty_subtitle")
-                    };
-                    let actions = view()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .flex_wrap()
-                        .gap_2p5()
-                        .child(
-                            primary_button(
-                                move || store.t("plugins.from_github"),
-                                move || store.open_modal(ActiveModal::InstallPlugin),
-                            )
-                            .min_h(px(form.min_touch_target())),
+            if filtered.is_empty() {
+                let empty_sub = if mobile_ui {
+                    store.t("dialog.install_plugin.desc")
+                } else {
+                    store.t("plugins.empty_subtitle")
+                };
+                let actions = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .child(
+                        primary_button(
+                            move || store.t("plugins.from_github"),
+                            move || store.open_modal(ActiveModal::InstallPlugin),
                         )
-                        .child(
-                            ghost_button(
-                                move || store.t("plugins.from_zip"),
-                                move || store.pick_and_stage_plugin_zip(),
-                            )
-                            .min_h(px(form.min_touch_target())),
-                        );
-                    return empty_state_with_actions(
-                        Icon::Plugin,
-                        store.t("plugins.empty_title"),
-                        empty_sub,
-                        actions,
+                        .min_h(px(form.min_touch_target())),
                     )
+                    .child(
+                        ghost_button(
+                            move || store.t("plugins.from_zip"),
+                            move || store.pick_and_stage_plugin_zip(),
+                        )
+                        .min_h(px(form.min_touch_target())),
+                    );
+                let empty = empty_state_with_actions(
+                    Icon::Plugin,
+                    store.t("plugins.empty_title"),
+                    empty_sub,
+                    actions,
+                );
+                if is_phone {
+                    return Elevated::elevation(
+                        view()
+                            .w_full()
+                            .rounded(px(radius::LG))
+                            .bg(theme::card)
+                            .border_1()
+                            .border_color(theme::border),
+                        Elevation::Subtle,
+                    )
+                    .child(empty)
                     .into_element();
                 }
+                return empty.into_element();
+            }
 
-                let mut list = view().w_full().gap_4();
-                for plugin in filtered {
-                    let source_entry = sources.iter().find(|s| s.info.id == plugin.id).cloned();
-                    list = list.child(plugin_card(
-                        store,
-                        form,
-                        tasks,
-                        plugin,
-                        source_entry,
-                        mobile_ui,
-                    ));
-                }
-                list.into_element()
-            })
-        })),
-    );
+            let mut list = view().w_full().gap(px(if is_phone { 10.0 } else { 12.0 }));
+            for plugin in filtered {
+                let source_entry = sources.iter().find(|s| s.info.id == plugin.id).cloned();
+                list = list.child(plugin_card(
+                    store,
+                    form,
+                    tasks,
+                    plugin,
+                    source_entry,
+                    Rc::clone(&open_detail),
+                ));
+            }
+            list.into_element()
+        })
+    }));
+
+    // On Phone, render each plugin as a crisp top-level card (zero nested double-borders).
+    let installed_section = if is_phone {
+        if show_mobile_header {
+            view()
+                .w_full()
+                .gap_1()
+                .child(
+                    text(move || store.t("settings.section.plugins"))
+                        .px_1p5()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(0.4))
+                        .text_color(theme::muted_fg),
+                )
+                .child(list_body)
+        } else {
+            list_body
+        }
+    } else {
+        settings_card_labeled(
+            show_mobile_header,
+            move || store.t("settings.section.plugins"),
+            Icon::Plugin,
+            list_body,
+        )
+    };
 
     view()
         .w_full()
-        .gap_4()
+        .gap(px(if is_phone { 12.0 } else { 16.0 }))
         .child(import_toolbar(store, form, mobile_ui))
         .child(busy_banner)
         .child(error_banner)
@@ -1930,15 +2190,16 @@ fn plugins_pane_content(store: AppStore, form: DeviceForm, query: &str) -> View 
 
 fn import_toolbar(store: AppStore, form: DeviceForm, mobile_ui: bool) -> View {
     let min_h = px(form.min_touch_target());
+    let is_phone = form.is_phone();
     Elevated::elevation(
         view()
             .w_full()
-            .p_3p5()
+            .p(px(if is_phone { 10.0 } else { 14.0 }))
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap_2p5()
-            .rounded(px(radius::XL))
+            .gap(px(if is_phone { 6.0 } else { 10.0 }))
+            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
@@ -1993,32 +2254,53 @@ fn toolbar_action_button(
     form: DeviceForm,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
+    let is_phone = form.is_phone();
     button()
-        .on_press(on_press)
+        .group()
+        .on_press(move || {
+            motion::haptic_selection();
+            on_press();
+        })
         .min_h(px(form.min_touch_target()))
-        .px_3p5()
-        .py_2()
-        .flex_row()
-        .items_center()
         .justify_center()
-        .gap_2()
-        .rounded(px(radius::CONTROL))
-        .bg(theme::secondary)
-        .border_1()
-        .border_color(theme::border)
-        .transition_all()
+        .rounded_full()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
         .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::accent))
         .active(|s| s.scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .disabled_style(|s| s.opacity(0.45))
-        .child(icon(glyph, 16.0, colors::FOREGROUND))
         .child(
-            text(label)
-                .number_of_lines(1)
-                .text_size(px(font_size::BODY))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::fg),
+            view()
+                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .px(px(if is_phone { 12.0 } else { 14.0 }))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(if is_phone {
+                    radius::PILL
+                } else {
+                    radius::CONTROL
+                }))
+                .bg(theme::secondary)
+                .border_1()
+                .border_color(theme::border)
+                .transition_colors()
+                .duration(move || motion::transition_ms(140.0))
+                .group_hover(|s| s.bg(theme::accent))
+                .child(icon(
+                    glyph,
+                    if is_phone { 14.0 } else { 16.0 },
+                    colors::FOREGROUND,
+                ))
+                .child(
+                    text(label)
+                        .number_of_lines(1)
+                        .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg),
+                ),
         )
 }
 
@@ -2156,28 +2438,239 @@ fn local_music_folders_card(store: AppStore, form: DeviceForm) -> View {
     )
 }
 
+fn plugin_icon_tile(
+    size: f32,
+    icon_size: f32,
+    tile_radius: f32,
+    enabled: bool,
+    loaded: bool,
+    has_error: bool,
+    is_active_source: Reactive<bool>,
+) -> View {
+    let active_bg = is_active_source.clone();
+    let active_border = is_active_source.clone();
+    view()
+        .size(px(size))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(tile_radius))
+        .bg(move || {
+            if has_error {
+                theme::danger_soft()
+            } else if active_bg.get() {
+                theme::primary_soft()
+            } else {
+                theme::secondary()
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if has_error {
+                theme::danger()
+            } else if active_border.get() {
+                theme::primary()
+            } else {
+                theme::border()
+            }
+        })
+        .child(icon_reactive(Icon::Plugin, icon_size, move || {
+            if has_error {
+                colors::DANGER
+            } else if is_active_source.get() {
+                colors::PRIMARY
+            } else if enabled && loaded {
+                colors::FOREGROUND
+            } else {
+                colors::MUTED_FOREGROUND
+            }
+        }))
+}
+
+fn plugin_active_source_badge(
+    store: AppStore,
+    form: DeviceForm,
+    plugin_id: String,
+    is_active_source: Reactive<bool>,
+) -> impl IntoElement {
+    let is_phone = form.is_phone();
+    let min_h = px(form.min_touch_target());
+    when(
+        move || is_active_source.get(),
+        move || {
+            view()
+                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .px(px(if is_phone { 11.0 } else { 12.0 }))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .rounded(px(if is_phone {
+                    radius::PILL
+                } else {
+                    radius::CONTROL
+                }))
+                .bg(theme::primary_soft)
+                .child(icon(Icon::Check, 13.0, colors::PRIMARY))
+                .child(
+                    text(move || store.t("common.enabled"))
+                        .number_of_lines(1)
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::primary),
+                )
+        },
+    )
+    .otherwise(move || {
+        let pid_press = plugin_id.clone();
+        ghost_button(
+            move || store.t("dialog.source_switcher.title"),
+            move || {
+                store.select_source(&pid_press);
+            },
+        )
+        .min_h(min_h)
+    })
+}
+
+fn plugin_sign_in_button(
+    store: AppStore,
+    form: DeviceForm,
+    tasks: PagesOwner,
+    plugin_id: String,
+    supports_qr: bool,
+) -> View {
+    let is_phone = form.is_phone();
+    let min_h = px(form.min_touch_target());
+    let signing_in = signal(false);
+    let pid_check = plugin_id.clone();
+    let pid_signin = plugin_id;
+    let is_signing_in = computed(move || {
+        signing_in.get()
+            || store
+                .signing_in_source
+                .with(|s| s.as_deref() == Some(pid_check.as_str()))
+    });
+
+    view().child(
+        button()
+            .group()
+            .on_press(move || {
+                motion::haptic_light();
+                if supports_qr {
+                    signing_in.set(true);
+                    let mgr = store.plugin_manager();
+                    let source_id = pid_signin.clone();
+                    tasks.spawn(async move {
+                        let sid_bg = source_id.clone();
+                        let qr_res =
+                            blocking(move || mgr.get(&sid_bg).map(|p| p.get_qr_sign_in())).await;
+                        signing_in.set(false);
+                        match qr_res {
+                            Ok(Some(Ok(session))) => {
+                                store.open_modal(ActiveModal::QrSignIn {
+                                    source_id,
+                                    prompt: SignInPrompt {
+                                        qr: session.qr_url,
+                                        text: session.message,
+                                    },
+                                });
+                            }
+                            _ => {
+                                store.sign_in_source(&source_id);
+                            }
+                        }
+                    });
+                } else {
+                    store.sign_in_source(&pid_signin);
+                }
+            })
+            .disabled(move || is_signing_in.get())
+            .min_h(min_h)
+            .min_w(px(if is_phone { 64.0 } else { 84.0 }))
+            .justify_center()
+            .rounded_full()
+            .bg(colors::TRANSPARENT)
+            .transition_transform()
+            .duration(move || motion::transition_ms(140.0))
+            .active(|s| s.scale(motion::press_scale))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+            .disabled_style(|s| s.opacity(0.65))
+            .child(
+                view()
+                    .h(px(if is_phone { 32.0 } else { 34.0 }))
+                    .px(px(if is_phone { 13.0 } else { 15.0 }))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .rounded(px(if is_phone {
+                        radius::PILL
+                    } else {
+                        radius::CONTROL
+                    }))
+                    .bg(theme::primary)
+                    .group_hover(|s| s.bg(theme::primary_hover))
+                    .child(when(
+                        move || is_signing_in.get(),
+                        || loading_spinner(13.0, colors::PRIMARY_FOREGROUND),
+                    ))
+                    .child(
+                        text(move || {
+                            if is_signing_in.get() {
+                                store.t("common.loading")
+                            } else {
+                                store.t("plugins.sign_in")
+                            }
+                        })
+                        .number_of_lines(1)
+                        .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::primary_fg),
+                    ),
+            ),
+    )
+}
+
+fn plugin_signed_in_pill(label: SharedString) -> View {
+    view()
+        .px_2()
+        .py(px(2.5))
+        .rounded_full()
+        .bg(theme::ok_soft)
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(icon(Icon::User, 11.0, colors::OK))
+        .child(
+            text(label)
+                .number_of_lines(1)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::ok),
+        )
+}
+
+/// Standardized plugin card shown in the Plugins list: displays only clean,
+/// scannable standard metadata, critical alerts, quick source/sign-in actions,
+/// and a drill-in trigger to enter the deeper plugin detail page.
 fn plugin_card(
     store: AppStore,
     form: DeviceForm,
     tasks: PagesOwner,
     plugin: PluginSummary,
     source_entry: Option<crate::state::SourceEntry>,
-    mobile_ui: bool,
+    on_open_detail: Rc<dyn Fn(String)>,
 ) -> View {
     let pid = plugin.id.clone();
     let pid_toggle = pid.clone();
     let pid_grant = pid.clone();
-    let pid_update = pid.clone();
-    let pid_reveal = pid.clone();
-    let pid_reload = pid.clone();
-    let pid_config = pid.clone();
-    let pid_signin = pid.clone();
-    let pid_signout = pid.clone();
-    let pid_remove = pid.clone();
-    let signing_in = signal(false);
+    let pid_active = pid.clone();
+    let pid_detail_header = pid.clone();
+    let pid_detail_btn = pid.clone();
+    let open_header = Rc::clone(&on_open_detail);
+    let open_btn = on_open_detail;
 
     let (badge_level, badge_label) = compat_badge_meta(store, &plugin);
-
     let account = source_entry.as_ref().and_then(|e| e.account.clone());
     let signed_in_label: Option<SharedString> = account
         .as_ref()
@@ -2194,18 +2687,25 @@ fn plugin_card(
         .as_ref()
         .is_some_and(|e| e.capabilities.contains("qrSignIn"));
 
-    let github_repo: Option<(String, String)> = match &plugin.source {
-        InstallSource::GitHubRepo { owner, repo, .. } => Some((
-            format!("{owner}/{repo}"),
-            format!("https://github.com/{owner}/{repo}"),
-        )),
-        _ => None,
+    let origin_text: Option<String> = match &plugin.source {
+        InstallSource::GitHubRepo { owner, repo, .. } => Some(format!("{owner}/{repo}")),
+        InstallSource::LocalDir { .. } => Some(store.t("plugins.source_local").to_string()),
+        InstallSource::ZipArchive { .. } => Some(store.t("plugins.source_zip").to_string()),
+        InstallSource::Discovered => None,
     };
-    let is_github_source = github_repo.is_some();
-    let local_origin_label: Option<SharedString> = match &plugin.source {
-        InstallSource::LocalDir { .. } => Some(store.t("plugins.source_local")),
-        InstallSource::ZipArchive { .. } => Some(store.t("plugins.source_zip")),
-        InstallSource::GitHubRepo { .. } | InstallSource::Discovered => None,
+    let subtitle_line: Option<String> = {
+        let mut parts = Vec::new();
+        if !plugin.author.is_empty() {
+            parts.push(plugin.author.clone());
+        }
+        if let Some(orig) = origin_text {
+            parts.push(orig);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
     };
 
     let external_cmds: Vec<String> = plugin
@@ -2221,211 +2721,171 @@ fn plugin_card(
     let has_external_programs = plugin.report.uses_external_spawn || !external_cmds.is_empty();
     let external_cmds_str = external_cmds.join(", ");
     let is_granted = plugin.granted;
-    let plugin_name_for_remove = plugin.name.clone();
-    let pid_active = pid.clone();
-    let pid_switch = pid.clone();
+    let has_error = plugin.load_error.is_some() || plugin.runtime_error.is_some();
+
     let is_active_source =
         computed(move || store.active_source_id.with(|active| active == &pid_active));
-    let has_plugin_settings = !plugin.settings.is_empty();
 
     let is_phone = form.is_phone();
-    let mut card = view()
-        .w_full()
-        .p(px(if is_phone { 14.0 } else { 16.0 }))
-        .gap(px(if is_phone { 12.0 } else { 14.0 }))
-        .rounded(px(radius::CARD))
-        .bg(theme::secondary)
-        .border_1()
-        .border_color(theme::border);
-
-    let pid_toggle_phone = pid_toggle.clone();
-    // Header row: Name, version, author, origin, compat badge + Enable switch
-    let mut meta_col = view()
-        .flex_1()
-        .min_w(px(if is_phone { 0.0 } else { 180.0 }))
-        .gap_1()
-        .child(if is_phone {
+    let mut card = if is_phone {
+        Elevated::elevation(
             view()
+                .test_id(&format!("plugin-card-{}", plugin.id))
                 .w_full()
-                .gap_1p5()
+                .p(px(14.0))
+                .gap(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(theme::card)
+                .border_1()
+                .border_color(theme::border),
+            Elevation::Subtle,
+        )
+    } else {
+        view()
+            .test_id(&format!("plugin-card-{}", plugin.id))
+            .w_full()
+            .p(px(16.0))
+            .gap(px(12.0))
+            .rounded(px(radius::CARD))
+            .bg(theme::secondary)
+            .border_1()
+            .border_color(theme::border)
+    };
+
+    // Band 1: Tappable Standard Identity (Icon + Name/Version + Author/Origin) + Enable Switch
+    let identity_btn = button()
+        .flex_1()
+        .min_w(px(0.0))
+        .on_press(move || open_header(pid_detail_header.clone()))
+        .flex_row()
+        .items_center()
+        .gap(px(if is_phone { 10.0 } else { 12.0 }))
+        .rounded(px(radius::CONTROL))
+        .bg(colors::TRANSPARENT)
+        .transition_colors()
+        .duration(move || motion::transition_ms(120.0))
+        .hover(|s| s.opacity(0.86))
+        .active(|s| s.opacity(0.72))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+        .child(plugin_icon_tile(
+            if is_phone { 38.0 } else { 42.0 },
+            if is_phone { 18.0 } else { 20.0 },
+            if is_phone { 10.0 } else { 11.0 },
+            plugin.enabled,
+            plugin.loaded,
+            has_error,
+            is_active_source.into_reactive(),
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
                 .child(
                     view()
                         .w_full()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(
-                                    text(plugin.name.clone())
-                                        .number_of_lines(1)
-                                        .text_size(px(font_size::HEADING))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::fg),
-                                )
-                                .children((!plugin.version.is_empty()).then(|| {
-                                    text(format!("v{}", plugin.version))
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(theme::muted_fg)
-                                })),
-                        )
-                        .child(styled_switch(
-                            plugin.enabled,
-                            if plugin.enabled {
-                                store.t("common.enabled")
-                            } else {
-                                store.t("common.disabled")
-                            },
-                            move |next| store.set_plugin_enabled(&pid_toggle_phone, next),
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
                         .gap_1p5()
-                        .child(compat_badge_text(badge_level, badge_label)),
+                        .child(
+                            text(plugin.name.clone())
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_size(px(if is_phone { 15.0 } else { 15.5 }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::fg),
+                        )
+                        .children((!plugin.version.is_empty()).then(|| {
+                            text(format!("v{}", plugin.version))
+                                .flex_shrink_0()
+                                .number_of_lines(1)
+                                .text_size(px(11.5))
+                                .text_color(theme::muted_fg)
+                        })),
                 )
-        } else {
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    text(plugin.name.clone())
-                        .text_size(px(font_size::HEADING))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::fg),
-                )
-                .children((!plugin.version.is_empty()).then(|| {
-                    text(format!("v{}", plugin.version))
+                .children(subtitle_line.map(|sub| {
+                    text(sub)
+                        .w_full()
+                        .number_of_lines(1)
                         .text_size(px(font_size::CAPTION))
                         .text_color(theme::muted_fg)
-                }))
-                .child(compat_badge_text(badge_level, badge_label))
-        });
-
-    if !plugin.author.is_empty() || github_repo.is_some() || local_origin_label.is_some() {
-        let mut sub_row = view().flex_row().items_center().flex_wrap().gap_2();
-        if !plugin.author.is_empty() {
-            sub_row = sub_row.child(
-                text(format!("{}: {}", store.t("plugins.author"), plugin.author))
-                    .text_size(px(font_size::CAPTION))
-                    .text_color(theme::muted_fg),
-            );
-        }
-        if let Some((slug, url)) = github_repo {
-            sub_row = sub_row.child(
-                button()
-                    .on_press(move || store.open_external_url(&url))
-                    .min_h(px(if form.is_touch() { 44.0 } else { 22.0 }))
-                    .px_1()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .bg(colors::TRANSPARENT)
-                    .hover(|s| s.opacity(0.8))
-                    .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                    .child(icon(Icon::External, 12.0, colors::PRIMARY))
-                    .child(
-                        text(slug)
-                            .text_size(px(font_size::CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::primary),
-                    ),
-            );
-        } else if let Some(orig) = local_origin_label {
-            sub_row = sub_row.child(
-                text(orig)
-                    .text_size(px(font_size::CAPTION))
-                    .text_color(theme::muted_fg),
-            );
-        }
-        meta_col = meta_col.child(sub_row);
-    }
-
-    if !plugin.description.is_empty() {
-        meta_col = meta_col.child(
-            text(plugin.description.clone())
-                .text_size(px(font_size::SUBTITLE))
-                .text_color(theme::muted_fg),
+                })),
         );
-    }
 
-    if !plugin.compat.summary.is_empty() {
-        meta_col = meta_col.child(
-            text(plugin.compat.summary.clone())
-                .text_size(px(font_size::CAPTION))
-                .text_color(theme::muted_fg),
-        );
-    }
-
-    if let Some(acc) = signed_in_label {
-        meta_col = meta_col.child(
-            text(acc)
-                .text_size(px(font_size::CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::ok),
-        );
-    }
-
-    card = card.child(if is_phone {
-        meta_col.w_full()
+    let switch_label = if is_phone {
+        SharedString::from("")
+    } else if plugin.enabled {
+        store.t("common.enabled")
     } else {
+        store.t("common.disabled")
+    };
+
+    card = card.child(
         view()
             .w_full()
             .flex_row()
-            .items_start()
+            .items_center()
             .justify_between()
-            .flex_wrap()
-            .gap_3()
-            .child(meta_col)
-            .child(styled_switch(
-                plugin.enabled,
-                if plugin.enabled {
-                    store.t("common.enabled")
-                } else {
-                    store.t("common.disabled")
-                },
-                move |next| store.set_plugin_enabled(&pid_toggle, next),
-            ))
-    });
+            .gap_2p5()
+            .child(identity_btn)
+            .child(
+                styled_switch(plugin.enabled, switch_label, move |next| {
+                    store.set_plugin_enabled(&pid_toggle, next)
+                })
+                .flex_shrink_0(),
+            ),
+    );
 
-    // Load error banner
+    // Band 2: Compact status pills (compatibility + signed-in account)
+    let mut pills = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_1p5()
+        .child(compat_badge_text(badge_level, badge_label));
+    if let Some(acc) = signed_in_label {
+        pills = pills.child(plugin_signed_in_pill(acc));
+    }
+    card = card.child(pills);
+
+    // Concise 2-line standard description
+    if !plugin.description.is_empty() {
+        card = card.child(
+            text(plugin.description.clone())
+                .w_full()
+                .number_of_lines(2)
+                .text_size(px(if is_phone { 12.5 } else { font_size::SUBTITLE }))
+                .text_color(theme::muted_fg),
+        );
+    }
+
+    // Critical alerts only (load error, runtime error, or ungranted external-command warning)
     if let Some(err) = &plugin.load_error {
         card = card.child(
             view()
                 .w_full()
-                .p_3()
+                .p_2p5()
                 .rounded(px(radius::CONTROL))
                 .bg(theme::danger_soft)
                 .border_1()
                 .border_color(theme::danger)
                 .child(
                     text(err.clone())
+                        .number_of_lines(2)
                         .text_size(px(font_size::CAPTION))
                         .text_color(theme::danger),
                 ),
         );
     }
 
-    // Per-plugin runtime / PATH command error banner
     if let Some(err) = &plugin.runtime_error {
         let err_text = err.clone();
         card = card.child(
             view()
                 .test_id(&format!("plugin-runtime-error-{}", plugin.id))
                 .w_full()
-                .p_3()
+                .p_2p5()
                 .gap_1()
                 .rounded(px(radius::CONTROL))
                 .bg(theme::danger_soft)
@@ -2445,244 +2905,664 @@ fn plugin_card(
         );
     }
 
-    // External programs permission warning & Allow Programs / Stop Allowing toggle
-    if has_external_programs {
+    if has_external_programs && !is_granted {
         let warn_msg = store.t_fmt(
             "plugins.programs_warning",
             &[("commands", &external_cmds_str)],
         );
-        let toggle_label = if is_granted {
-            store.t("plugins.stop_allowing")
-        } else {
-            store.t("plugins.allow_programs")
-        };
         card = card.child(
             view()
                 .w_full()
-                .p_3()
+                .p_2p5()
                 .rounded(px(radius::CONTROL))
-                .bg(if is_granted {
-                    theme::warn_soft()
-                } else {
-                    theme::danger_soft()
-                })
+                .bg(theme::danger_soft)
                 .border_1()
-                .border_color(if is_granted {
-                    theme::warn()
-                } else {
-                    theme::danger()
-                })
+                .border_color(theme::danger)
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap_2p5()
+                .gap_2()
                 .child(
                     text(warn_msg)
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(160.0))
                         .text_size(px(font_size::CAPTION))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_granted {
-                            theme::warn()
-                        } else {
-                            theme::danger()
-                        }),
+                        .text_color(theme::danger),
                 )
                 .child(
-                    ghost_button(toggle_label, move || {
-                        store.set_plugin_granted(&pid_grant, !is_granted);
-                    })
+                    ghost_button(
+                        move || store.t("plugins.allow_programs"),
+                        move || {
+                            store.set_plugin_granted(&pid_grant, true);
+                        },
+                    )
                     .min_h(px(form.min_touch_target())),
                 ),
         );
     }
 
-    // Action row: Switch to Source, Sign In/Out, Settings, Check Update (GitHub),
-    // Show Folder (Desktop only), Reload, Remove
-    let min_h = px(form.min_touch_target());
-    let mut actions = view()
-        .w_full()
+    // Band 3: Minimal footer bar — quick source/sign-in on left, drill-in `设置 ›` on right
+    let mut left_actions = view()
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap_2();
+        .gap(px(if is_phone { 6.0 } else { 8.0 }));
 
     if plugin.loaded {
-        actions = actions.child(
-            when(
-                move || is_active_source.get(),
-                move || {
-                    view()
-                        .min_h(min_h)
-                        .px_3()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .rounded(px(radius::CONTROL))
-                        .bg(theme::primary_soft)
-                        .child(icon(Icon::Check, 14.0, colors::PRIMARY))
-                        .child(
-                            text(move || store.t("common.enabled"))
-                                .number_of_lines(1)
-                                .text_size(px(font_size::CAPTION))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::primary),
-                        )
-                },
-            )
-            .otherwise(move || {
-                let pid_press = pid_switch.clone();
-                ghost_button(
-                    move || store.t("dialog.source_switcher.title"),
-                    move || {
-                        store.select_source(&pid_press);
-                    },
-                )
-                .min_h(min_h)
-            }),
-        );
+        left_actions = left_actions.child(plugin_active_source_badge(
+            store,
+            form,
+            pid.clone(),
+            is_active_source.into_reactive(),
+        ));
     }
 
-    if is_signed_in {
-        actions = actions.child(
-            ghost_button(
-                move || store.t("plugins.sign_out"),
-                move || {
-                    store.sign_out_source(&pid_signout);
-                },
-            )
-            .min_h(min_h),
-        );
-    } else if supports_sign_in && plugin.loaded {
-        let pid_check = pid.clone();
-        let is_signing_in = computed(move || {
-            signing_in.get()
-                || store
-                    .signing_in_source
-                    .with(|s| s.as_deref() == Some(pid_check.as_str()))
-        });
-        actions = actions.child(
-            button()
-                .on_press(move || {
-                    if supports_qr {
-                        signing_in.set(true);
-                        let mgr = store.plugin_manager();
-                        let source_id = pid_signin.clone();
-                        tasks.spawn(async move {
-                            let sid_bg = source_id.clone();
-                            let qr_res =
-                                blocking(move || mgr.get(&sid_bg).map(|p| p.get_qr_sign_in()))
-                                    .await;
-                            signing_in.set(false);
-                            match qr_res {
-                                Ok(Some(Ok(session))) => {
-                                    store.open_modal(ActiveModal::QrSignIn {
-                                        source_id,
-                                        prompt: SignInPrompt {
-                                            qr: session.qr_url,
-                                            text: session.message,
-                                        },
-                                    });
-                                }
-                                _ => {
-                                    store.sign_in_source(&source_id);
-                                }
-                            }
-                        });
-                    } else {
-                        store.sign_in_source(&pid_signin);
-                    }
-                })
-                .disabled(move || is_signing_in.get())
-                .min_h(min_h)
-                .min_w(px(88.0))
-                .px_4()
-                .py_1p5()
+    if !is_signed_in && supports_sign_in && plugin.loaded {
+        left_actions = left_actions.child(plugin_sign_in_button(
+            store,
+            form,
+            tasks,
+            pid.clone(),
+            supports_qr,
+        ));
+    }
+
+    let detail_trigger = button()
+        .test_id(&format!("plugin-card-detail-{}", plugin.id))
+        .group()
+        .on_press(move || open_btn(pid_detail_btn.clone()))
+        .min_h(px(form.min_touch_target()))
+        .justify_center()
+        .rounded_full()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
+        .duration(move || motion::transition_ms(140.0))
+        .active(|s| s.scale(motion::press_scale))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+        .child(
+            view()
+                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .px(px(if is_phone { 11.0 } else { 12.0 }))
                 .flex_row()
                 .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded(px(radius::CONTROL))
-                .bg(theme::primary)
-                .transition_all()
-                .duration(move || motion::transition_ms(140.0))
-                .hover(|s| s.bg(theme::primary_hover))
-                .active(|s| s.scale(motion::press_scale))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .disabled_style(|s| s.opacity(0.65))
-                .child(when(
-                    move || is_signing_in.get(),
-                    || loading_spinner(14.0, colors::PRIMARY_FOREGROUND),
-                ))
+                .gap_1p5()
+                .rounded(px(if is_phone {
+                    radius::PILL
+                } else {
+                    radius::CONTROL
+                }))
+                .bg(if is_phone {
+                    theme::secondary
+                } else {
+                    theme::card
+                })
+                .border_1()
+                .border_color(theme::border)
+                .group_hover(|s| s.bg(theme::accent))
+                .child(icon(Icon::Sliders, 13.0, colors::MUTED_FOREGROUND))
                 .child(
-                    text(move || {
-                        if is_signing_in.get() {
-                            store.t("common.loading")
-                        } else {
-                            store.t("plugins.sign_in")
-                        }
+                    text(move || store.t("plugins.configure"))
+                        .number_of_lines(1)
+                        .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg),
+                )
+                .child(icon(Icon::ChevronRight, 13.5, colors::MUTED_FOREGROUND)),
+        );
+
+    card.child(
+        view()
+            .w_full()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(theme::border)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .child(left_actions)
+            .child(detail_trigger),
+    )
+}
+
+/// Deeper single-plugin detail page:
+/// - **Desktop / Pad**: inline push/pop with `< 返回 · 插件` back button (`plugin-detail-back-btn`).
+/// - **Phone**: pushed as Level-3 `Route::PluginDetail { id }` (`phone_top_header` provides `<` Back + title).
+///
+/// Organizes all per-plugin details into 4 clear cards:
+/// 1. Overview, status, full description, external program permissions & account/source controls.
+/// 2. Custom `plugin.settings` form (only when declared by the plugin).
+/// 3. Per-plugin Network Proxy configuration.
+/// 4. Maintenance actions (Check Update, Show Folder on desktop, Reload, Uninstall).
+#[allow(clippy::too_many_arguments)]
+fn plugin_detail_view(
+    store: AppStore,
+    form: DeviceForm,
+    tasks: PagesOwner,
+    plugin_id: String,
+    mobile_ui: bool,
+    back_signal: Option<Signal<Option<String>>>,
+) -> View {
+    let is_phone = form.is_phone();
+
+    let back_bar = back_signal.map(|sel| {
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                button()
+                    .test_id("plugin-detail-back-btn")
+                    .group()
+                    .on_press(move || {
+                        motion::haptic_selection();
+                        sel.set(None);
                     })
-                    .number_of_lines(1)
-                    .text_size(px(font_size::BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::primary_fg),
-                ),
-        );
-    }
-
-    let _ = has_plugin_settings;
-    actions = actions.child(
-        ghost_button(
-            move || store.t("plugins.configure"),
-            move || {
-                store.open_modal(ActiveModal::PluginConfig {
-                    plugin_id: pid_config.clone(),
-                });
-            },
-        )
-        .min_h(min_h),
-    );
-
-    if is_github_source {
-        actions = actions.child(
-            ghost_button(
-                move || store.t("plugins.check_update"),
-                move || {
-                    store.check_plugin_update(&pid_update);
-                },
+                    .min_h(px(form.min_touch_target()))
+                    .justify_center()
+                    .bg(colors::TRANSPARENT)
+                    .transition_transform()
+                    .duration(move || motion::transition_ms(140.0))
+                    .active(|s| s.scale(motion::press_scale))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                    .child(
+                        view()
+                            .h(px(34.0))
+                            .px_3()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded(px(radius::CONTROL))
+                            .bg(theme::secondary)
+                            .border_1()
+                            .border_color(theme::border)
+                            .group_hover(|s| s.bg(theme::accent))
+                            .child(icon(Icon::ChevronLeft, 15.0, colors::FOREGROUND))
+                            .child(
+                                text(move || {
+                                    format!(
+                                        "{} · {}",
+                                        store.t("common.back"),
+                                        store.t("settings.section.plugins")
+                                    )
+                                })
+                                .number_of_lines(1)
+                                .text_size(px(font_size::BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::fg),
+                            ),
+                    ),
             )
-            .disabled(move || store.plugin_busy.get())
-            .min_h(min_h),
-        );
-    }
+    });
 
-    if !mobile_ui {
-        actions = actions.child(
-            ghost_button(
-                move || store.t("plugins.show_folder"),
-                move || {
-                    store.reveal_plugin_folder(&pid_reveal);
-                },
-            )
-            .min_h(min_h),
-        );
-    }
+    // Card 1: Reactive standard overview, permissions, errors, source & account actions
+    let pid_overview = plugin_id.clone();
+    let overview_card = view().w_full().child(dynamic(move || {
+        let plugins = store.plugins.get();
+        let sources = store.sources.get();
+        let _loc = store.locale.get();
+        let _virtual_compat = store.settings.with(|s| s.mobile_virtual_compat);
+        let pid = pid_overview.clone();
+        untracked(move || {
+            let Some(plugin) = plugins.into_iter().find(|p| p.id == pid) else {
+                if let Some(sel) = back_signal {
+                    sel.set(None);
+                }
+                return empty_state(
+                    Icon::Plugin,
+                    store.t("plugins.empty_title"),
+                    store.t("plugins.empty_subtitle"),
+                )
+                .into_element();
+            };
+            let source_entry = sources.iter().find(|s| s.info.id == plugin.id).cloned();
 
-    actions = actions
-        .child(
-            ghost_button(
-                move || store.t("plugins.reload"),
-                move || {
-                    store.reload_plugin(&pid_reload);
-                },
+            let pid_toggle = plugin.id.clone();
+            let pid_grant = plugin.id.clone();
+            let pid_signout = plugin.id.clone();
+            let pid_active = plugin.id.clone();
+            let (badge_level, badge_label) = compat_badge_meta(store, &plugin);
+
+            let account = source_entry.as_ref().and_then(|e| e.account.clone());
+            let signed_in_label: Option<SharedString> = account
+                .as_ref()
+                .filter(|a| !a.name.is_empty())
+                .map(|a| store.t_fmt("plugins.signed_in_as", &[("name", &a.name)]));
+            let is_signed_in = signed_in_label.is_some();
+
+            let supports_sign_in = source_entry.as_ref().is_some_and(|e| {
+                e.capabilities.contains("signIn")
+                    || e.capabilities.contains("qrSignIn")
+                    || e.capabilities.contains("account")
+            });
+            let supports_qr = source_entry
+                .as_ref()
+                .is_some_and(|e| e.capabilities.contains("qrSignIn"));
+
+            let github_repo: Option<(String, String)> = match &plugin.source {
+                InstallSource::GitHubRepo { owner, repo, .. } => Some((
+                    format!("{owner}/{repo}"),
+                    format!("https://github.com/{owner}/{repo}"),
+                )),
+                _ => None,
+            };
+            let local_origin_label: Option<SharedString> = match &plugin.source {
+                InstallSource::LocalDir { .. } => Some(store.t("plugins.source_local")),
+                InstallSource::ZipArchive { .. } => Some(store.t("plugins.source_zip")),
+                InstallSource::GitHubRepo { .. } | InstallSource::Discovered => None,
+            };
+
+            let external_cmds: Vec<String> = plugin
+                .report
+                .external_commands
+                .iter()
+                .filter(|c| {
+                    !nsh_music_plugin::compat::is_ffmpeg_binary_name(c)
+                        && !nsh_music_plugin::compat::is_ytdlp_binary_name(c)
+                })
+                .cloned()
+                .collect();
+            let has_external_programs =
+                plugin.report.uses_external_spawn || !external_cmds.is_empty();
+            let external_cmds_str = external_cmds.join(", ");
+            let is_granted = plugin.granted;
+            let has_error = plugin.load_error.is_some() || plugin.runtime_error.is_some();
+            let is_active_source =
+                computed(move || store.active_source_id.with(|active| active == &pid_active));
+
+            let mut card = Elevated::elevation(
+                view()
+                    .w_full()
+                    .p(px(if is_phone { 14.0 } else { 20.0 }))
+                    .gap(px(if is_phone { 12.0 } else { 14.0 }))
+                    .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+                    .bg(theme::card)
+                    .border_1()
+                    .border_color(theme::border),
+                Elevation::Subtle,
+            );
+
+            // Header: Icon tile + Name/Version + Enable Switch
+            let header = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(plugin_icon_tile(
+                            if is_phone { 44.0 } else { 48.0 },
+                            if is_phone { 20.0 } else { 22.0 },
+                            12.0,
+                            plugin.enabled,
+                            plugin.loaded,
+                            has_error,
+                            is_active_source.into_reactive(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_1()
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            text(plugin.name.clone())
+                                                .text_size(px(if is_phone {
+                                                    16.5
+                                                } else {
+                                                    font_size::TITLE
+                                                }))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::fg),
+                                        )
+                                        .children((!plugin.version.is_empty()).then(|| {
+                                            text(format!("v{}", plugin.version))
+                                                .text_size(px(font_size::CAPTION))
+                                                .text_color(theme::muted_fg)
+                                        })),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(compat_badge_text(badge_level, badge_label))
+                                        .children(signed_in_label.map(plugin_signed_in_pill)),
+                                ),
+                        ),
+                )
+                .child(
+                    styled_switch(
+                        plugin.enabled,
+                        if is_phone {
+                            SharedString::from("")
+                        } else if plugin.enabled {
+                            store.t("common.enabled")
+                        } else {
+                            store.t("common.disabled")
+                        },
+                        move |next| store.set_plugin_enabled(&pid_toggle, next),
+                    )
+                    .flex_shrink_0(),
+                );
+            card = card.child(header);
+
+            // Author & origin / GitHub link
+            if !plugin.author.is_empty() || github_repo.is_some() || local_origin_label.is_some() {
+                let mut sub_row = view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2p5();
+                if !plugin.author.is_empty() {
+                    sub_row = sub_row.child(
+                        text(format!("{}: {}", store.t("plugins.author"), plugin.author))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(theme::muted_fg),
+                    );
+                }
+                if let Some((slug, url)) = github_repo {
+                    sub_row = sub_row.child(
+                        button()
+                            .on_press(move || store.open_external_url(&url))
+                            .min_h(px(if form.is_touch() { 44.0 } else { 24.0 }))
+                            .px_1()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .bg(colors::TRANSPARENT)
+                            .hover(|s| s.opacity(0.8))
+                            .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                            .child(icon(Icon::External, 12.0, colors::PRIMARY))
+                            .child(
+                                text(slug)
+                                    .text_size(px(font_size::CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::primary),
+                            ),
+                    );
+                } else if let Some(orig) = local_origin_label {
+                    sub_row = sub_row.child(
+                        text(orig)
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(theme::muted_fg),
+                    );
+                }
+                card = card.child(sub_row);
+            }
+
+            // Full description & compatibility summary
+            if !plugin.description.is_empty() {
+                card = card.child(
+                    text(plugin.description.clone())
+                        .w_full()
+                        .text_size(px(font_size::SUBTITLE))
+                        .text_color(theme::muted_fg),
+                );
+            }
+            if !plugin.compat.summary.is_empty() {
+                card = card.child(
+                    text(plugin.compat.summary.clone())
+                        .w_full()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(theme::muted_fg),
+                );
+            }
+
+            // Full load error & runtime error banners
+            if let Some(err) = &plugin.load_error {
+                card = card.child(
+                    view()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::danger_soft)
+                        .border_1()
+                        .border_color(theme::danger)
+                        .child(
+                            text(err.clone())
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::danger),
+                        ),
+                );
+            }
+            if let Some(err) = &plugin.runtime_error {
+                let err_text = err.clone();
+                card = card.child(
+                    view()
+                        .test_id(&format!("plugin-detail-runtime-error-{}", plugin.id))
+                        .w_full()
+                        .p_3()
+                        .gap_1()
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::danger_soft)
+                        .border_1()
+                        .border_color(theme::danger)
+                        .child(
+                            text(move || store.t("plugins.runtime_error_title"))
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::danger),
+                        )
+                        .child(
+                            text(err_text)
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::danger),
+                        ),
+                );
+            }
+
+            // Full external programs permission management (both grant and revoke)
+            if has_external_programs {
+                let warn_msg = store.t_fmt(
+                    "plugins.programs_warning",
+                    &[("commands", &external_cmds_str)],
+                );
+                let toggle_label = if is_granted {
+                    store.t("plugins.stop_allowing")
+                } else {
+                    store.t("plugins.allow_programs")
+                };
+                card = card.child(
+                    view()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(radius::CONTROL))
+                        .bg(if is_granted {
+                            theme::warn_soft()
+                        } else {
+                            theme::danger_soft()
+                        })
+                        .border_1()
+                        .border_color(if is_granted {
+                            theme::warn()
+                        } else {
+                            theme::danger()
+                        })
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2p5()
+                        .child(
+                            text(warn_msg)
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_granted {
+                                    theme::warn()
+                                } else {
+                                    theme::danger()
+                                }),
+                        )
+                        .child(
+                            ghost_button(toggle_label, move || {
+                                store.set_plugin_granted(&pid_grant, !is_granted);
+                            })
+                            .min_h(px(form.min_touch_target())),
+                        ),
+                );
+            }
+
+            // Source selection + Account sign-in / sign-out row
+            let min_h = px(form.min_touch_target());
+            let mut primary_actions = view()
+                .w_full()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme::border)
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_2();
+            let mut has_primary_actions = false;
+
+            if plugin.loaded {
+                has_primary_actions = true;
+                primary_actions = primary_actions.child(plugin_active_source_badge(
+                    store,
+                    form,
+                    plugin.id.clone(),
+                    is_active_source.into_reactive(),
+                ));
+            }
+            if is_signed_in {
+                has_primary_actions = true;
+                primary_actions = primary_actions.child(
+                    ghost_button(
+                        move || store.t("plugins.sign_out"),
+                        move || {
+                            store.sign_out_source(&pid_signout);
+                        },
+                    )
+                    .min_h(min_h),
+                );
+            } else if supports_sign_in && plugin.loaded {
+                has_primary_actions = true;
+                primary_actions = primary_actions.child(plugin_sign_in_button(
+                    store,
+                    form,
+                    tasks,
+                    plugin.id.clone(),
+                    supports_qr,
+                ));
+            }
+
+            if has_primary_actions {
+                card = card.child(primary_actions);
+            }
+
+            card.into_element()
+        })
+    }));
+
+    // Card 2: Plugin custom SettingDef form (isolated from source playback changes)
+    let pid_custom = plugin_id.clone();
+    let custom_settings_card = view().w_full().child(dynamic(move || {
+        let _loc = store.locale.get();
+        let maybe_settings = store.plugins.with(|list| {
+            list.iter()
+                .find(|p| p.id == pid_custom)
+                .map(|p| p.settings.clone())
+        });
+        let pid = pid_custom.clone();
+        untracked(move || match maybe_settings {
+            Some(defs) if !defs.is_empty() => settings_card(
+                move || store.t("plugins.configure"),
+                Icon::Sliders,
+                render_typed_settings_form(store, form, pid, defs, false),
             )
-            .disabled(move || store.plugin_busy.get())
-            .min_h(min_h),
-        )
-        .child(
-            button()
+            .into_element(),
+            _ => view().into_element(),
+        })
+    }));
+
+    // Card 3: Per-plugin Network Proxy (isolated from dynamic so inputs never lose focus)
+    let proxy_card = render_plugin_proxy_section(store, form, plugin_id.clone(), true);
+
+    // Card 4: Maintenance & Uninstall
+    let pid_maint = plugin_id;
+    let maintenance_card = view().w_full().child(dynamic(move || {
+        let _loc = store.locale.get();
+        let plugin = store
+            .plugins
+            .with(|list| list.iter().find(|p| p.id == pid_maint).cloned());
+        untracked(move || {
+            let Some(plugin) = plugin else {
+                return view().into_element();
+            };
+            let min_h = px(form.min_touch_target());
+            let pid_update = plugin.id.clone();
+            let pid_reveal = plugin.id.clone();
+            let pid_reload = plugin.id.clone();
+            let pid_remove = plugin.id.clone();
+            let plugin_name_for_remove = plugin.name.clone();
+            let is_github_source = matches!(plugin.source, InstallSource::GitHubRepo { .. });
+
+            let mut left = view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(if is_phone { 6.0 } else { 8.0 }));
+
+            if is_github_source {
+                left = left.child(
+                    ghost_button(
+                        move || store.t("plugins.check_update"),
+                        move || {
+                            store.check_plugin_update(&pid_update);
+                        },
+                    )
+                    .disabled(move || store.plugin_busy.get())
+                    .min_h(min_h),
+                );
+            }
+            if !mobile_ui {
+                left = left.child(
+                    ghost_button(
+                        move || store.t("plugins.show_folder"),
+                        move || {
+                            store.reveal_plugin_folder(&pid_reveal);
+                        },
+                    )
+                    .min_h(min_h),
+                );
+            }
+            left = left.child(
+                ghost_button(
+                    move || store.t("plugins.reload"),
+                    move || {
+                        store.reload_plugin(&pid_reload);
+                    },
+                )
+                .disabled(move || store.plugin_busy.get())
+                .min_h(min_h),
+            );
+
+            let remove_btn = button()
+                .group()
                 .on_press(move || {
+                    motion::haptic_light();
                     let title = store.t_fmt(
                         "plugins.confirm_remove.title",
                         &[("name", &plugin_name_for_remove)],
@@ -2693,60 +3573,73 @@ fn plugin_card(
                     let pid_confirmed = pid_remove.clone();
                     confirm_destructive(title, desc, cancel, confirm, move || {
                         store.uninstall_plugin(&pid_confirmed);
+                        if let Some(sel) = back_signal {
+                            sel.set(None);
+                        }
                     });
                 })
                 .min_h(min_h)
-                .px_3()
-                .py_2()
-                .flex_row()
-                .items_center()
                 .justify_center()
-                .gap_1p5()
-                .rounded(px(radius::CONTROL))
+                .rounded_full()
                 .bg(colors::TRANSPARENT)
-                .transition_all()
+                .transition_transform()
                 .duration(move || motion::transition_ms(140.0))
-                .hover(|s| s.bg(theme::danger_soft))
                 .active(|s| s.scale(motion::press_scale))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .child(icon(Icon::Trash, 15.0, colors::DANGER))
                 .child(
-                    text(move || store.t("plugins.uninstall"))
-                        .number_of_lines(1)
-                        .text_size(px(font_size::BODY))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::danger),
-                ),
-        );
+                    view()
+                        .h(px(34.0))
+                        .px(px(12.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .rounded(px(if is_phone {
+                            radius::PILL
+                        } else {
+                            radius::CONTROL
+                        }))
+                        .bg(theme::danger_soft)
+                        .group_hover(|s| s.opacity(0.88))
+                        .child(icon(Icon::Trash, 14.0, colors::DANGER))
+                        .child(
+                            text(move || store.t("plugins.uninstall"))
+                                .number_of_lines(1)
+                                .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::danger),
+                        ),
+                );
 
-    card = card.child(actions);
+            Elevated::elevation(
+                view()
+                    .w_full()
+                    .p(px(if is_phone { 14.0 } else { 18.0 }))
+                    .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+                    .bg(theme::card)
+                    .border_1()
+                    .border_color(theme::border)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .child(left)
+                    .child(remove_btn),
+                Elevation::Subtle,
+            )
+            .into_element()
+        })
+    }));
 
-    // Inline typed SettingDef controls directly inside the plugin card
-    if !plugin.settings.is_empty() {
-        card = card.child(
-            view()
-                .w_full()
-                .pt_3()
-                .border_t_1()
-                .border_color(theme::border)
-                .gap_3()
-                .child(
-                    text(move || store.t("plugins.configure"))
-                        .text_size(px(font_size::SUBTITLE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::fg),
-                )
-                .child(render_typed_settings_form(
-                    store,
-                    form,
-                    plugin.id.clone(),
-                    plugin.settings,
-                    false,
-                )),
-        );
-    }
-
-    card
+    view()
+        .w_full()
+        .gap(px(if is_phone { 12.0 } else { 16.0 }))
+        .children(back_bar)
+        .child(overview_card)
+        .child(custom_settings_card)
+        .child(proxy_card)
+        .child(maintenance_card)
 }
 
 fn compat_badge_meta(store: AppStore, plugin: &PluginSummary) -> (PluginCompatLevel, SharedString) {
@@ -3100,20 +3993,160 @@ fn render_typed_settings_form(
 // Shared layout primitives
 // -----------------------------------------------------------------------------
 
+struct SettingsOption {
+    label: Reactive<SharedString>,
+    selected: Reactive<bool>,
+    on_press: Rc<dyn Fn()>,
+}
+
+impl SettingsOption {
+    fn new(
+        label: impl IntoReactive<SharedString>,
+        selected: impl IntoReactive<bool>,
+        on_press: impl Fn() + 'static,
+    ) -> Self {
+        Self {
+            label: label.into_reactive(),
+            selected: selected.into_reactive(),
+            on_press: Rc::new(on_press),
+        }
+    }
+}
+
+/// Renders a multi-choice setting as a native full-width animated segmented
+/// control (`nsh_base::tabs`) on Phone, or a tidy pill row on Desktop/Pad.
+fn setting_option_group(
+    label: impl IntoReactive<SharedString>,
+    is_phone: bool,
+    options: Vec<SettingsOption>,
+) -> View {
+    if is_phone {
+        let mut segs = tabs()
+            .w_full()
+            .flex_row()
+            .gap(px(2.0))
+            .p(px(3.0))
+            .rounded(px(radius::CONTROL))
+            .bg(theme::muted)
+            .indicator_style(|s| {
+                s.top(px(3.0))
+                    .bottom(px(3.0))
+                    .rounded(px(7.0))
+                    .bg(theme::card_elevated)
+                    .elevation(Elevation::Subtle)
+            });
+        for opt in options {
+            let sel_tab = opt.selected.clone();
+            let sel_text = opt.selected;
+            let press = opt.on_press;
+            let lbl = opt.label;
+            segs = segs.child(
+                tab()
+                    .selected(move || sel_tab.get())
+                    .on_press(move |_: &()| {
+                        motion::haptic_selection();
+                        press();
+                    })
+                    .hit_slop(theme::hit_slop_y(7.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(30.0))
+                    .px_2()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(move || lbl.get())
+                            .number_of_lines(1)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if sel_text.get() {
+                                    theme::fg()
+                                } else {
+                                    theme::muted_fg()
+                                }
+                            }),
+                    ),
+            );
+        }
+        return view()
+            .w_full()
+            .gap_1p5()
+            .child(
+                text(label)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::fg),
+            )
+            .child(segs);
+    }
+
+    let mut pills = view().flex_row().items_center().flex_wrap().gap_2();
+    for opt in options {
+        let press = opt.on_press;
+        pills = pills.child(pill_button(opt.label, opt.selected, move || press()));
+    }
+    setting_row(label, None, pills)
+}
+
 fn settings_card(title: impl IntoReactive<SharedString>, glyph: Icon, body: View) -> View {
-    let is_phone = theme::detect_device_form().is_phone();
-    Elevated::elevation(
+    settings_card_labeled(true, title, glyph, body)
+}
+
+fn settings_card_labeled(
+    show_mobile_header: bool,
+    title: impl IntoReactive<SharedString>,
+    glyph: Icon,
+    body: View,
+) -> View {
+    let form = theme::detect_device_form();
+    if form.is_phone() {
+        let card = Elevated::elevation(
+            view()
+                .w_full()
+                .p(px(14.0))
+                .gap_3()
+                .rounded(px(radius::LG))
+                .bg(theme::card)
+                .border_1()
+                .border_color(theme::border),
+            Elevation::Subtle,
+        )
+        .child(body);
+        if !show_mobile_header {
+            return card;
+        }
+        return view()
+            .w_full()
+            .gap_1()
+            .child(
+                text(title)
+                    .px_1p5()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .letter_spacing(px(0.4))
+                    .text_color(theme::muted_fg),
+            )
+            .child(card);
+    }
+
+    let card = Elevated::elevation(
         view()
             .w_full()
-            .p(px(if is_phone { 15.0 } else { 20.0 }))
-            .gap(px(if is_phone { 14.0 } else { 16.0 }))
+            .p(px(20.0))
+            .gap(px(16.0))
             .rounded(px(radius::XL))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
         Elevation::Subtle,
-    )
-    .child(
+    );
+
+    if form.is_pad() && !show_mobile_header {
+        return card.child(body);
+    }
+
+    card.child(
         view()
             .flex_row()
             .items_center()
@@ -3135,27 +4168,28 @@ fn setting_row(
     description: Option<SharedString>,
     control: impl IntoElement,
 ) -> View {
+    let is_phone = theme::detect_device_form().is_phone();
     view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap_3()
+        .gap(px(if is_phone { 8.0 } else { 12.0 }))
         .child(
             view()
                 .flex_1()
-                .min_w(px(160.0))
+                .min_w(px(if is_phone { 120.0 } else { 160.0 }))
                 .gap_0p5()
                 .child(
                     text(label)
-                        .text_size(px(font_size::BODY))
+                        .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg),
                 )
                 .children(description.map(|desc| {
                     text(desc)
-                        .text_size(px(font_size::CAPTION))
+                        .text_size(px(if is_phone { 11.5 } else { font_size::CAPTION }))
                         .text_color(theme::muted_fg)
                 })),
         )
@@ -4094,7 +5128,12 @@ pub fn plugin_config_modal(store: AppStore, plugin_id: String) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted_fg),
         )
-        .child(render_plugin_proxy_section(store, form, plugin_id.clone()));
+        .child(render_plugin_proxy_section(
+            store,
+            form,
+            plugin_id.clone(),
+            false,
+        ));
 
     if defs.is_empty() {
         container = container.child(view().w_full().flex_row().justify_end().child(ghost_button(
@@ -4111,7 +5150,12 @@ pub fn plugin_config_modal(store: AppStore, plugin_id: String) -> View {
     ))
 }
 
-fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
+fn render_plugin_proxy_section(
+    store: AppStore,
+    form: DeviceForm,
+    plugin_id: String,
+    elevated_card: bool,
+) -> View {
     use nsh_music_core::settings::{PluginProxyConfig, PluginProxyMode, PluginProxyProtocol};
 
     let initial = store
@@ -4459,12 +5503,24 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
             .min_h(min_h),
         );
 
-    view()
+    let card_inner = view()
         .w_full()
-        .p_4()
+        .p(px(if elevated_card {
+            if is_phone { 14.0 } else { 20.0 }
+        } else {
+            16.0
+        }))
         .gap_3()
-        .rounded(px(radius::CARD))
-        .bg(theme::secondary)
+        .rounded(px(if elevated_card {
+            if is_phone { radius::LG } else { radius::XL }
+        } else {
+            radius::CARD
+        }))
+        .bg(if elevated_card {
+            theme::card
+        } else {
+            theme::secondary
+        })
         .border_1()
         .border_color(theme::border)
         .child(
@@ -4472,10 +5528,26 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
                 .w_full()
                 .gap_1()
                 .child(
-                    text(move || store.t("plugins.proxy.title"))
-                        .text_size(px(font_size::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::fg),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .children(elevated_card.then(|| icon(Icon::Globe, 16.0, colors::PRIMARY)))
+                        .child(
+                            text(move || store.t("plugins.proxy.title"))
+                                .text_size(px(if elevated_card && !is_phone {
+                                    font_size::HEADING
+                                } else {
+                                    font_size::BODY
+                                }))
+                                .font_weight(if elevated_card && !is_phone {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::SEMIBOLD
+                                })
+                                .text_color(theme::fg),
+                        ),
                 )
                 .child(
                     text(move || store.t("plugins.proxy.desc"))
@@ -4486,7 +5558,13 @@ fn render_plugin_proxy_section(store: AppStore, form: DeviceForm, plugin_id: Str
         .child(mode_row)
         .child(custom_fields)
         .child(status_banner)
-        .child(actions_row)
+        .child(actions_row);
+
+    if elevated_card {
+        Elevated::elevation(card_inner, Elevation::Subtle)
+    } else {
+        card_inner
+    }
 }
 
 /// QR Sign-In modal rendering a crisp QR matrix on `canvas` via the `qrcode`

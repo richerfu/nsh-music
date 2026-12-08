@@ -93,8 +93,8 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
 
     let build_search_field = move |adaptive_desktop: bool| {
         let is_phone = form.is_phone();
-        let field_h = if form.is_touch() { 44.0 } else { 38.0 };
-        let side_pad = if is_phone { 14.0 } else { 12.0 };
+        let field_h = if form.is_pad() { 42.0 } else { 38.0 };
+        let side_pad = 12.0;
         let input_ref = element_ref();
 
         view()
@@ -373,8 +373,8 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     tabs()
                         .flex_row()
                         .self_start()
-                        .gap_1()
-                        .p_1()
+                        .gap(px(if is_phone { 2.0 } else { 4.0 }))
+                        .p(px(if is_phone { 3.0 } else { 4.0 }))
                         .rounded(px(if is_phone {
                             radius::PILL
                         } else {
@@ -382,8 +382,8 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                         }))
                         .bg(theme::muted)
                         .indicator_style(move |s| {
-                            s.top_1()
-                                .bottom_1()
+                            s.top(px(if is_phone { 3.0 } else { 4.0 }))
+                                .bottom(px(if is_phone { 3.0 } else { 4.0 }))
                                 .rounded(px(if is_phone { radius::PILL } else { radius::SM }))
                                 .bg(theme::card_elevated)
                                 .elevation(Elevation::Subtle)
@@ -392,16 +392,34 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                             let is_sel = move || store.search_tab.get() == kind;
                             tab()
                                 .selected(is_sel)
-                                .on_press(move |_: &()| store.set_search_tab(kind))
-                                .min_h(px(if form.is_touch() { 44.0 } else { 32.0 }))
-                                .px_3p5()
-                                .py_1p5()
+                                .on_press(move |_: &()| {
+                                    crate::ui::motion::haptic_selection();
+                                    store.set_search_tab(kind);
+                                })
+                                .hit_slop(if is_phone {
+                                    theme::hit_slop_y(6.0)
+                                } else {
+                                    EdgeInsets::default()
+                                })
+                                .min_h(px(if is_phone {
+                                    30.0
+                                } else if form.is_touch() {
+                                    38.0
+                                } else {
+                                    32.0
+                                }))
+                                .px(px(if is_phone { 12.0 } else { 14.0 }))
+                                .py(px(if is_phone { 4.0 } else { 6.0 }))
                                 .items_center()
                                 .justify_center()
                                 .child(
                                     text(move || store.t(key))
                                         .number_of_lines(1)
-                                        .text_size(px(font_size::SUBTITLE))
+                                        .text_size(px(if is_phone {
+                                            12.5
+                                        } else {
+                                            font_size::SUBTITLE
+                                        }))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || {
                                             if is_sel() {
