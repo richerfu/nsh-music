@@ -4162,10 +4162,12 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
     }
 }
 
+#[cfg(feature = "update")]
 struct UpdateApiEnvGuard {
     prev: Option<std::ffi::OsString>,
 }
 
+#[cfg(feature = "update")]
 impl UpdateApiEnvGuard {
     fn set(url: &str) -> Self {
         let key = nsh_app_music::state::updater::RELEASE_API_ENV;
@@ -4178,6 +4180,7 @@ impl UpdateApiEnvGuard {
     }
 }
 
+#[cfg(feature = "update")]
 impl Drop for UpdateApiEnvGuard {
     fn drop(&mut self) {
         let key = nsh_app_music::state::updater::RELEASE_API_ENV;
@@ -4191,6 +4194,7 @@ impl Drop for UpdateApiEnvGuard {
     }
 }
 
+#[cfg(feature = "update")]
 fn spawn_mock_release_server(
     tag: &str,
     notes: &str,
@@ -4264,6 +4268,7 @@ fn spawn_mock_release_server(
     (format!("{base_url}/releases/latest"), handle)
 }
 
+#[cfg(feature = "update")]
 fn spawn_mock_rate_limited_release_server(
     expected_requests: usize,
 ) -> (String, std::thread::JoinHandle<()>) {
@@ -4294,6 +4299,7 @@ fn spawn_mock_rate_limited_release_server(
     (format!("{base_url}/releases/latest"), handle)
 }
 
+#[cfg(feature = "update")]
 #[test]
 fn app_update_check_flows_across_desktop_pad_and_phone() {
     let _guard = IsolatedStateGuard::acquire();
@@ -4424,6 +4430,49 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
     }
     drop(_env_guard_2);
     let _ = up_to_date_server.join();
+}
+
+#[cfg(not(feature = "update"))]
+#[test]
+fn app_update_ui_removed_when_update_feature_disabled() {
+    let _guard = IsolatedStateGuard::acquire();
+
+    // Desktop Settings -> About renders version without the check-for-updates button.
+    {
+        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        app.wait_for("id:desktop-shell").unwrap();
+        app.press("id:nav-settings").unwrap();
+        app.wait_for("id:settings-nav-about").unwrap();
+        app.press("id:settings-nav-about").unwrap();
+        app.wait_for(&format!(
+            "id:settings-detail-pane >> text:v{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .unwrap();
+        assert!(
+            !app.screen().matches("id:about-check-update-btn").unwrap(),
+            "about-check-update-btn must not render when `update` feature is disabled"
+        );
+    }
+
+    // Phone Settings -> About list row and detail page render version without update controls.
+    {
+        let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+        phone.wait_for("id:tab-settings").unwrap();
+        phone.press("id:tab-settings").unwrap();
+        phone
+            .wait_for(&format!(
+                "id:phone-settings-about >> text:v{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .unwrap();
+        phone.press("id:phone-settings-about").unwrap();
+        phone.wait_for("id:phone-settings-detail").unwrap();
+        assert!(
+            !phone.screen().matches("id:about-check-update-btn").unwrap(),
+            "Phone about-check-update-btn must not render when `update` feature is disabled"
+        );
+    }
 }
 
 #[test]
@@ -4628,11 +4677,13 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
     let music_dir = guard.make_temp_dir("popup-window-wav");
     write_fixture_local_wavs(&music_dir);
 
+    #[cfg(feature = "update")]
     let (rate_limit_url, server) = spawn_mock_rate_limited_release_server(1);
+    #[cfg(feature = "update")]
     let _env_guard = UpdateApiEnvGuard::set(&rate_limit_url);
 
     // 1. Desktop (1280x800, macOS) with BOTH Main and Settings windows open:
-    //    - Update failure (403 Forbidden) triggered in Settings -> toast ONLY in Settings.
+    //    - Update failure (403 Forbidden) triggered in Settings -> toast ONLY in Settings (when `update` enabled).
     //    - Local scan triggered in Main while Settings stays open -> toast ONLY in Main.
     //    - Modal opened in Settings -> closing Settings dismisses it without leaking into Main.
     //    - Modal opened in Main while Settings is open -> closing Settings keeps Main's modal open.
@@ -4642,23 +4693,26 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
         app.press("id:nav-settings").unwrap();
         app.wait_for("id:settings-nav-about").unwrap();
         app.press("id:settings-nav-about").unwrap();
-        app.wait_for("id:about-check-update-btn").unwrap();
 
         // 1a. Settings window toast (exact 403 rate limit reproduction): ONLY in Settings.
-        app.press("id:about-check-update-btn").unwrap();
-        app.wait_for("id:toast-overlay-settings >> text:/检查更新失败/")
-            .unwrap();
-        assert!(
-            !app.screen()
-                .matches("id:toast-overlay-main >> text:/检查更新失败/")
-                .unwrap(),
-            "Settings update-error toast must never render in Main window"
-        );
-        assert_eq!(
-            app.screen().count("text:/检查更新失败/").unwrap(),
-            1,
-            "Settings update-error toast must appear only once across all windows"
-        );
+        #[cfg(feature = "update")]
+        {
+            app.wait_for("id:about-check-update-btn").unwrap();
+            app.press("id:about-check-update-btn").unwrap();
+            app.wait_for("id:toast-overlay-settings >> text:/检查更新失败/")
+                .unwrap();
+            assert!(
+                !app.screen()
+                    .matches("id:toast-overlay-main >> text:/检查更新失败/")
+                    .unwrap(),
+                "Settings update-error toast must never render in Main window"
+            );
+            assert_eq!(
+                app.screen().count("text:/检查更新失败/").unwrap(),
+                1,
+                "Settings update-error toast must appear only once across all windows"
+            );
+        }
 
         // 1b. Main window toast while Settings is ALSO open: ONLY in Main.
         app.on_pick_paths(vec![music_dir.clone()]).unwrap();
@@ -4718,8 +4772,11 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
             .unwrap();
     }
 
-    drop(_env_guard);
-    let _ = server.join();
+    #[cfg(feature = "update")]
+    {
+        drop(_env_guard);
+        let _ = server.join();
+    }
 
     // 2. Narrow desktop viewport (< 900pt where detect_device_form() returns Pad) on macOS:
     //    Settings child window + InstallPlugin modal must still render ONCE without duplication.
@@ -4801,8 +4858,11 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
 
     // 2. Phone secondary pages must never duplicate the top navigation bar title inside the body,
     //    and mobile toasts must render centered at the top of the screen.
+    #[cfg(feature = "update")]
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    #[cfg(feature = "update")]
     let (up_to_date_url, server) = spawn_mock_release_server(&current_tag, "Up to date", 1);
+    #[cfg(feature = "update")]
     let _env_guard = UpdateApiEnvGuard::set(&up_to_date_url);
     {
         let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
@@ -4831,6 +4891,7 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
             );
 
             // Verify top-center mobile toast from About -> Check for Updates.
+            #[cfg(feature = "update")]
             if row_id == "phone-settings-about" {
                 app.press("id:about-check-update-btn").unwrap();
                 app.wait_for("id:toast-overlay-main >> text:/当前已是最新版本/")
@@ -4868,6 +4929,9 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
         );
     }
 
-    drop(_env_guard);
-    let _ = server.join();
+    #[cfg(feature = "update")]
+    {
+        drop(_env_guard);
+        let _ = server.join();
+    }
 }

@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::state::artwork::ArtworkLoader;
+#[cfg(feature = "update")]
 use crate::state::updater::{
     self, AppUpdateState, RelaunchStrategy, UpdateCheckOutcome, UpdateError, UpdateProgress,
 };
@@ -525,6 +526,7 @@ pub enum ActiveModal {
         current_name: String,
     },
     SourceSwitcher,
+    #[cfg(feature = "update")]
     AppUpdate,
 }
 
@@ -655,6 +657,7 @@ pub struct AppStore {
     pub theme_override: Signal<ThemeMode>,
     pub active_modal: Signal<ActiveModal>,
     pub active_modal_window: Signal<AppWindow>,
+    #[cfg(feature = "update")]
     pub app_update_state: Signal<AppUpdateState>,
     pub toasts: ToastController,
 
@@ -706,6 +709,7 @@ pub struct AppStore {
     settings_saving: Stored<Arc<AtomicBool>>,
     pending_session_save: Stored<Arc<Mutex<Option<PlaybackSession>>>>,
     session_saving: Stored<Arc<AtomicBool>>,
+    #[cfg(feature = "update")]
     app_update_progress: Stored<Option<Arc<UpdateProgress>>>,
     plugin_found_releases: Stored<HashMap<String, PluginRelease>>,
     plugin_auto_check_running: Stored<Arc<AtomicBool>>,
@@ -1120,6 +1124,7 @@ impl AppStore {
             theme_override: signal(initial_theme),
             active_modal: signal(ActiveModal::None),
             active_modal_window: signal(AppWindow::Main),
+            #[cfg(feature = "update")]
             app_update_state: signal(AppUpdateState::Idle),
             toasts,
 
@@ -1170,6 +1175,7 @@ impl AppStore {
             settings_saving: stored(Arc::new(AtomicBool::new(false))),
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
+            #[cfg(feature = "update")]
             app_update_progress: stored(None),
             plugin_found_releases: stored(HashMap::new()),
             plugin_auto_check_running: stored(Arc::new(AtomicBool::new(false))),
@@ -1193,10 +1199,12 @@ impl AppStore {
         }
 
         // Remove leftover files from a previous desktop self-update (e.g. old Windows `.exe`).
+        #[cfg(feature = "update")]
         std::thread::spawn(updater::cleanup_stale_update_artifacts);
 
         // Quietly check for a newer app release once on startup in packaged release builds
         // (respecting the persisted 6-hour auto-check cooldown).
+        #[cfg(feature = "update")]
         if updater::should_auto_check_on_startup() {
             let stamp_path = store.update_check_stamp_path();
             if updater::is_auto_check_due(&stamp_path, updater::AUTO_CHECK_COOLDOWN) {
@@ -1542,6 +1550,7 @@ impl AppStore {
         let active_in_settings = !matches!(self.active_modal.get_untracked(), ActiveModal::None)
             && self.active_modal_window.get_untracked() == AppWindow::Settings;
         if active_in_settings {
+            #[cfg(feature = "update")]
             if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
                 && self
                     .app_update_state
@@ -1551,6 +1560,8 @@ impl AppStore {
             } else {
                 self.close_modal();
             }
+            #[cfg(not(feature = "update"))]
+            self.close_modal();
         }
         batch(|| {
             self.settings_window_open.set(false);
@@ -1575,6 +1586,7 @@ impl AppStore {
         self.toasts.clear_window(MAIN_WINDOW_ID);
         self.toasts.clear_window(SETTINGS_WINDOW_ID);
         if !matches!(self.active_modal.get_untracked(), ActiveModal::None) {
+            #[cfg(feature = "update")]
             if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
                 && self
                     .app_update_state
@@ -1584,6 +1596,8 @@ impl AppStore {
             } else {
                 self.close_modal();
             }
+            #[cfg(not(feature = "update"))]
+            self.close_modal();
         }
         batch(|| {
             self.main_window_open.set(false);
@@ -5182,6 +5196,7 @@ impl AppStore {
     }
 
     pub fn close_modal(&self) {
+        #[cfg(feature = "update")]
         if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
             && self
                 .app_update_state
@@ -5211,6 +5226,7 @@ impl AppStore {
     // Application update checks & desktop self-update orchestration
     // -------------------------------------------------------------------------
 
+    #[cfg(feature = "update")]
     fn update_check_stamp_path(&self) -> PathBuf {
         self.catalog_cache_dir
             .with(|d| {
@@ -5227,6 +5243,7 @@ impl AppStore {
     /// release or surfaces up-to-date / error feedback via toast. When `false`
     /// (background startup check), network errors are ignored silently and a
     /// discovered update surfaces passively in Settings → About and via a toast.
+    #[cfg(feature = "update")]
     pub fn check_app_update(&self, interactive: bool) {
         let target = if interactive {
             self.resolve_popup_window()
@@ -5311,6 +5328,7 @@ impl AppStore {
     }
 
     /// Starts downloading, SHA-256 verifying, and installing a desktop self-update.
+    #[cfg(feature = "update")]
     pub fn start_app_self_update(&self) {
         let info = match self.app_update_state.get_untracked() {
             AppUpdateState::Available(info)
@@ -5427,6 +5445,7 @@ impl AppStore {
     }
 
     /// Cancels an active in-progress update download (before atomic installation starts).
+    #[cfg(feature = "update")]
     pub fn cancel_app_update(&self) {
         self.app_update_progress.with(|slot| {
             if let Some(progress) = slot.as_ref() {
@@ -5436,6 +5455,7 @@ impl AppStore {
     }
 
     /// Re-triggers post-update application restart if the user is on the ReadyToRestart step.
+    #[cfg(feature = "update")]
     pub fn restart_for_app_update(&self) {
         if let AppUpdateState::ReadyToRestart { relaunch, .. } =
             self.app_update_state.get_untracked()
@@ -5448,6 +5468,7 @@ impl AppStore {
     }
 
     /// Opens an update download or GitHub Release URL in the system browser after scheme validation.
+    #[cfg(feature = "update")]
     pub fn open_app_update_url(&self, url: String) {
         let (_, allow_local_http) = updater::configured_release_api_url();
         if !updater::is_allowed_update_url(&url, allow_local_http) {
@@ -7598,6 +7619,7 @@ impl AppStore {
             theme_override: signal(ThemeMode::System),
             active_modal: signal(ActiveModal::None),
             active_modal_window: signal(AppWindow::Main),
+            #[cfg(feature = "update")]
             app_update_state: signal(AppUpdateState::Idle),
             toasts,
 
@@ -7648,6 +7670,7 @@ impl AppStore {
             settings_saving: stored(Arc::new(AtomicBool::new(false))),
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
+            #[cfg(feature = "update")]
             app_update_progress: stored(None),
             plugin_found_releases: stored(HashMap::new()),
             plugin_auto_check_running: stored(Arc::new(AtomicBool::new(false))),

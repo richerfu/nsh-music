@@ -309,30 +309,35 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: std::rc::Rc<dyn
             Locale::En => "Edit",
         };
 
+        let mut app_menu_items =
+            vec![
+                MenuItem::new(store.t("menu.about").to_string()).on_select(move || {
+                    store.open_settings_window(SettingsSection::About);
+                }),
+            ];
+        #[cfg(feature = "update")]
+        app_menu_items.push(
+            MenuItem::new(store.t("menu.check_updates").to_string()).on_select(move || {
+                store.check_app_update(true);
+            }),
+        );
+        app_menu_items.extend([
+            MenuItem::separator(),
+            MenuItem::new(store.t("menu.settings").to_string())
+                .shortcut("mod+,")
+                .on_select(move || {
+                    store.open_settings_window(SettingsSection::General);
+                }),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Hide),
+            MenuItem::role(MenuRole::HideOthers),
+            MenuItem::role(MenuRole::ShowAll),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Quit).label(store.t("menu.quit").to_string()),
+        ]);
+
         let items = vec![
-            MenuItem::submenu(
-                store.t("menu.app").to_string(),
-                [
-                    MenuItem::new(store.t("menu.about").to_string()).on_select(move || {
-                        store.open_settings_window(SettingsSection::About);
-                    }),
-                    MenuItem::new(store.t("menu.check_updates").to_string()).on_select(move || {
-                        store.check_app_update(true);
-                    }),
-                    MenuItem::separator(),
-                    MenuItem::new(store.t("menu.settings").to_string())
-                        .shortcut("mod+,")
-                        .on_select(move || {
-                            store.open_settings_window(SettingsSection::General);
-                        }),
-                    MenuItem::separator(),
-                    MenuItem::role(MenuRole::Hide),
-                    MenuItem::role(MenuRole::HideOthers),
-                    MenuItem::role(MenuRole::ShowAll),
-                    MenuItem::separator(),
-                    MenuItem::role(MenuRole::Quit).label(store.t("menu.quit").to_string()),
-                ],
-            ),
+            MenuItem::submenu(store.t("menu.app").to_string(), app_menu_items),
             MenuItem::submenu(
                 store.t("menu.file").to_string(),
                 [

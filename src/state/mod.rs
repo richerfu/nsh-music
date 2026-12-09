@@ -2,6 +2,7 @@
 
 pub mod artwork;
 pub mod store;
+#[cfg(feature = "update")]
 pub mod updater;
 pub mod web_cookies;
 
@@ -10,4 +11,5 @@ pub use store::{
     ActiveModal, AppStore, AppWindow, NowPlayingMode, NowPlayingPanel, NowPlayingStageStyle,
     PluginUpdateCheckState, Route, SettingsSection, SourceEntry, provide_store, use_store,
 };
+#[cfg(feature = "update")]
 pub use updater::{AppUpdateInfo, AppUpdateState, RelaunchStrategy, UpdateAction};

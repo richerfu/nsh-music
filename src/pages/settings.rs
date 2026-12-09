@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use nsh_base::{SelectItem, button, input, tab, tabs};
 use nsh_core::element::desktop::title_bar;
+#[cfg(feature = "update")]
 use nsh_core::geometry::percentage;
 use nsh_core::prelude::*;
 use nsh_music_core::i18n::Locale;
@@ -36,9 +37,11 @@ use qrcode::{Color as QrColor, QrCode};
 
 use crate::pages::{PagesOwner, page_scroll, page_scroll_refreshable, refresh_pill_button};
 use crate::state::{
-    ActiveModal, AppStore, AppUpdateState, NowPlayingMode, NowPlayingStageStyle,
-    PluginUpdateCheckState, RelaunchStrategy, Route, SettingsSection, web_cookies,
+    ActiveModal, AppStore, NowPlayingMode, NowPlayingStageStyle, PluginUpdateCheckState, Route,
+    SettingsSection, web_cookies,
 };
+#[cfg(feature = "update")]
+use crate::state::{AppUpdateState, RelaunchStrategy};
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
     DeviceForm, Elevated, Elevation, Icon, compat_badge_text, confirm_destructive, empty_state,
@@ -574,12 +577,21 @@ fn phone_settings_list(store: AppStore, form: DeviceForm) -> View {
             vec![phone_settings_row(
                 store,
                 SettingsSection::About,
-                move || match store.app_update_state.get() {
-                    AppUpdateState::Available(info) => store.t_fmt(
-                        "update.available_badge",
-                        &[("version", &info.latest_version)],
-                    ),
-                    _ => SharedString::from(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                move || {
+                    #[cfg(feature = "update")]
+                    {
+                        match store.app_update_state.get() {
+                            AppUpdateState::Available(info) => store.t_fmt(
+                                "update.available_badge",
+                                &[("version", &info.latest_version)],
+                            ),
+                            _ => SharedString::from(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                        }
+                    }
+                    #[cfg(not(feature = "update"))]
+                    {
+                        SharedString::from(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    }
                 },
             )],
         ));
@@ -1768,135 +1780,169 @@ fn build_experiments_section(store: AppStore, query: &str) -> Option<View> {
 fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option<View> {
     let about_title = store.t("settings.section.about");
     let app_name = store.t("app.name");
-    let update_lbl = store.t("update.check");
 
-    if !matches_filter(
+    #[cfg(feature = "update")]
+    let matches_about = {
+        let update_lbl = store.t("update.check");
+        matches_filter(
+            query,
+            &[
+                &about_title,
+                &app_name,
+                &update_lbl,
+                "about",
+                "version",
+                "update",
+                "nsh music",
+                "关于",
+                "版本",
+                "更新",
+            ],
+        )
+    };
+    #[cfg(not(feature = "update"))]
+    let matches_about = matches_filter(
         query,
         &[
             &about_title,
             &app_name,
-            &update_lbl,
             "about",
             "version",
-            "update",
             "nsh music",
             "关于",
             "版本",
-            "更新",
         ],
-    ) {
+    );
+
+    if !matches_about {
         return None;
     }
 
-    let app_version = format!("{} v{}", store.t("app.name"), env!("CARGO_PKG_VERSION"));
     let engine_summary = audio_engine_summary(store);
 
-    let is_phone = form.is_phone();
-    let update_btn = button()
-        .group()
-        .test_id("about-check-update-btn")
-        .on_press(move || {
-            motion::haptic_light();
-            match store.app_update_state.get_untracked() {
-                AppUpdateState::Available(_)
-                | AppUpdateState::Downloading { .. }
-                | AppUpdateState::Installing { .. }
-                | AppUpdateState::ReadyToRestart { .. } => {
-                    store.open_modal(ActiveModal::AppUpdate);
-                }
-                AppUpdateState::Checking => {}
-                AppUpdateState::Idle
-                | AppUpdateState::UpToDate { .. }
-                | AppUpdateState::Failed { .. } => {
-                    store.check_app_update(true);
-                }
-            }
-        })
-        .disabled(move || matches!(store.app_update_state.get(), AppUpdateState::Checking))
-        .min_h(px(form.min_touch_target()))
-        .justify_center()
-        .rounded_full()
-        .bg(colors::TRANSPARENT)
-        .transition_transform()
-        .duration(move || motion::transition_ms(140.0))
-        .active(|s| s.scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-        .disabled_style(|s| s.opacity(0.6))
-        .child(
-            view()
-                .h(px(if is_phone { 32.0 } else { 34.0 }))
-                .px(px(if is_phone { 12.0 } else { 14.0 }))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .rounded(px(if is_phone {
-                    radius::PILL
-                } else {
-                    radius::CONTROL
-                }))
-                .bg(move || match store.app_update_state.get() {
-                    AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                        theme::primary_soft()
+    #[cfg(feature = "update")]
+    let app_row = {
+        let app_version = format!("{} v{}", store.t("app.name"), env!("CARGO_PKG_VERSION"));
+        let is_phone = form.is_phone();
+        let update_btn = button()
+            .group()
+            .test_id("about-check-update-btn")
+            .on_press(move || {
+                motion::haptic_light();
+                match store.app_update_state.get_untracked() {
+                    AppUpdateState::Available(_)
+                    | AppUpdateState::Downloading { .. }
+                    | AppUpdateState::Installing { .. }
+                    | AppUpdateState::ReadyToRestart { .. } => {
+                        store.open_modal(ActiveModal::AppUpdate);
                     }
-                    _ => theme::secondary(),
-                })
-                .border_1()
-                .border_color(move || match store.app_update_state.get() {
-                    AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                        theme::primary().opacity(0.35)
+                    AppUpdateState::Checking => {}
+                    AppUpdateState::Idle
+                    | AppUpdateState::UpToDate { .. }
+                    | AppUpdateState::Failed { .. } => {
+                        store.check_app_update(true);
                     }
-                    _ => theme::border(),
-                })
-                .group_hover(|s| s.bg(theme::accent))
-                .child(when(
-                    move || store.app_update_state.with(AppUpdateState::is_busy),
-                    || loading_spinner(13.0, colors::PRIMARY),
-                ))
-                .child(
-                    text(move || match store.app_update_state.get() {
-                        AppUpdateState::Checking => store.t("update.checking"),
-                        AppUpdateState::Available(info) => store.t_fmt(
-                            "update.available_badge",
-                            &[("version", &info.latest_version)],
-                        ),
-                        AppUpdateState::Downloading { .. } => store.t("update.downloading_simple"),
-                        AppUpdateState::Installing { .. } => store.t("update.installing"),
-                        AppUpdateState::ReadyToRestart { .. } => store.t("update.restart_now"),
-                        AppUpdateState::Idle
-                        | AppUpdateState::UpToDate { .. }
-                        | AppUpdateState::Failed { .. } => store.t("update.check"),
-                    })
-                    .number_of_lines(1)
-                    .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || match store.app_update_state.get() {
+                }
+            })
+            .disabled(move || matches!(store.app_update_state.get(), AppUpdateState::Checking))
+            .min_h(px(form.min_touch_target()))
+            .justify_center()
+            .rounded_full()
+            .bg(colors::TRANSPARENT)
+            .transition_transform()
+            .duration(move || motion::transition_ms(140.0))
+            .active(|s| s.scale(motion::press_scale))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+            .disabled_style(|s| s.opacity(0.6))
+            .child(
+                view()
+                    .h(px(if is_phone { 32.0 } else { 34.0 }))
+                    .px(px(if is_phone { 12.0 } else { 14.0 }))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .rounded(px(if is_phone {
+                        radius::PILL
+                    } else {
+                        radius::CONTROL
+                    }))
+                    .bg(move || match store.app_update_state.get() {
                         AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
-                            theme::primary()
+                            theme::primary_soft()
                         }
-                        _ => theme::fg(),
-                    }),
-                ),
-        );
+                        _ => theme::secondary(),
+                    })
+                    .border_1()
+                    .border_color(move || match store.app_update_state.get() {
+                        AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
+                            theme::primary().opacity(0.35)
+                        }
+                        _ => theme::border(),
+                    })
+                    .group_hover(|s| s.bg(theme::accent))
+                    .child(when(
+                        move || store.app_update_state.with(AppUpdateState::is_busy),
+                        || loading_spinner(13.0, colors::PRIMARY),
+                    ))
+                    .child(
+                        text(move || match store.app_update_state.get() {
+                            AppUpdateState::Checking => store.t("update.checking"),
+                            AppUpdateState::Available(info) => store.t_fmt(
+                                "update.available_badge",
+                                &[("version", &info.latest_version)],
+                            ),
+                            AppUpdateState::Downloading { .. } => {
+                                store.t("update.downloading_simple")
+                            }
+                            AppUpdateState::Installing { .. } => store.t("update.installing"),
+                            AppUpdateState::ReadyToRestart { .. } => store.t("update.restart_now"),
+                            AppUpdateState::Idle
+                            | AppUpdateState::UpToDate { .. }
+                            | AppUpdateState::Failed { .. } => store.t("update.check"),
+                        })
+                        .number_of_lines(1)
+                        .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            match store.app_update_state.get() {
+                                AppUpdateState::Available(_)
+                                | AppUpdateState::ReadyToRestart { .. } => theme::primary(),
+                                _ => theme::fg(),
+                            }
+                        }),
+                    ),
+            );
 
-    let mut body = view()
-        .w_full()
-        .gap_4()
-        .child(setting_row(
+        setting_row(
             move || store.t("app.name"),
             Some(SharedString::from(app_version)),
             view().flex_row().items_center().gap_2().child(update_btn),
-        ))
-        .child(setting_row(
-            move || store.t("nav.sources"),
-            Some(store.active_source_name()),
-            text(move || {
-                let count = store.plugins.with(Vec::len).to_string();
-                store.t_fmt("settings.plugins_count", &[("count", &count)])
-            })
-            .text_size(px(font_size::CAPTION))
-            .text_color(theme::muted_fg),
-        ));
+        )
+    };
+
+    #[cfg(not(feature = "update"))]
+    let app_row = {
+        let _ = form;
+        setting_row(
+            move || store.t("app.name"),
+            None,
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .text_size(px(font_size::CAPTION))
+                .text_color(theme::muted_fg),
+        )
+    };
+
+    let mut body = view().w_full().gap_4().child(app_row).child(setting_row(
+        move || store.t("nav.sources"),
+        Some(store.active_source_name()),
+        text(move || {
+            let count = store.plugins.with(Vec::len).to_string();
+            store.t_fmt("settings.plugins_count", &[("count", &count)])
+        })
+        .text_size(px(font_size::CAPTION))
+        .text_color(theme::muted_fg),
+    ));
 
     if !engine_summary.is_empty() {
         body = body.child(setting_row(
@@ -4691,6 +4737,7 @@ fn busy_primary_button(
 /// Software Update modal presenting version delta, release notes, live
 /// self-update download/install progress on supported desktop installs, and
 /// external download fallback on mobile or read-only installations.
+#[cfg(feature = "update")]
 pub fn app_update_modal(store: AppStore) -> View {
     let is_phone = theme::detect_device_form().is_phone();
     let btn_min_h = px(if is_phone { 44.0 } else { 34.0 });
