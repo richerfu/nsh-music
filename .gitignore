@@ -1,5 +1,12 @@
 /target
 /.nsh
 /.hvigor
+/.ohos-sign/
+/sign-info/
+*.hap
+*.p12
+*.p7b
+*.cer
+*.csr
 *.part
 .DS_Store

@@ -6,7 +6,7 @@ name: Release
 # - Linux (x86_64, arm64): .AppImage + .tar.gz
 # - iOS (arm64): unsigned .ipa for free sideloading (SideStore / AltStore / Sideloadly / TrollStore)
 # - Android: arm64-v8a .apk + universal (arm64-v8a + x86_64) .apk
-# - HarmonyOS (arm64): .hap built via `nsh-platform-harmonyos` 0.8.0 + `ohpm-rs` + `@ohos-rs/arkdown`
+# - HarmonyOS (arm64): .hap built via `nsh-platform-harmonyos` 0.8.1 + `ohpm-rs` + `@ohos-rs/arkdown`
 
 on:
   push:
@@ -48,7 +48,7 @@ concurrency:
 
 env:
   NSH_VERSION: v0.8.1
-  NSH_HARMONYOS_VERSION: 0.8.0
+  NSH_HARMONYOS_VERSION: 0.8.1
   OHPM_RS_VERSION: 0.7.0
   ARKDOWN_VERSION: 0.1.6
   CARGO_INCREMENTAL: "0"
