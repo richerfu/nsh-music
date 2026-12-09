@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -114,6 +113,7 @@ pub struct AudioEngineConfig {
     pub crossfade_ms: u32,
     pub quality: Quality,
     pub prefetch_next: bool,
+    pub prefetch_count: usize,
 }
 
 impl Default for AudioEngineConfig {
@@ -126,6 +126,7 @@ impl Default for AudioEngineConfig {
             crossfade_ms: 0,
             quality: Quality::High,
             prefetch_next: true,
+            prefetch_count: nsh_music_core::DEFAULT_PREFETCH_COUNT as usize,
         }
     }
 }
@@ -175,6 +176,7 @@ enum EngineCommand {
     SetQuality(Quality),
     SetReplayGainEnabled(bool),
     SetCrossfadeMs(u32),
+    SetPrefetchCount(usize),
     Enqueue(Track),
     EnqueueNext(Track),
     RemoveFromQueue(usize),
@@ -795,6 +797,15 @@ impl AudioEngine {
             .send(EngineCommand::SetCrossfadeMs(crossfade_ms.min(12_000)));
     }
 
+    /// Updates how many upcoming queued tracks are preloaded into disk cache (`0` disables preload).
+    pub fn set_prefetch_count(&self, count: usize) {
+        let clamped = count.min(nsh_music_core::MAX_PREFETCH_COUNT as usize);
+        let _ = self
+            .inner
+            .cmd_tx
+            .send(EngineCommand::SetPrefetchCount(clamped));
+    }
+
     pub fn enqueue(&self, track: Track) {
         let _ = self.inner.cmd_tx.send(EngineCommand::Enqueue(track));
     }
@@ -858,6 +869,19 @@ impl AudioEngine {
     }
 }
 
+#[derive(Clone)]
+struct PrefetchItem {
+    key: String,
+    logical_key: Option<String>,
+    track: Track,
+}
+
+struct ActivePrefetchWorker {
+    desired: Arc<Mutex<VecDeque<PrefetchItem>>>,
+    in_flight_key: Arc<Mutex<Option<String>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 struct EngineActor {
     config: AudioEngineConfig,
     output: Box<dyn AudioOutput>,
@@ -886,8 +910,8 @@ struct EngineActor {
     last_position_publish: Instant,
     last_remote_pos_sync: Instant,
     last_published_spectrum: [f32; SPECTRUM_BANDS],
-    last_prefetched_id: Option<String>,
-    active_prefetch: Option<(String, tokio::task::JoinHandle<AudioResult<PathBuf>>)>,
+    attempted_prefetch_keys: Arc<Mutex<HashSet<String>>>,
+    active_prefetch: Option<ActivePrefetchWorker>,
     paused_by_interrupt: bool,
     pending_pause_after_load: bool,
     ducked: bool,
@@ -933,7 +957,7 @@ impl EngineActor {
             last_position_publish: Instant::now(),
             last_remote_pos_sync: Instant::now(),
             last_published_spectrum: [0.0; SPECTRUM_BANDS],
-            last_prefetched_id: None,
+            attempted_prefetch_keys: Arc::new(Mutex::new(HashSet::new())),
             active_prefetch: None,
             paused_by_interrupt: false,
             pending_pause_after_load: false,
@@ -1159,6 +1183,7 @@ impl EngineActor {
                             self.snapshot.repeat,
                             self.snapshot.shuffle,
                         ));
+                    self.refresh_prefetch_if_active();
                 }
             }
             EngineCommand::ToggleShuffle => {
@@ -1170,6 +1195,7 @@ impl EngineActor {
                         self.snapshot.repeat,
                         self.snapshot.shuffle,
                     ));
+                self.refresh_prefetch_if_active();
             }
             EngineCommand::SetRepeat(mode) => {
                 self.snapshot.repeat = mode;
@@ -1179,6 +1205,7 @@ impl EngineActor {
                         self.snapshot.repeat,
                         self.snapshot.shuffle,
                     ));
+                self.refresh_prefetch_if_active();
             }
             EngineCommand::CycleRepeat => {
                 self.snapshot.repeat = match self.snapshot.repeat {
@@ -1192,13 +1219,15 @@ impl EngineActor {
                         self.snapshot.repeat,
                         self.snapshot.shuffle,
                     ));
+                self.refresh_prefetch_if_active();
             }
             EngineCommand::SetQuality(quality) => {
                 if self.snapshot.quality != quality {
                     self.snapshot.quality = quality;
                     clear_resolved_stream_cache(&self.resolved_stream_cache);
                     self.abort_active_prefetch();
-                    self.last_prefetched_id = None;
+                    self.clear_attempted_prefetch_keys();
+                    self.refresh_prefetch_if_active();
                 }
                 self.publish_snapshot();
             }
@@ -1211,6 +1240,17 @@ impl EngineActor {
                 self.snapshot.crossfade_ms = ms;
                 self.publish_snapshot();
             }
+            EngineCommand::SetPrefetchCount(count) => {
+                let clamped = count.min(nsh_music_core::MAX_PREFETCH_COUNT as usize);
+                self.config.prefetch_count = clamped;
+                self.config.prefetch_next = clamped > 0;
+                self.clear_attempted_prefetch_keys();
+                if clamped == 0 {
+                    self.abort_active_prefetch();
+                } else {
+                    self.refresh_prefetch_if_active();
+                }
+            }
             EngineCommand::Enqueue(track) => {
                 self.snapshot.queue.push(track);
                 self.rebuild_shuffle_order(self.snapshot.current_index);
@@ -1218,6 +1258,7 @@ impl EngineActor {
                 if self.snapshot.current_track.is_some() {
                     self.sync_remote_metadata();
                 }
+                self.refresh_prefetch_if_active();
             }
             EngineCommand::EnqueueNext(track) => {
                 let insert_at = self
@@ -1231,6 +1272,7 @@ impl EngineActor {
                 if self.snapshot.current_track.is_some() {
                     self.sync_remote_metadata();
                 }
+                self.refresh_prefetch_if_active();
             }
             EngineCommand::RemoveFromQueue(index) => {
                 if index < self.snapshot.queue.len() {
@@ -1259,6 +1301,7 @@ impl EngineActor {
                     if self.snapshot.current_track.is_some() {
                         self.sync_remote_metadata();
                     }
+                    self.refresh_prefetch_if_active();
                 }
             }
             EngineCommand::MoveQueueItem { from, to } => {
@@ -1279,6 +1322,7 @@ impl EngineActor {
                     }
                     self.rebuild_shuffle_order(self.snapshot.current_index);
                     self.publish_snapshot();
+                    self.refresh_prefetch_if_active();
                 }
             }
             EngineCommand::ClearQueue { epoch } => {
@@ -1287,6 +1331,7 @@ impl EngineActor {
                 self.radio_refill = None;
                 self.snapshot.epoch = epoch;
                 self.stop_internal();
+                self.clear_attempted_prefetch_keys();
                 self.snapshot.queue.clear();
                 self.snapshot.current_index = None;
                 self.snapshot.current_track = None;
@@ -1304,7 +1349,7 @@ impl EngineActor {
             }
             EngineCommand::AbortPrefetch => {
                 self.abort_active_prefetch();
-                self.last_prefetched_id = None;
+                self.clear_attempted_prefetch_keys();
             }
             EngineCommand::OutputEvent(ev) => match ev {
                 AudioOutputEvent::DeviceDisconnected => {
@@ -1518,10 +1563,6 @@ impl EngineActor {
         }
         self.publish_snapshot();
 
-        // Abort any still-in-flight background prefetch (immediately closing any loopback
-        // `ffmpeg -listen 1` TCP socket so the previous relay exits cleanly without contention).
-        self.abort_active_prefetch();
-
         let duration_hint = if track.duration > 0 {
             Some(track.duration as u64)
         } else {
@@ -1530,6 +1571,8 @@ impl EngineActor {
         let logical_key = cache_key_for_track(&track.source, &track.id, self.snapshot.quality);
 
         // Tier 1: Logical track disk-cache hit (0ms, zero network / stream_resolver calls).
+        // Keeping any in-flight background prefetch alive across a 0ms disk hit avoids
+        // discarding a partially downloaded T+2 track when advancing through a preloaded queue.
         let mut opened: Option<(StreamInfo, Box<dyn AudioDecoder>)> = None;
         if explicit_stream.is_none()
             && let Some((cached_path, cached_meta)) =
@@ -1585,6 +1628,13 @@ impl EngineActor {
             if self.is_epoch_stale(load_epoch) {
                 return;
             }
+        }
+
+        // When Tier 1 missed (active track needs network / loopback relay), abort any in-flight
+        // background prefetch immediately so the active track gets full bandwidth and zero
+        // loopback `ffmpeg -listen 1` contention.
+        if opened.is_none() {
+            self.abort_active_prefetch();
         }
 
         // Tier 2: Fresh pre-resolved StreamInfo hit from `maybe_prefetch_next` (0ms, skips
@@ -2240,109 +2290,274 @@ impl EngineActor {
         x
     }
 
-    fn abort_active_prefetch(&mut self) {
-        if let Some((_key, handle)) = self.active_prefetch.take()
-            && !handle.is_finished()
-        {
-            handle.abort();
+    fn effective_prefetch_count(&self) -> usize {
+        if !self.config.prefetch_next {
+            0
+        } else {
+            self.config
+                .prefetch_count
+                .min(nsh_music_core::MAX_PREFETCH_COUNT as usize)
         }
     }
 
-    fn maybe_prefetch_next(&mut self) {
-        if !self.config.prefetch_next
-            || self.cache.max_bytes() == 0
-            || self.is_epoch_stale(self.snapshot.epoch)
+    fn clear_attempted_prefetch_keys(&mut self) {
+        if let Ok(mut guard) = self.attempted_prefetch_keys.lock() {
+            guard.clear();
+        }
+    }
+
+    fn refresh_prefetch_if_active(&mut self) {
+        if self.snapshot.current_track.is_some()
+            && matches!(
+                self.snapshot.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
         {
-            return;
+            self.maybe_prefetch_next();
         }
-        let Some(next_idx) = self.next_queue_index(false) else {
-            return;
-        };
-        let Some(next_track) = self.snapshot.queue.get(next_idx).cloned() else {
-            return;
-        };
-        if is_local_track_for_prefetch(&next_track) {
-            return;
+    }
+
+    fn abort_active_prefetch(&mut self) {
+        if let Some(worker) = self.active_prefetch.take() {
+            if let Ok(mut desired) = worker.desired.lock() {
+                desired.clear();
+            }
+            if !worker.handle.is_finished() {
+                worker.handle.abort();
+            }
         }
+    }
+
+    /// Computes up to `max_count` upcoming remote, uncached tracks in exact playback order
+    /// (respecting shuffle order and `RepeatMode::All` wrap-around without duplicating tracks).
+    fn upcoming_prefetch_items(&self, max_count: usize) -> Vec<PrefetchItem> {
+        let len = self.snapshot.queue.len();
+        if len == 0 || max_count == 0 {
+            return Vec::new();
+        }
+
+        let mut visited_indices = HashSet::with_capacity(max_count + 1);
+        if let Some(cur) = self.snapshot.current_index {
+            visited_indices.insert(cur);
+        }
+
+        let mut upcoming_indices = Vec::with_capacity(max_count);
+        if self.snapshot.shuffle && !self.shuffle_order.is_empty() {
+            let mut cursor = self.shuffle_cursor;
+            while upcoming_indices.len() < max_count {
+                if cursor + 1 < self.shuffle_order.len() {
+                    cursor += 1;
+                } else if self.snapshot.repeat == RepeatMode::All {
+                    cursor = 0;
+                } else {
+                    break;
+                }
+                let idx = self.shuffle_order[cursor];
+                if !visited_indices.insert(idx) {
+                    break;
+                }
+                upcoming_indices.push(idx);
+            }
+        } else {
+            let mut idx = self.snapshot.current_index.unwrap_or(0);
+            while upcoming_indices.len() < max_count {
+                if idx + 1 < len {
+                    idx += 1;
+                } else if self.snapshot.repeat == RepeatMode::All {
+                    idx = 0;
+                } else {
+                    break;
+                }
+                if !visited_indices.insert(idx) {
+                    break;
+                }
+                upcoming_indices.push(idx);
+            }
+        }
+
         let quality = self.snapshot.quality;
-        // Skip network resolution and prefetch entirely if the next track is already cached on disk.
-        if self
-            .cache
-            .get_cached_track(&next_track.source, &next_track.id, quality)
-            .is_some()
+        let attempted = self
+            .attempted_prefetch_keys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut seen_keys = HashSet::with_capacity(upcoming_indices.len());
+        let mut plan = Vec::with_capacity(upcoming_indices.len());
+
+        for idx in upcoming_indices {
+            let Some(track) = self.snapshot.queue.get(idx) else {
+                continue;
+            };
+            if is_local_track_for_prefetch(track) {
+                continue;
+            }
+            if self
+                .cache
+                .get_cached_track(&track.source, &track.id, quality)
+                .is_some()
+            {
+                continue;
+            }
+            let logical_key = cache_key_for_track(&track.source, &track.id, quality);
+            let fallback_key = if !track.id.is_empty() {
+                track.id.as_str()
+            } else {
+                track.url.as_str()
+            };
+            let key = logical_key
+                .clone()
+                .unwrap_or_else(|| fallback_key.to_owned());
+            if key.is_empty() || !seen_keys.insert(key.clone()) || attempted.contains(&key) {
+                continue;
+            }
+            plan.push(PrefetchItem {
+                key,
+                logical_key,
+                track: track.clone(),
+            });
+        }
+
+        plan
+    }
+
+    fn maybe_prefetch_next(&mut self) {
+        let max_count = self.effective_prefetch_count();
+        if max_count == 0 || self.cache.max_bytes() == 0 || self.is_epoch_stale(self.snapshot.epoch)
         {
+            self.abort_active_prefetch();
             return;
         }
 
-        let logical_key = cache_key_for_track(&next_track.source, &next_track.id, quality);
-        let fallback_key = if !next_track.id.is_empty() {
-            next_track.id.as_str()
-        } else {
-            next_track.url.as_str()
-        };
-        let prefetch_key = logical_key.as_deref().unwrap_or(fallback_key);
-        if prefetch_key.is_empty() || self.last_prefetched_id.as_deref() == Some(prefetch_key) {
+        let plan = self.upcoming_prefetch_items(max_count);
+        if plan.is_empty() {
+            self.abort_active_prefetch();
             return;
         }
-        let prefetch_key_owned = prefetch_key.to_owned();
-        self.last_prefetched_id = Some(prefetch_key_owned.clone());
+
+        // If a worker is already downloading the exact highest-priority upcoming track,
+        // keep it running uninterrupted and refresh the remaining sequential queue behind it.
+        if let Some(ref worker) = self.active_prefetch
+            && !worker.handle.is_finished()
+        {
+            let in_flight = worker.in_flight_key.lock().ok().and_then(|g| g.clone());
+            if let Some(ref active_key) = in_flight
+                && plan.first().is_some_and(|first| &first.key == active_key)
+            {
+                if let Ok(mut desired) = worker.desired.lock() {
+                    desired.clear();
+                    desired.extend(plan.into_iter().skip(1));
+                }
+                return;
+            }
+        }
+
         self.abort_active_prefetch();
 
+        let desired = Arc::new(Mutex::new(VecDeque::from(plan)));
+        let in_flight_key = Arc::new(Mutex::new(None::<String>));
+        let desired_bg = Arc::clone(&desired);
+        let in_flight_bg = Arc::clone(&in_flight_key);
+        let attempted_bg = Arc::clone(&self.attempted_prefetch_keys);
         let cache = self.cache.clone();
         let resolved_cache = Arc::clone(&self.resolved_stream_cache);
+        let stream_resolver = self.stream_resolver.clone();
+        let quality = self.snapshot.quality;
         #[cfg(test)]
         let prefetch_log = Arc::clone(&self.signals.prefetched_targets);
 
-        if let Some(resolver) = self.stream_resolver.clone() {
-            if next_track.id.is_empty() {
-                return;
-            }
-            let handle = crate::cache::io_runtime_handle().spawn(async move {
-                let resolved = tokio::task::spawn_blocking(move || {
-                    resolve_prefetch_stream(Some(&resolver), &next_track, quality)
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(info) = resolved else {
-                    return Err(AudioError::Other(
-                        "prefetch stream resolution skipped".into(),
-                    ));
+        let handle = crate::cache::io_runtime_handle().spawn(async move {
+            let mut batch_bytes: u64 = 0;
+            let mut completed_in_batch: usize = 0;
+
+            loop {
+                let next_item = desired_bg.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(item) = next_item else {
+                    break;
                 };
-                let headers = collect_stream_headers(&info.headers);
-                let meta = stream_meta_from_info(&info);
-                if let Some(ref lk) = logical_key {
-                    insert_resolved_stream(&resolved_cache, lk.clone(), info.clone());
+
+                let max_bytes = cache.max_bytes();
+                if max_bytes == 0 {
+                    break;
                 }
-                #[cfg(test)]
-                if let Ok(mut log) = prefetch_log.lock() {
-                    log.push((info.url.clone(), headers.clone()));
+                // Stop multi-track preload once earlier tracks in this window consume >= 75%
+                // of the configured LRU disk budget so later tracks never evict T+1 / T+2.
+                let budget_cap = max_bytes.saturating_mul(3) / 4;
+                if completed_in_batch > 0 && budget_cap > 0 && batch_bytes >= budget_cap {
+                    break;
                 }
-                cache
-                    .prefetch_with_key_async_with_proxy(
-                        info.url,
-                        headers,
-                        None,
-                        logical_key,
-                        Some(meta),
-                        info.proxy,
-                    )
-                    .await
-            });
-            self.active_prefetch = Some((prefetch_key_owned, handle));
-        } else if let Some(info) = resolve_prefetch_stream(None, &next_track, quality) {
-            let headers = collect_stream_headers(&info.headers);
-            let meta = stream_meta_from_info(&info);
-            if let Some(ref lk) = logical_key {
-                insert_resolved_stream(&resolved_cache, lk.clone(), info.clone());
+
+                if cache
+                    .get_cached_track(&item.track.source, &item.track.id, quality)
+                    .is_some()
+                {
+                    continue;
+                }
+
+                if let Ok(mut slot) = in_flight_bg.lock() {
+                    *slot = Some(item.key.clone());
+                }
+
+                let resolved_info = if let Some(ref resolver) = stream_resolver {
+                    if item.track.id.is_empty() {
+                        None
+                    } else {
+                        let resolver_bg = Arc::clone(resolver);
+                        let track_bg = item.track.clone();
+                        tokio::task::spawn_blocking(move || {
+                            resolve_prefetch_stream(Some(&resolver_bg), &track_bg, quality)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
+                } else {
+                    resolve_prefetch_stream(None, &item.track, quality)
+                };
+
+                if let Some(info) = resolved_info {
+                    let headers = collect_stream_headers(&info.headers);
+                    let meta = stream_meta_from_info(&info);
+                    if let Some(ref lk) = item.logical_key {
+                        insert_resolved_stream(&resolved_cache, lk.clone(), info.clone());
+                    }
+                    #[cfg(test)]
+                    if let Ok(mut log) = prefetch_log.lock() {
+                        log.push((info.url.clone(), headers.clone()));
+                    }
+                    if let Ok(path) = cache
+                        .prefetch_with_key_async_with_proxy(
+                            info.url,
+                            headers,
+                            None,
+                            item.logical_key,
+                            Some(meta),
+                            info.proxy,
+                        )
+                        .await
+                    {
+                        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        batch_bytes = batch_bytes.saturating_add(size);
+                        completed_in_batch += 1;
+                    }
+                }
+
+                if let Ok(mut attempted) = attempted_bg.lock() {
+                    if attempted.len() >= 128 {
+                        attempted.clear();
+                    }
+                    attempted.insert(item.key);
+                }
+                if let Ok(mut slot) = in_flight_bg.lock() {
+                    *slot = None;
+                }
             }
-            #[cfg(test)]
-            if let Ok(mut log) = prefetch_log.lock() {
-                log.push((info.url.clone(), headers.clone()));
-            }
-            let handle = cache.prefetch_with_key(info.url, headers, None, logical_key, Some(meta));
-            self.active_prefetch = Some((prefetch_key_owned, handle));
-        }
+        });
+
+        self.active_prefetch = Some(ActivePrefetchWorker {
+            desired,
+            in_flight_key,
+            handle,
+        });
     }
 
     fn maybe_refill_radio(&mut self) {
@@ -4036,6 +4251,403 @@ mod tests {
         }
 
         engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "audio-symphonia")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_configurable_queue_prefetch_count_and_runtime_updates() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        use nsh_music_core::model::StreamInfo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::cache::StreamCacheConfig;
+        use crate::output::NullOutput;
+
+        use super::{AudioEngine, AudioEngineConfig, PlaybackStatus};
+
+        let wav_bytes = make_test_wav_bytes(44_100, 2, 44_100 / 2); // ~88 KiB valid WAV
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let srv_wav = wav_bytes.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&http_hits_srv);
+                let data = srv_wav.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-multi-prefetch-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 16 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: true,
+                prefetch_count: 3,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        let resolved_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let resolved_order_ref = Arc::clone(&resolved_order);
+        engine.set_stream_resolver(Some(Arc::new(move |track, _quality| {
+            if track.url.starts_with("demo://") {
+                return Err(SourceError::Unsupported);
+            }
+            resolved_order_ref.lock().unwrap().push(track.id.clone());
+            Ok(StreamInfo {
+                url: format!("http://{addr}/{}.wav", track.id),
+                media_type: "audio/wav".to_owned(),
+                bit_rate: 1_411_200,
+                ..StreamInfo::default()
+            })
+        })));
+
+        let make_remote = |id: &str| Track {
+            id: id.to_owned(),
+            source: "multi-src".to_owned(),
+            name: format!("Track {id}"),
+            url: format!("https://example.invalid/watch/{id}"),
+            ..Track::default()
+        };
+        let lead = Track {
+            id: "demo-lead".to_owned(),
+            source: "demo".to_owned(),
+            name: "Demo Lead".to_owned(),
+            duration: 15_000,
+            url: "demo://lead?duration=15000".to_owned(),
+            ..Track::default()
+        };
+
+        // 1. With prefetch_count = 3, playing index 0 must sequentially cache t2, t3, t4
+        //    and leave t5 uncached.
+        engine.play_queue(
+            vec![
+                lead,
+                make_remote("t2"),
+                make_remote("t3"),
+                make_remote("t4"),
+                make_remote("t5"),
+            ],
+            0,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if engine
+                .cache()
+                .get_cached_track("multi-src", "t4", Quality::High)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t2", Quality::High)
+                .is_some(),
+            "t2 must be preloaded"
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t3", Quality::High)
+                .is_some(),
+            "t3 must be preloaded"
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t4", Quality::High)
+                .is_some(),
+            "t4 must be preloaded"
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t5", Quality::High)
+                .is_none(),
+            "t5 is outside the 3-track preload window and must not be preloaded yet"
+        );
+        assert_eq!(
+            resolved_order.lock().unwrap().as_slice(),
+            &["t2", "t3", "t4"],
+            "preload worker must resolve upcoming tracks strictly in playback order"
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), 3);
+
+        // 2. Advancing into preloaded t2 uses disk cache (0 extra hits for t2) AND shifts
+        //    the 3-track preload window forward to include t5!
+        engine.next_track();
+        let t5_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < t5_deadline {
+            if engine
+                .cache()
+                .get_cached_track("multi-src", "t5", Quality::High)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t5", Quality::High)
+                .is_some(),
+            "advancing to t2 must shift the preload window forward to cache t5"
+        );
+        assert_eq!(
+            resolved_order.lock().unwrap().as_slice(),
+            &["t2", "t3", "t4", "t5"]
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), 4);
+
+        // 3. Setting prefetch_count = 0 at runtime disables preloading on a new queue.
+        engine.set_prefetch_count(0);
+        let lead2 = Track {
+            id: "demo-lead-2".to_owned(),
+            source: "demo".to_owned(),
+            name: "Demo Lead 2".to_owned(),
+            duration: 15_000,
+            url: "demo://lead-2?duration=15000".to_owned(),
+            ..Track::default()
+        };
+        engine.play_queue(vec![lead2, make_remote("t6"), make_remote("t7")], 0);
+        let play_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < play_deadline {
+            let snap = engine.snapshot();
+            if snap.status == PlaybackStatus::Playing
+                && snap
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == "demo-lead-2")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t6", Quality::High)
+                .is_none(),
+            "prefetch_count = 0 must not preload t6"
+        );
+
+        // 4. Raising prefetch_count to 2 while already playing immediately preloads t6 & t7.
+        engine.set_prefetch_count(2);
+        let t7_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < t7_deadline {
+            if engine
+                .cache()
+                .get_cached_track("multi-src", "t7", Quality::High)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t6", Quality::High)
+                .is_some()
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("multi-src", "t7", Quality::High)
+                .is_some()
+        );
+
+        engine.shutdown();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "audio-symphonia")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_queue_prefetch_budget_guard_prevents_evicting_immediate_next_track() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        use nsh_music_core::model::StreamInfo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::cache::StreamCacheConfig;
+        use crate::output::NullOutput;
+
+        use super::{AudioEngine, AudioEngineConfig};
+
+        // Each WAV is ~176 KiB; cache cap is 2 * wav (~352 KiB), so 75% budget = ~264 KiB.
+        // Preloading b1 (~176 KiB) + b2 (~176 KiB = 352 KiB >= 264 KiB) must stop before
+        // b3/b4 would evict b1 from the LRU cache.
+        let wav_bytes = make_test_wav_bytes(44_100, 2, 44_100); // ~176 KiB
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_wav = wav_bytes.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_wav.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-prefetch-budget-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: (wav_bytes.len() as u64) * 2,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: true,
+                prefetch_count: 5,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        engine.set_stream_resolver(Some(Arc::new(move |track, _quality| {
+            if track.url.starts_with("demo://") {
+                return Err(SourceError::Unsupported);
+            }
+            Ok(StreamInfo {
+                url: format!("http://{addr}/{}.wav", track.id),
+                media_type: "audio/wav".to_owned(),
+                ..StreamInfo::default()
+            })
+        })));
+
+        let make_remote = |id: &str| Track {
+            id: id.to_owned(),
+            source: "budget-src".to_owned(),
+            name: format!("Budget {id}"),
+            url: format!("https://example.invalid/budget/{id}"),
+            ..Track::default()
+        };
+        let lead = Track {
+            id: "demo-budget".to_owned(),
+            source: "demo".to_owned(),
+            name: "Demo Budget".to_owned(),
+            duration: 15_000,
+            url: "demo://budget?duration=15000".to_owned(),
+            ..Track::default()
+        };
+
+        engine.play_queue(
+            vec![
+                lead,
+                make_remote("b1"),
+                make_remote("b2"),
+                make_remote("b3"),
+                make_remote("b4"),
+            ],
+            0,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if engine
+                .cache()
+                .get_cached_track("budget-src", "b2", Quality::High)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Give any stray work a brief window to prove the guard stopped before b3/b4.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("budget-src", "b1", Quality::High)
+                .is_some(),
+            "immediate next track b1 must NOT be evicted by later tracks in the same preload batch"
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("budget-src", "b2", Quality::High)
+                .is_some(),
+            "b2 should fit within the 2-track cache budget"
+        );
+        assert!(
+            engine
+                .cache()
+                .get_cached_track("budget-src", "b3", Quality::High)
+                .is_none(),
+            "preload batch must stop once LRU budget threshold is reached"
+        );
+
+        engine.shutdown();
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

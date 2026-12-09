@@ -14,6 +14,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum supported crossfade duration in milliseconds (12 seconds).
 pub const MAX_CROSSFADE_MS: u32 = 12_000;
+/// Default number of upcoming queued tracks preloaded into the audio disk cache.
+pub const DEFAULT_PREFETCH_COUNT: u32 = 1;
+/// Maximum configurable number of upcoming queued tracks preloaded into cache.
+pub const MAX_PREFETCH_COUNT: u32 = 20;
 
 /// Theme appearance mode preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -338,6 +342,7 @@ pub struct AppSettings {
     pub audio_quality: Quality,
     pub replay_gain: bool,
     pub crossfade_ms: u32,
+    pub prefetch_count: u32,
     pub cache_max_mb: u64,
     pub default_player_style: PlayerStyle,
     pub default_stage_style: StageStyle,
@@ -366,6 +371,7 @@ impl Default for AppSettings {
             audio_quality: Quality::High,
             replay_gain: true,
             crossfade_ms: 0,
+            prefetch_count: DEFAULT_PREFETCH_COUNT,
             cache_max_mb: 1024,
             default_player_style: PlayerStyle::Cover,
             default_stage_style: StageStyle::Flow,
@@ -409,6 +415,7 @@ impl AppSettings {
             Ok(raw) => {
                 let mut settings: Self = serde_json::from_str(&raw)?;
                 settings.crossfade_ms = settings.crossfade_ms.min(MAX_CROSSFADE_MS);
+                settings.prefetch_count = settings.prefetch_count.min(MAX_PREFETCH_COUNT);
                 Ok(settings)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -493,6 +500,11 @@ impl AppSettings {
     /// Returns crossfade duration clamped to `0..=MAX_CROSSFADE_MS`.
     pub fn clamped_crossfade_ms(&self) -> u32 {
         self.crossfade_ms.min(MAX_CROSSFADE_MS)
+    }
+
+    /// Returns queue preload track count clamped to `0..=MAX_PREFETCH_COUNT`.
+    pub fn clamped_prefetch_count(&self) -> u32 {
+        self.prefetch_count.min(MAX_PREFETCH_COUNT)
     }
 }
 
@@ -643,5 +655,29 @@ mod tests {
 
         let serialized = serde_json::to_string(&disabled).expect("serialize");
         assert!(serialized.contains(r#""mobileVirtualCompat":false"#));
+    }
+
+    #[test]
+    fn prefetch_count_defaults_to_one_serializes_and_clamps_on_load() {
+        assert_eq!(
+            AppSettings::default().prefetch_count,
+            DEFAULT_PREFETCH_COUNT
+        );
+        let from_empty: AppSettings = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(from_empty.prefetch_count, DEFAULT_PREFETCH_COUNT);
+
+        let path = temp_file_path("prefetch-clamp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"prefetchCount": 99}"#).unwrap();
+        let clamped = AppSettings::load_from(&path).expect("load clamped");
+        assert_eq!(clamped.prefetch_count, MAX_PREFETCH_COUNT);
+
+        let mut off = clamped;
+        off.prefetch_count = 0;
+        off.save_to(&path).expect("save 0");
+        let reloaded = AppSettings::load_from(&path).expect("reload 0");
+        assert_eq!(reloaded.prefetch_count, 0);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
