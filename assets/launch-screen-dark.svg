@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360" viewBox="0 0 360 360" fill="none">
+  <defs>
+    <!-- Soft coral-rose radial glow on #141416 dark background (transparent outer edge) -->
+    <radialGradient id="ambient-disc-dark" cx="180" cy="180" r="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fa586a" stop-opacity="0.18"/>
+      <stop offset="65%" stop-color="#fa586a" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#fa586a" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous coral-rose gradient aligned with theme.json dark primary (#fa586a) -->
+    <linearGradient id="note-grad-dark" x1="360" y1="288" x2="690" y2="710" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff8e9a"/>
+      <stop offset="48%" stop-color="#fa586a"/>
+      <stop offset="100%" stop-color="#e03a4e"/>
+    </linearGradient>
+
+    <!-- Subtle warm rose glow for crisp legibility on obsidian #141416 -->
+    <filter id="note-shadow-dark" x="200" y="180" width="640" height="660" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="28" flood-color="#fa586a" flood-opacity="0.30"/>
+    </filter>
+  </defs>
+
+  <!-- Subtle luminous vinyl halo on transparent canvas -->
+  <circle cx="180" cy="180" r="144" fill="url(#ambient-disc-dark)"/>
+  <circle cx="180" cy="180" r="142" stroke="#fa586a" stroke-opacity="0.18" stroke-width="2"/>
+  <circle cx="180" cy="180" r="118" stroke="#fa586a" stroke-opacity="0.11" stroke-width="1.5"/>
+  <circle cx="180" cy="180" r="94" stroke="#fa586a" stroke-opacity="0.075" stroke-width="1.25"/>
+
+  <!-- Delicate diagonal vinyl light arcs -->
+  <path d="M 91.6 91.6 A 125 125 0 0 1 180 55" stroke="#ff9aa5" stroke-opacity="0.30" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M 268.4 268.4 A 125 125 0 0 1 180 305" stroke="#fa586a" stroke-opacity="0.20" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Signature beamed eighth-note mark (from app-icon.svg, scaled cleanly & optically centered) -->
+  <g filter="url(#note-shadow-dark)" transform="translate(180 180) scale(0.455) translate(-512 -512) translate(-6, 14)">
+    <path
+      fill="url(#note-grad-dark)"
+      d="M 436 364
+         C 436 346 449 330 467 326
+         L 653 288
+         C 674 284 694 300 694 322
+         L 694 606
+         C 694 618 684 628 672 628
+         L 654 628
+         C 642 628 632 618 632 606
+         L 632 406
+         L 498 434
+         L 498 650
+         C 498 662 488 672 476 672
+         L 458 672
+         C 446 672 436 662 436 650
+         Z"
+    />
+    <ellipse cx="421" cy="656" rx="80" ry="59" transform="rotate(-17 421 656)" fill="url(#note-grad-dark)"/>
+    <ellipse cx="617" cy="614" rx="80" ry="59" transform="rotate(-17 617 614)" fill="url(#note-grad-dark)"/>
+  </g>
+</svg>

@@ -45,10 +45,30 @@
   "ios": {
     "infoPlist": {
       "UIBackgroundModes": ["audio"]
+    },
+    "launchScreen": {
+      "background": {
+        "light": "#F8F8FA",
+        "dark": "#141416"
+      },
+      "image": {
+        "light": "assets/launch-screen-light.png",
+        "dark": "assets/launch-screen-dark.png"
+      }
     }
   },
   "android": {
     "usesCleartextTraffic": true,
+    "launchScreen": {
+      "background": {
+        "light": "#F8F8FA",
+        "dark": "#141416"
+      },
+      "image": {
+        "light": "assets/launch-screen-light.png",
+        "dark": "assets/launch-screen-dark.png"
+      }
+    },
     "permissions": [
       "INTERNET",
       "FOREGROUND_SERVICE",
@@ -58,6 +78,16 @@
     ]
   },
   "harmonyos": {
+    "launchScreen": {
+      "background": {
+        "light": "#F8F8FA",
+        "dark": "#141416"
+      },
+      "image": {
+        "light": "assets/launch-screen-light.png",
+        "dark": "assets/launch-screen-dark.png"
+      }
+    },
     "querySchemes": ["https", "http"],
     "backgroundModes": ["audioPlayback"],
     "permissions": [
