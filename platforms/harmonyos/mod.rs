@@ -9,7 +9,7 @@
 #![cfg(target_env = "ohos")]
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +42,12 @@ const OHOS_BG_MODE_AUDIO_PLAYBACK: i32 = 2;
 /// Fallback `wantAgent.OperationType.START_ABILITY` and `WantAgentFlags.UPDATE_PRESENT_FLAG`.
 const FALLBACK_OP_START_ABILITY: i32 = 1;
 const FALLBACK_FLAG_UPDATE_PRESENT: i32 = 3;
+
+/// HarmonyOS `image.PixelMapFormat.RGBA_8888`.
+const OHOS_PIXEL_FORMAT_RGBA_8888: i32 = 3;
+
+/// Upper bound on retired `PixelMap` handles waiting for `setAVMetadata` IPC completion.
+const MAX_RETIRING_PIXELMAPS: usize = 4;
 
 #[derive(Default)]
 struct PendingState {
@@ -201,6 +207,7 @@ struct UiSessionState {
     bundle_name: String,
     cached_artwork_key: Option<String>,
     cached_artwork_pixelmap: Option<ObjectRef<false>>,
+    retiring_pixelmaps: Vec<ObjectRef<false>>,
     last_sent_asset_id: Option<String>,
 }
 
@@ -212,18 +219,28 @@ fn flush_on_ui_thread(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
     let env = ui.env();
 
     // Cache bundle name and host UIAbilityContext on the UI thread for async callbacks.
-    SESSION_STATE.with(|cell| {
+    // Call `ui.ability_context()` outside the `RefCell` borrow so JS execution can never
+    // conflict with re-entrant `SESSION_STATE` access.
+    let need_ability_ctx = SESSION_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.bundle_name.is_empty() && !ui.bundle_name().is_empty() {
             st.bundle_name = ui.bundle_name().to_owned();
         }
-        if st.ability_ctx.is_none()
-            && let Ok(ctx_obj) = ui.ability_context()
-            && let Ok(ctx_ref) = ctx_obj.create_ref::<false>()
-        {
-            st.ability_ctx = Some(ctx_ref);
-        }
+        st.ability_ctx.is_none()
     });
+    if need_ability_ctx
+        && let Ok(ctx_obj) = finish_napi_call(env, ui.ability_context())
+        && let Ok(ctx_ref) = finish_napi_call(env, ctx_obj.create_ref::<false>())
+    {
+        SESSION_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.ability_ctx.is_none() {
+                st.ability_ctx = Some(ctx_ref);
+            } else {
+                let _ = ctx_ref.unref(env);
+            }
+        });
+    }
 
     let (has_session, creating) = SESSION_STATE.with(|cell| {
         let st = cell.borrow();
@@ -248,27 +265,30 @@ fn flush_on_ui_thread(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
         };
         if !needs_session {
             stop_background_task_if_running(env);
+            let _ = take_pending_exception(env);
             return;
         }
         if !creating {
             start_create_session(ui, shared);
         }
+        let _ = take_pending_exception(env);
         return;
     }
 
     drain_and_apply(env, &shared);
+    let _ = take_pending_exception(env);
 }
 
 fn start_create_session(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
     let env = ui.env();
-    let av_mod = match ui.load_module("@ohos.multimedia.avsession") {
+    let av_mod = match finish_napi_call(env, ui.load_module("@ohos.multimedia.avsession")) {
         Ok(m) => m,
         Err(err) => {
             log::warn!(target: "nsh_music_remote", "load @ohos.multimedia.avsession failed: {err}");
             return;
         }
     };
-    let ability_ctx = match ui.ability_context() {
+    let ability_ctx = match finish_napi_call(env, ui.ability_context()) {
         Ok(ctx) => ctx,
         Err(err) => {
             log::warn!(target: "nsh_music_remote", "ability_context unavailable for AVSession: {err}");
@@ -281,11 +301,11 @@ fn start_create_session(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
     });
 
     let shared_cb = Arc::clone(&shared);
-    let cb = match env.create_function_from_closure::<(), (), _>(
+    let cb = match create_safe_callback(
+        env,
         "onCreateAVSession",
         move |ctx: FunctionCallContext<'_>| {
             on_session_created(ctx, &shared_cb);
-            Ok(())
         },
     ) {
         Ok(f) => f,
@@ -296,9 +316,12 @@ fn start_create_session(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
         }
     };
 
-    let call_res = av_mod.call::<_, _, Unknown<'_>>(
-        "createAVSession",
-        FnArgs::from((ability_ctx, "NSHMusic", "audio", cb)),
+    let call_res = finish_napi_call(
+        env,
+        av_mod.call::<_, _, Unknown<'_>>(
+            "createAVSession",
+            FnArgs::from((ability_ctx, "NSHMusic", "audio", cb)),
+        ),
     );
     if let Err(err) = call_res {
         SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
@@ -307,6 +330,7 @@ fn start_create_session(ui: &UiThread<'_>, shared: Arc<SharedSync>) {
 }
 
 fn on_session_created(ctx: FunctionCallContext<'_>, shared: &Arc<SharedSync>) {
+    let env: &Env = ctx.env;
     if let Some(err_msg) = extract_callback_error(&ctx) {
         SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
         log::warn!(target: "nsh_music_remote", "createAVSession callback error: {err_msg}");
@@ -314,23 +338,25 @@ fn on_session_created(ctx: FunctionCallContext<'_>, shared: &Arc<SharedSync>) {
     }
 
     let session_obj = match ctx.get::<Unknown<'_>>(1) {
-        Ok(val) if val.get_type().ok() == Some(ValueType::Object) => match val.coerce_to_object() {
-            Ok(obj) => obj,
-            Err(err) => {
-                SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
-                log::warn!(target: "nsh_music_remote", "coerce AVSession object failed: {err}");
-                return;
+        Ok(val) if val.get_type().ok() == Some(ValueType::Object) => {
+            match finish_napi_call(env, val.coerce_to_object()) {
+                Ok(obj) => obj,
+                Err(err) => {
+                    SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
+                    log::warn!(target: "nsh_music_remote", "coerce AVSession object failed: {err}");
+                    return;
+                }
             }
-        },
+        }
         _ => {
+            let _ = take_pending_exception(env);
             SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
             log::warn!(target: "nsh_music_remote", "createAVSession returned non-object session");
             return;
         }
     };
-    let env: &Env = ctx.env;
 
-    let session_ref = match session_obj.create_ref::<false>() {
+    let session_ref = match finish_napi_call(env, session_obj.create_ref::<false>()) {
         Ok(r) => r,
         Err(err) => {
             SESSION_STATE.with(|cell| cell.borrow_mut().creating = false);
@@ -359,7 +385,7 @@ fn on_session_created(ctx: FunctionCallContext<'_>, shared: &Arc<SharedSync>) {
 
 fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteController) {
     let register = |event: &str, cb: Function<'_, (), ()>, warn_on_err: bool| {
-        if let Err(err) = call_method_2(session, "on", event, cb) {
+        if let Err(err) = call_method_2(env, session, "on", event, cb) {
             if warn_on_err {
                 log::warn!(
                     target: "nsh_music_remote",
@@ -377,10 +403,9 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // play
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avPlay", move |_| {
+        if let Ok(cb) = create_safe_callback(env, "avPlay", move |_| {
             log::info!(target: "nsh_music_remote", "AVSession cmd: play");
             r.dispatch(RemoteCommand::Play);
-            Ok(())
         }) {
             register("play", cb, true);
         }
@@ -388,10 +413,9 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // pause
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avPause", move |_| {
+        if let Ok(cb) = create_safe_callback(env, "avPause", move |_| {
             log::info!(target: "nsh_music_remote", "AVSession cmd: pause");
             r.dispatch(RemoteCommand::Pause);
-            Ok(())
         }) {
             register("pause", cb, true);
         }
@@ -399,10 +423,9 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // stop
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avStop", move |_| {
+        if let Ok(cb) = create_safe_callback(env, "avStop", move |_| {
             log::info!(target: "nsh_music_remote", "AVSession cmd: stop");
             r.dispatch(RemoteCommand::Stop);
-            Ok(())
         }) {
             register("stop", cb, true);
         }
@@ -410,10 +433,9 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // playNext
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avPlayNext", move |_| {
+        if let Ok(cb) = create_safe_callback(env, "avPlayNext", move |_| {
             log::info!(target: "nsh_music_remote", "AVSession cmd: playNext");
             r.dispatch(RemoteCommand::Next);
-            Ok(())
         }) {
             register("playNext", cb, true);
         }
@@ -421,10 +443,9 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // playPrevious
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avPlayPrev", move |_| {
+        if let Ok(cb) = create_safe_callback(env, "avPlayPrev", move |_| {
             log::info!(target: "nsh_music_remote", "AVSession cmd: playPrevious");
             r.dispatch(RemoteCommand::Prev);
-            Ok(())
         }) {
             register("playPrevious", cb, true);
         }
@@ -432,13 +453,12 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // seek(time: number)
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avSeek", move |ctx| {
+        if let Ok(cb) = create_safe_callback(env, "avSeek", move |ctx| {
             if let Some(time_ms) = read_optional_f64(&ctx, 0) {
                 let target = time_ms.max(0.0).round() as u64;
                 log::info!(target: "nsh_music_remote", "AVSession cmd: seek({target}ms)");
                 r.dispatch(RemoteCommand::Seek(target));
             }
-            Ok(())
         }) {
             register("seek", cb, true);
         }
@@ -446,7 +466,7 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // fastForward(time?: number)
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avFastForward", move |ctx| {
+        if let Ok(cb) = create_safe_callback(env, "avFastForward", move |ctx| {
             let delta_ms = read_optional_f64(&ctx, 0)
                 .filter(|s| *s > 0.0)
                 .map(|s| (s * 1000.0).round() as i64)
@@ -456,7 +476,6 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
                 "AVSession cmd: fastForward(+{delta_ms}ms)"
             );
             r.dispatch(RemoteCommand::SeekRelative(delta_ms));
-            Ok(())
         }) {
             register("fastForward", cb, true);
         }
@@ -464,7 +483,7 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // rewind(time?: number)
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avRewind", move |ctx| {
+        if let Ok(cb) = create_safe_callback(env, "avRewind", move |ctx| {
             let delta_ms = read_optional_f64(&ctx, 0)
                 .filter(|s| *s > 0.0)
                 .map(|s| -((s * 1000.0).round() as i64))
@@ -474,7 +493,6 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
                 "AVSession cmd: rewind({delta_ms}ms)"
             );
             r.dispatch(RemoteCommand::SeekRelative(delta_ms));
-            Ok(())
         }) {
             register("rewind", cb, true);
         }
@@ -482,20 +500,17 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // toggleFavorite(assetId: string)
     {
         let r = remote.clone();
-        if let Ok(cb) =
-            env.create_function_from_closure::<(), (), _>("avToggleFavorite", move |_ctx| {
-                log::info!(target: "nsh_music_remote", "AVSession cmd: toggleFavorite");
-                r.dispatch(RemoteCommand::ToggleFavorite);
-                Ok(())
-            })
-        {
+        if let Ok(cb) = create_safe_callback(env, "avToggleFavorite", move |_ctx| {
+            log::info!(target: "nsh_music_remote", "AVSession cmd: toggleFavorite");
+            r.dispatch(RemoteCommand::ToggleFavorite);
+        }) {
             register("toggleFavorite", cb, true);
         }
     }
     // setLoopMode(currentMode: LoopMode) -> advance to next_cycle()
     {
         let r = remote.clone();
-        if let Ok(cb) = env.create_function_from_closure::<(), (), _>("avSetLoopMode", move |ctx| {
+        if let Ok(cb) = create_safe_callback(env, "avSetLoopMode", move |ctx| {
             let current = read_optional_f64(&ctx, 0)
                 .map(|v| ohos_to_loop_mode(v.round() as i32))
                 .unwrap_or_else(|| r.metadata().loop_mode);
@@ -505,7 +520,6 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
                 "AVSession cmd: setLoopMode({current:?} -> {next:?})"
             );
             r.dispatch(RemoteCommand::SetLoopMode(next));
-            Ok(())
         }) {
             register("setLoopMode", cb, true);
         }
@@ -513,19 +527,16 @@ fn register_session_callbacks(env: &Env, session: &Object<'_>, remote: &RemoteCo
     // setTargetLoopMode(targetMode: LoopMode) -> best-effort (API 12+)
     {
         let r = remote.clone();
-        if let Ok(cb) =
-            env.create_function_from_closure::<(), (), _>("avSetTargetLoopMode", move |ctx| {
-                if let Some(raw) = read_optional_f64(&ctx, 0) {
-                    let target = ohos_to_loop_mode(raw.round() as i32);
-                    log::info!(
-                        target: "nsh_music_remote",
-                        "AVSession cmd: setTargetLoopMode({target:?})"
-                    );
-                    r.dispatch(RemoteCommand::SetLoopMode(target));
-                }
-                Ok(())
-            })
-        {
+        if let Ok(cb) = create_safe_callback(env, "avSetTargetLoopMode", move |ctx| {
+            if let Some(raw) = read_optional_f64(&ctx, 0) {
+                let target = ohos_to_loop_mode(raw.round() as i32);
+                log::info!(
+                    target: "nsh_music_remote",
+                    "AVSession cmd: setTargetLoopMode({target:?})"
+                );
+                r.dispatch(RemoteCommand::SetLoopMode(target));
+            }
+        }) {
             register("setTargetLoopMode", cb, false);
         }
     }
@@ -544,7 +555,7 @@ fn ensure_want_agent(env: &Env, shared: &Arc<SharedSync>) {
         return;
     }
 
-    let wa_mod = match env.load("@ohos.app.ability.wantAgent") {
+    let wa_mod = match finish_napi_call(env, env.load("@ohos.app.ability.wantAgent")) {
         Ok(m) => m,
         Err(err) => {
             log::warn!(target: "nsh_music_remote", "load @ohos.app.ability.wantAgent failed: {err}");
@@ -552,36 +563,45 @@ fn ensure_want_agent(env: &Env, shared: &Arc<SharedSync>) {
         }
     };
 
-    let start_ability = wa_mod
-        .get::<_, Object<'_>>("OperationType")
+    let start_ability = finish_napi_call(env, wa_mod.get::<_, Object<'_>>("OperationType"))
         .ok()
-        .and_then(|o| o.get::<i32>("START_ABILITY").ok().flatten())
+        .and_then(|o| {
+            finish_napi_call(env, o.get::<i32>("START_ABILITY"))
+                .ok()
+                .flatten()
+        })
         .unwrap_or(FALLBACK_OP_START_ABILITY);
-    let update_present = wa_mod
-        .get::<_, Object<'_>>("WantAgentFlags")
+    let update_present = finish_napi_call(env, wa_mod.get::<_, Object<'_>>("WantAgentFlags"))
         .ok()
-        .and_then(|o| o.get::<i32>("UPDATE_PRESENT_FLAG").ok().flatten())
+        .and_then(|o| {
+            finish_napi_call(env, o.get::<i32>("UPDATE_PRESENT_FLAG"))
+                .ok()
+                .flatten()
+        })
         .unwrap_or(FALLBACK_FLAG_UPDATE_PRESENT);
 
-    let info_res = (|| -> napi_ohos::Result<Object<'_>> {
-        let mut want = Object::new(env)?;
-        want.set("bundleName", bundle_name.as_str())?;
-        want.set("abilityName", "EntryAbility")?;
+    let info_res = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'_>> {
+            let mut want = Object::new(env)?;
+            want.set("bundleName", bundle_name.as_str())?;
+            want.set("abilityName", "EntryAbility")?;
 
-        let mut wants = env.create_array(1)?;
-        wants.set(0, want)?;
+            let mut wants = env.create_array(1)?;
+            wants.set(0, want)?;
 
-        let mut flags = env.create_array(1)?;
-        flags.set(0, update_present)?;
+            let mut flags = env.create_array(1)?;
+            flags.set(0, update_present)?;
 
-        let mut info = Object::new(env)?;
-        info.set("wants", wants)?;
-        info.set("actionType", start_ability)?;
-        info.set("operationType", start_ability)?;
-        info.set("requestCode", 0i32)?;
-        info.set("actionFlags", flags)?;
-        Ok(info)
-    })();
+            let mut info = Object::new(env)?;
+            info.set("wants", wants)?;
+            info.set("actionType", start_ability)?;
+            info.set("operationType", start_ability)?;
+            info.set("requestCode", 0i32)?;
+            info.set("actionFlags", flags)?;
+            Ok(info)
+        })(),
+    );
 
     let info = match info_res {
         Ok(obj) => obj,
@@ -594,9 +614,8 @@ fn ensure_want_agent(env: &Env, shared: &Arc<SharedSync>) {
     SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = true);
 
     let shared_cb = Arc::clone(shared);
-    let cb = match env.create_function_from_closure::<(), (), _>("onGetWantAgent", move |ctx| {
+    let cb = match create_safe_callback(env, "onGetWantAgent", move |ctx| {
         on_want_agent_ready(ctx, &shared_cb);
-        Ok(())
     }) {
         Ok(f) => f,
         Err(err) => {
@@ -606,13 +625,17 @@ fn ensure_want_agent(env: &Env, shared: &Arc<SharedSync>) {
         }
     };
 
-    if let Err(err) = wa_mod.call::<_, _, Unknown<'_>>("getWantAgent", FnArgs::from((info, cb))) {
+    if let Err(err) = finish_napi_call(
+        env,
+        wa_mod.call::<_, _, Unknown<'_>>("getWantAgent", FnArgs::from((info, cb))),
+    ) {
         SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
         log::warn!(target: "nsh_music_remote", "wantAgent.getWantAgent failed: {err}");
     }
 }
 
 fn on_want_agent_ready(ctx: FunctionCallContext<'_>, shared: &Arc<SharedSync>) {
+    let env: &Env = ctx.env;
     if let Some(err_msg) = extract_callback_error(&ctx) {
         SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
         log::warn!(target: "nsh_music_remote", "getWantAgent callback error: {err_msg}");
@@ -620,22 +643,24 @@ fn on_want_agent_ready(ctx: FunctionCallContext<'_>, shared: &Arc<SharedSync>) {
     }
 
     let wa_obj = match ctx.get::<Unknown<'_>>(1) {
-        Ok(val) if val.get_type().ok() == Some(ValueType::Object) => match val.coerce_to_object() {
-            Ok(obj) => obj,
-            Err(err) => {
-                SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
-                log::warn!(target: "nsh_music_remote", "coerce WantAgent failed: {err}");
-                return;
+        Ok(val) if val.get_type().ok() == Some(ValueType::Object) => {
+            match finish_napi_call(env, val.coerce_to_object()) {
+                Ok(obj) => obj,
+                Err(err) => {
+                    SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
+                    log::warn!(target: "nsh_music_remote", "coerce WantAgent failed: {err}");
+                    return;
+                }
             }
-        },
+        }
         _ => {
+            let _ = take_pending_exception(env);
             SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
             return;
         }
     };
-    let env: &Env = ctx.env;
 
-    let wa_ref = match wa_obj.create_ref::<false>() {
+    let wa_ref = match finish_napi_call(env, wa_obj.create_ref::<false>()) {
         Ok(r) => r,
         Err(err) => {
             SESSION_STATE.with(|cell| cell.borrow_mut().want_agent_creating = false);
@@ -682,7 +707,7 @@ fn attach_launch_ability_if_ready(env: &Env) {
     };
 
     if let Ok(cb) = make_log_callback(env, "setLaunchAbility") {
-        if let Err(err) = call_method_2(&session, "setLaunchAbility", wa, cb) {
+        if let Err(err) = call_method_2(env, &session, "setLaunchAbility", wa, cb) {
             log::warn!(target: "nsh_music_remote", "AVSession.setLaunchAbility failed: {err}");
         } else {
             SESSION_STATE.with(|cell| cell.borrow_mut().launch_ability_set = true);
@@ -704,7 +729,7 @@ fn activate_session(env: &Env, session: &Object<'_>) {
         return;
     }
 
-    let cb = match env.create_function_from_closure::<(), (), _>("onActivateAVSession", |ctx| {
+    let cb = match create_safe_callback(env, "onActivateAVSession", |ctx| {
         if let Some(err_msg) = extract_callback_error(&ctx) {
             SESSION_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
@@ -720,7 +745,6 @@ fn activate_session(env: &Env, session: &Object<'_>) {
             });
             log::info!(target: "nsh_music_remote", "AVSession activated");
         }
-        Ok(())
     }) {
         Ok(f) => f,
         Err(_) => {
@@ -728,7 +752,7 @@ fn activate_session(env: &Env, session: &Object<'_>) {
             return;
         }
     };
-    if let Err(err) = call_method_1(session, "activate", cb) {
+    if let Err(err) = call_method_1(env, session, "activate", cb) {
         SESSION_STATE.with(|cell| cell.borrow_mut().activating = false);
         log::warn!(target: "nsh_music_remote", "AVSession.activate call failed: {err}");
     }
@@ -766,6 +790,7 @@ fn drain_and_apply(env: &Env, shared: &Arc<SharedSync>) {
     if clear_requested {
         push_stopped_state(env, &session);
         stop_background_task_if_running(env);
+        drain_retiring_pixelmaps(env);
         return;
     }
 
@@ -809,41 +834,44 @@ fn push_metadata(env: &Env, session: &Object<'_>, meta: &NowPlayingMetadata) {
 
     let media_image_pm = resolve_artwork_pixelmap(env, &meta.artwork_url);
 
-    let obj_res = (|| -> napi_ohos::Result<Object<'_>> {
-        let mut av_meta = Object::new(env)?;
-        av_meta.set("assetId", asset_id)?;
-        if !meta.title.is_empty() {
-            av_meta.set("title", meta.title.as_str())?;
-        }
-        if !meta.artist.is_empty() {
-            av_meta.set("artist", meta.artist.as_str())?;
-        }
-        if !meta.album.is_empty() {
-            av_meta.set("album", meta.album.as_str())?;
-        }
-        if meta.duration_ms > 0 {
-            av_meta.set("duration", meta.duration_ms as f64)?;
-        }
-        if meta.can_prev {
-            av_meta.set("previousAssetId", "prev")?;
-        }
-        if meta.can_next {
-            av_meta.set("nextAssetId", "next")?;
-        }
-        if let Some(ref lyric) = meta.lyric
-            && !lyric.is_empty()
-        {
-            av_meta.set("lyric", lyric.as_str())?;
-        }
-        if let Some(pm) = media_image_pm {
-            av_meta.set("mediaImage", pm)?;
-        } else if meta.artwork_url.starts_with("http://")
-            || meta.artwork_url.starts_with("https://")
-        {
-            av_meta.set("mediaImage", meta.artwork_url.as_str())?;
-        }
-        Ok(av_meta)
-    })();
+    let obj_res = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'_>> {
+            let mut av_meta = Object::new(env)?;
+            av_meta.set("assetId", asset_id)?;
+            if !meta.title.is_empty() {
+                av_meta.set("title", meta.title.as_str())?;
+            }
+            if !meta.artist.is_empty() {
+                av_meta.set("artist", meta.artist.as_str())?;
+            }
+            if !meta.album.is_empty() {
+                av_meta.set("album", meta.album.as_str())?;
+            }
+            if meta.duration_ms > 0 {
+                av_meta.set("duration", meta.duration_ms as f64)?;
+            }
+            if meta.can_prev {
+                av_meta.set("previousAssetId", "prev")?;
+            }
+            if meta.can_next {
+                av_meta.set("nextAssetId", "next")?;
+            }
+            if let Some(ref lyric) = meta.lyric
+                && !lyric.is_empty()
+            {
+                av_meta.set("lyric", lyric.as_str())?;
+            }
+            if let Some(pm) = media_image_pm {
+                av_meta.set("mediaImage", pm)?;
+            } else if meta.artwork_url.starts_with("http://")
+                || meta.artwork_url.starts_with("https://")
+            {
+                av_meta.set("mediaImage", meta.artwork_url.as_str())?;
+            }
+            Ok(av_meta)
+        })(),
+    );
 
     let av_meta = match obj_res {
         Ok(o) => o,
@@ -853,8 +881,20 @@ fn push_metadata(env: &Env, session: &Object<'_>, meta: &NowPlayingMetadata) {
         }
     };
 
-    if let Ok(cb) = make_log_callback(env, "setAVMetadata") {
-        if let Err(err) = call_method_2(session, "setAVMetadata", av_meta, cb) {
+    let cb = create_safe_callback(env, "setAVMetadata", |ctx| {
+        if let Some(err_msg) = extract_callback_error(&ctx) {
+            log::warn!(
+                target: "nsh_music_remote",
+                "AVSession setAVMetadata callback error: {err_msg}"
+            );
+        }
+        // Only release superseded PixelMaps after AVSession finishes IPC marshaling
+        // the replacement metadata so we never race native Binder reads.
+        drain_retiring_pixelmaps(ctx.env);
+    });
+
+    if let Ok(cb) = cb {
+        if let Err(err) = call_method_2(env, session, "setAVMetadata", av_meta, cb) {
             log::warn!(target: "nsh_music_remote", "AVSession.setAVMetadata failed: {err}");
         } else {
             SESSION_STATE.with(|cell| {
@@ -888,25 +928,28 @@ fn push_playback_state(env: &Env, session: &Object<'_>, meta: &NowPlayingMetadat
     };
     let loop_code = loop_mode_to_ohos(meta.loop_mode);
 
-    let state_res = (|| -> napi_ohos::Result<Object<'_>> {
-        let mut pos = Object::new(env)?;
-        pos.set("elapsedTime", meta.position_ms as f64)?;
-        pos.set("updateTime", unix_epoch_ms_f64())?;
+    let state_res = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'_>> {
+            let mut pos = Object::new(env)?;
+            pos.set("elapsedTime", meta.position_ms as f64)?;
+            pos.set("updateTime", unix_epoch_ms_f64())?;
 
-        let mut pb = Object::new(env)?;
-        pb.set("state", state_code)?;
-        pb.set("speed", speed)?;
-        pb.set("position", pos)?;
-        if meta.duration_ms > 0 {
-            pb.set("duration", meta.duration_ms as f64)?;
-        }
-        if meta.buffered_ms > 0 {
-            pb.set("bufferedTime", meta.buffered_ms as f64)?;
-        }
-        pb.set("loopMode", loop_code)?;
-        pb.set("isFavorite", meta.is_favorite)?;
-        Ok(pb)
-    })();
+            let mut pb = Object::new(env)?;
+            pb.set("state", state_code)?;
+            pb.set("speed", speed)?;
+            pb.set("position", pos)?;
+            if meta.duration_ms > 0 {
+                pb.set("duration", meta.duration_ms as f64)?;
+            }
+            if meta.buffered_ms > 0 {
+                pb.set("bufferedTime", meta.buffered_ms as f64)?;
+            }
+            pb.set("loopMode", loop_code)?;
+            pb.set("isFavorite", meta.is_favorite)?;
+            Ok(pb)
+        })(),
+    );
 
     let pb = match state_res {
         Ok(o) => o,
@@ -917,44 +960,42 @@ fn push_playback_state(env: &Env, session: &Object<'_>, meta: &NowPlayingMetadat
     };
 
     if let Ok(cb) = make_log_callback(env, "setAVPlaybackState")
-        && let Err(err) = call_method_2(session, "setAVPlaybackState", pb, cb)
+        && let Err(err) = call_method_2(env, session, "setAVPlaybackState", pb, cb)
     {
         log::warn!(target: "nsh_music_remote", "AVSession.setAVPlaybackState failed: {err}");
     }
 }
 
 fn push_stopped_state(env: &Env, session: &Object<'_>) {
-    let state_res = (|| -> napi_ohos::Result<Object<'_>> {
-        let mut pos = Object::new(env)?;
-        pos.set("elapsedTime", 0.0f64)?;
-        pos.set("updateTime", unix_epoch_ms_f64())?;
+    let state_res = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'_>> {
+            let mut pos = Object::new(env)?;
+            pos.set("elapsedTime", 0.0f64)?;
+            pos.set("updateTime", unix_epoch_ms_f64())?;
 
-        let mut pb = Object::new(env)?;
-        pb.set("state", OHOS_PLAYBACK_STOP)?;
-        pb.set("speed", 1.0f64)?;
-        pb.set("position", pos)?;
-        Ok(pb)
-    })();
+            let mut pb = Object::new(env)?;
+            pb.set("state", OHOS_PLAYBACK_STOP)?;
+            pb.set("speed", 1.0f64)?;
+            pb.set("position", pos)?;
+            Ok(pb)
+        })(),
+    );
 
     if let Ok(pb) = state_res
         && let Ok(cb) = make_log_callback(env, "setAVPlaybackState(STOP)")
     {
-        let _ = call_method_2(session, "setAVPlaybackState", pb, cb);
+        let _ = call_method_2(env, session, "setAVPlaybackState", pb, cb);
     }
 }
 
-/// Decodes a local cached artwork image into an ArkTS `image.PixelMap` (reusing
-/// the cached `PixelMap` when `artwork_url` hasn't changed, and releasing any
-/// previous `PixelMap` to prevent GPU/ASHMEM leaks).
+/// Decodes a local cached raster artwork image into an ArkTS `image.PixelMap`
+/// (reusing the cached `PixelMap` when `artwork_url` hasn't changed, rejecting
+/// SVG/non-raster/corrupt files before touching ImageKit, and retiring any
+/// superseded `PixelMap` only after `setAVMetadata` IPC completes).
 fn resolve_artwork_pixelmap<'env>(env: &'env Env, artwork_url: &str) -> Option<Object<'env>> {
-    let trimmed = artwork_url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let local_path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    if !local_path.starts_with('/') || !Path::new(local_path).is_file() {
-        return None;
-    }
+    let local_path_buf = crate::harmony_raster_artwork_path(artwork_url)?;
+    let local_path = local_path_buf.to_str()?;
 
     // Fast path: reuse cached PixelMap for the exact same file path.
     let cached = SESSION_STATE.with(|cell| {
@@ -971,77 +1012,160 @@ fn resolve_artwork_pixelmap<'env>(env: &'env Env, artwork_url: &str) -> Option<O
         return cached;
     }
 
-    let image_mod = env.load("@ohos.multimedia.image").ok()?;
-    let src_raw: Unknown<'_> = image_mod.call("createImageSource", local_path).ok()?;
+    let image_mod = finish_napi_call(env, env.load("@ohos.multimedia.image")).ok()?;
+    let src_raw: Unknown<'_> =
+        finish_napi_call(env, image_mod.call("createImageSource", local_path)).ok()?;
     if src_raw.get_type().ok() != Some(ValueType::Object) {
         return None;
     }
-    let img_src = src_raw.coerce_to_object().ok()?;
+    let img_src = finish_napi_call(env, src_raw.coerce_to_object()).ok()?;
 
     let pm_obj = decode_pixelmap_from_source(env, &img_src);
 
-    // Always release the temporary `ImageSource` handle.
-    release_js_handle(&img_src);
+    // Always release the temporary `ImageSource` handle safely.
+    release_js_handle(env, &img_src);
 
     let pm_obj = pm_obj?;
-    let pm_ref = pm_obj.create_ref::<false>().ok()?;
+    let pm_ref = finish_napi_call(env, pm_obj.create_ref::<false>()).ok()?;
 
-    // Release previous cached PixelMap cleanly before storing the new one.
-    let old_ref = SESSION_STATE.with(|cell| {
+    // Defer releasing the superseded PixelMap until `setAVMetadata` finishes so we never
+    // invalidate a PixelMap while AVSession is still marshaling it over Binder IPC.
+    let overflow = SESSION_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.cached_artwork_key = Some(local_path.to_owned());
-        st.cached_artwork_pixelmap.replace(pm_ref)
-    });
-    if let Some(old) = old_ref {
-        if let Ok(old_obj) = old.get_value(env) {
-            release_js_handle(&old_obj);
+        if let Some(old_ref) = st.cached_artwork_pixelmap.replace(pm_ref) {
+            st.retiring_pixelmaps.push(old_ref);
         }
-        let _ = old.unref(env);
+        if st.retiring_pixelmaps.len() > MAX_RETIRING_PIXELMAPS {
+            let excess = st.retiring_pixelmaps.len() - MAX_RETIRING_PIXELMAPS;
+            st.retiring_pixelmaps.drain(..excess).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    });
+    for old in overflow {
+        if let Ok(old_obj) = finish_napi_call(env, old.get_value(env)) {
+            release_js_handle(env, &old_obj);
+        }
+        let _ = finish_napi_call(env, old.unref(env));
     }
 
     Some(pm_obj)
+}
+
+fn drain_retiring_pixelmaps(env: &Env) {
+    let retired = SESSION_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        std::mem::take(&mut st.retiring_pixelmaps)
+    });
+    for old in retired {
+        if let Ok(old_obj) = finish_napi_call(env, old.get_value(env)) {
+            release_js_handle(env, &old_obj);
+        }
+        let _ = finish_napi_call(env, old.unref(env));
+    }
+}
+
+fn read_image_source_dimensions(env: &Env, img_src: &Object<'_>) -> Option<(i32, i32)> {
+    let info_raw = apply_method_0(env, img_src, "getImageInfoSync").ok()?;
+    if info_raw.get_type().ok() != Some(ValueType::Object) {
+        return None;
+    }
+    let info_obj = finish_napi_call(env, info_raw.coerce_to_object()).ok()?;
+    let size_obj = finish_napi_call(env, info_obj.get::<Object<'_>>("size"))
+        .ok()
+        .flatten()?;
+    let width = finish_napi_call(env, size_obj.get::<i32>("width"))
+        .ok()
+        .flatten()?;
+    let height = finish_napi_call(env, size_obj.get::<i32>("height"))
+        .ok()
+        .flatten()?;
+    if width > 0 && height > 0 {
+        Some((width, height))
+    } else {
+        None
+    }
 }
 
 fn decode_pixelmap_from_source<'env>(
     env: &'env Env,
     img_src: &Object<'env>,
 ) -> Option<Object<'env>> {
-    let opts = (|| -> napi_ohos::Result<Object<'env>> {
-        let mut size = Object::new(env)?;
-        size.set("width", 512i32)?;
-        size.set("height", 512i32)?;
-        let mut opts = Object::new(env)?;
-        opts.set("desiredSize", size)?;
-        Ok(opts)
-    })()
+    let (raw_w, raw_h) = read_image_source_dimensions(env, img_src)?;
+    let (target_w, target_h) =
+        crate::harmony_bounded_artwork_size(raw_w, raw_h, crate::HARMONY_MAX_ARTWORK_DIM)?;
+
+    // Attempt 1: bounded `desiredSize` + explicit `RGBA_8888`.
+    let opts_rgba = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'env>> {
+            let mut size = Object::new(env)?;
+            size.set("width", target_w)?;
+            size.set("height", target_h)?;
+            let mut opts = Object::new(env)?;
+            opts.set("desiredSize", size)?;
+            opts.set("desiredPixelFormat", OHOS_PIXEL_FORMAT_RGBA_8888)?;
+            Ok(opts)
+        })(),
+    )
     .ok();
 
-    if let Some(opts) = opts
-        && let Ok(func) = img_src
-            .get_named_property::<Function<'_, Object<'env>, Unknown<'env>>>("createPixelMapSync")
-        && let Ok(val) = func.apply(img_src, opts)
+    if let Some(opts) = opts_rgba
+        && let Ok(val) = apply_method_1(env, img_src, "createPixelMapSync", opts)
         && val.get_type().ok() == Some(ValueType::Object)
-        && let Ok(obj) = val.coerce_to_object()
+        && let Ok(obj) = finish_napi_call(env, val.coerce_to_object())
     {
         return Some(obj);
     }
 
-    // Fallback: call `createPixelMapSync()` with no arguments.
-    let func = img_src
-        .get_named_property::<Function<'_, (), Unknown<'env>>>("createPixelMapSync")
-        .ok()?;
-    let val = func.apply(img_src, ()).ok()?;
-    if val.get_type().ok() == Some(ValueType::Object) {
-        val.coerce_to_object().ok()
-    } else {
-        None
+    // Attempt 2: bounded `desiredSize` with default pixel format.
+    let opts_size = finish_napi_call(
+        env,
+        (|| -> napi_ohos::Result<Object<'env>> {
+            let mut size = Object::new(env)?;
+            size.set("width", target_w)?;
+            size.set("height", target_h)?;
+            let mut opts = Object::new(env)?;
+            opts.set("desiredSize", size)?;
+            Ok(opts)
+        })(),
+    )
+    .ok();
+
+    if let Some(opts) = opts_size
+        && let Ok(val) = apply_method_1(env, img_src, "createPixelMapSync", opts)
+        && val.get_type().ok() == Some(ValueType::Object)
+        && let Ok(obj) = finish_napi_call(env, val.coerce_to_object())
+    {
+        return Some(obj);
     }
+
+    // Attempt 3: unscaled fallback only when the source already fits within the IPC budget.
+    if raw_w <= crate::HARMONY_MAX_ARTWORK_DIM as i32
+        && raw_h <= crate::HARMONY_MAX_ARTWORK_DIM as i32
+        && let Ok(val) = apply_method_0(env, img_src, "createPixelMapSync")
+        && val.get_type().ok() == Some(ValueType::Object)
+        && let Ok(obj) = finish_napi_call(env, val.coerce_to_object())
+    {
+        return Some(obj);
+    }
+
+    None
 }
 
-fn release_js_handle(obj: &Object<'_>) {
-    if let Ok(rel) = obj.get_named_property::<Function<'_, (), Unknown<'_>>>("release") {
-        let _ = rel.apply(obj, ());
+fn release_js_handle(env: &Env, obj: &Object<'_>) {
+    if let Ok(ret) = apply_method_0(env, obj, "release") {
+        // `ImageSource.release()` and `PixelMap.release()` return a `Promise<void>`.
+        // Attach a no-op `.catch(...)` so rejections never trigger unhandled promise crashes.
+        if ret.get_type().ok() == Some(ValueType::Object)
+            && let Ok(promise_obj) = finish_napi_call(env, ret.coerce_to_object())
+            && let Ok(noop) = create_safe_callback(env, "releaseCatchNoop", |_ctx| {})
+        {
+            let _ = call_method_1(env, &promise_obj, "catch", noop);
+        }
     }
+    let _ = take_pending_exception(env);
 }
 
 fn start_background_task_if_needed(env: &Env) {
@@ -1058,7 +1182,10 @@ fn start_background_task_if_needed(env: &Env) {
         return;
     };
 
-    let bg_mod = match env.load("@ohos.resourceschedule.backgroundTaskManager") {
+    let bg_mod = match finish_napi_call(
+        env,
+        env.load("@ohos.resourceschedule.backgroundTaskManager"),
+    ) {
         Ok(m) => m,
         Err(err) => {
             log::warn!(
@@ -1072,7 +1199,7 @@ fn start_background_task_if_needed(env: &Env) {
     // Mark optimistic in-flight so repeated playback ticks don't spam requests; callback reconciles.
     SESSION_STATE.with(|cell| cell.borrow_mut().bg_running = true);
 
-    let cb = match env.create_function_from_closure::<(), (), _>("onStartBgRunning", |ctx| {
+    let cb = match create_safe_callback(env, "onStartBgRunning", |ctx| {
         if let Some(err_msg) = extract_callback_error(&ctx) {
             SESSION_STATE.with(|cell| cell.borrow_mut().bg_running = false);
             log::warn!(
@@ -1086,7 +1213,6 @@ fn start_background_task_if_needed(env: &Env) {
                 "backgroundTaskManager AUDIO_PLAYBACK continuous task started"
             );
         }
-        Ok(())
     }) {
         Ok(f) => f,
         Err(_) => {
@@ -1095,9 +1221,12 @@ fn start_background_task_if_needed(env: &Env) {
         }
     };
 
-    if let Err(err) = bg_mod.call::<_, _, Unknown<'_>>(
-        "startBackgroundRunning",
-        FnArgs::from((ability_ctx, OHOS_BG_MODE_AUDIO_PLAYBACK, want_agent, cb)),
+    if let Err(err) = finish_napi_call(
+        env,
+        bg_mod.call::<_, _, Unknown<'_>>(
+            "startBackgroundRunning",
+            FnArgs::from((ability_ctx, OHOS_BG_MODE_AUDIO_PLAYBACK, want_agent, cb)),
+        ),
     ) {
         SESSION_STATE.with(|cell| cell.borrow_mut().bg_running = false);
         log::warn!(
@@ -1120,15 +1249,19 @@ fn stop_background_task_if_running(env: &Env) {
         return;
     };
 
-    let Ok(bg_mod) = env.load("@ohos.resourceschedule.backgroundTaskManager") else {
+    let Ok(bg_mod) = finish_napi_call(
+        env,
+        env.load("@ohos.resourceschedule.backgroundTaskManager"),
+    ) else {
         return;
     };
     let Ok(cb) = make_log_callback(env, "stopBackgroundRunning") else {
         return;
     };
-    if let Err(err) =
-        bg_mod.call::<_, _, Unknown<'_>>("stopBackgroundRunning", FnArgs::from((ability_ctx, cb)))
-    {
+    if let Err(err) = finish_napi_call(
+        env,
+        bg_mod.call::<_, _, Unknown<'_>>("stopBackgroundRunning", FnArgs::from((ability_ctx, cb))),
+    ) {
         log::warn!(
             target: "nsh_music_remote",
             "backgroundTaskManager.stopBackgroundRunning failed: {err}"
@@ -1136,22 +1269,161 @@ fn stop_background_task_if_running(env: &Env) {
     }
 }
 
-fn call_method_1<A>(obj: &Object<'_>, name: &str, arg: A) -> napi_ohos::Result<()>
+/// Checks for and clears any pending JS exception on `env` so subsequent N-API calls
+/// and ArkTS async callback trampolines never crash with an uncaught `JsError`.
+fn take_pending_exception(env: &Env) -> Option<String> {
+    let raw_env = env.raw();
+    let mut pending = false;
+    let check = unsafe { napi_ohos::sys::napi_is_exception_pending(raw_env, &mut pending) };
+    if check != napi_ohos::sys::Status::napi_ok || !pending {
+        return None;
+    }
+    let mut exc = std::ptr::null_mut();
+    let cleared = unsafe { napi_ohos::sys::napi_get_and_clear_last_exception(raw_env, &mut exc) };
+    if cleared != napi_ohos::sys::Status::napi_ok || exc.is_null() {
+        return Some("pending JS exception".into());
+    }
+    let mut str_val = std::ptr::null_mut();
+    let coerced = unsafe { napi_ohos::sys::napi_coerce_to_string(raw_env, exc, &mut str_val) };
+    if coerced == napi_ohos::sys::Status::napi_ok && !str_val.is_null() {
+        let mut len = 0usize;
+        if unsafe {
+            napi_ohos::sys::napi_get_value_string_utf8(
+                raw_env,
+                str_val,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            )
+        } == napi_ohos::sys::Status::napi_ok
+            && len > 0
+        {
+            let mut buf = vec![0u8; len + 1];
+            let mut copied = 0usize;
+            if unsafe {
+                napi_ohos::sys::napi_get_value_string_utf8(
+                    raw_env,
+                    str_val,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut copied,
+                )
+            } == napi_ohos::sys::Status::napi_ok
+            {
+                buf.truncate(copied);
+                if let Ok(text) = String::from_utf8(buf) {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    // Clear any secondary exception that string coercion might have raised.
+    let mut secondary = false;
+    if unsafe { napi_ohos::sys::napi_is_exception_pending(raw_env, &mut secondary) }
+        == napi_ohos::sys::Status::napi_ok
+        && secondary
+    {
+        let mut ignored = std::ptr::null_mut();
+        let _ = unsafe { napi_ohos::sys::napi_get_and_clear_last_exception(raw_env, &mut ignored) };
+    }
+    Some("pending JS exception".into())
+}
+
+/// Ensures any pending JS exception left behind by `napi_ohos` calls (notably
+/// `Function::apply`, which checks `napi_call_function` without clearing exceptions)
+/// is cleared and surfaced cleanly in the returned `Result`.
+fn finish_napi_call<T>(env: &Env, res: napi_ohos::Result<T>) -> napi_ohos::Result<T> {
+    let pending_exc = take_pending_exception(env);
+    match (res, pending_exc) {
+        (Ok(val), None) => Ok(val),
+        (Ok(_), Some(exc)) => Err(napi_ohos::Error::from_reason(exc)),
+        (Err(err), Some(exc)) => {
+            if err.reason.contains(&exc) {
+                Err(err)
+            } else {
+                Err(napi_ohos::Error::new(err.status, format!("{err}: {exc}")))
+            }
+        }
+        (Err(err), None) => Err(err),
+    }
+}
+
+/// Creates a JS callback wrapped in `catch_unwind` and guaranteed to clear any
+/// pending JS exception before returning control to ArkTS.
+fn create_safe_callback<'env, F>(
+    env: &'env Env,
+    name: &'static str,
+    callback: F,
+) -> napi_ohos::Result<Function<'env, (), ()>>
+where
+    F: Fn(FunctionCallContext<'_>) + 'static,
+{
+    let res = env.create_function_from_closure::<(), (), _>(name, move |ctx| {
+        let raw_env = ctx.env.raw();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(ctx))) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            log::warn!(
+                target: "nsh_music_remote",
+                "HarmonyOS AVSession callback '{name}' panicked: {msg}"
+            );
+        }
+        let safe_env = Env::from_raw(raw_env);
+        if let Some(exc) = take_pending_exception(&safe_env) {
+            log::warn!(
+                target: "nsh_music_remote",
+                "HarmonyOS AVSession callback '{name}' cleared pending JS exception: {exc}"
+            );
+        }
+        Ok(())
+    });
+    finish_napi_call(env, res)
+}
+
+fn apply_method_0<'env>(
+    env: &'env Env,
+    obj: &Object<'env>,
+    name: &str,
+) -> napi_ohos::Result<Unknown<'env>> {
+    let func: Function<'env, (), Unknown<'env>> =
+        finish_napi_call(env, obj.get_named_property(name))?;
+    finish_napi_call(env, func.apply(obj, ()))
+}
+
+fn apply_method_1<'env, A>(
+    env: &'env Env,
+    obj: &Object<'env>,
+    name: &str,
+    arg: A,
+) -> napi_ohos::Result<Unknown<'env>>
 where
     A: napi_ohos::bindgen_prelude::ToNapiValue,
 {
-    let func: Function<'_, A, Unknown<'_>> = obj.get_named_property(name)?;
-    let _ = func.apply(obj, arg)?;
+    let func: Function<'env, A, Unknown<'env>> =
+        finish_napi_call(env, obj.get_named_property(name))?;
+    finish_napi_call(env, func.apply(obj, arg))
+}
+
+fn call_method_1<A>(env: &Env, obj: &Object<'_>, name: &str, arg: A) -> napi_ohos::Result<()>
+where
+    A: napi_ohos::bindgen_prelude::ToNapiValue,
+{
+    let func: Function<'_, A, Unknown<'_>> = finish_napi_call(env, obj.get_named_property(name))?;
+    let _ = finish_napi_call(env, func.apply(obj, arg))?;
     Ok(())
 }
 
-fn call_method_2<A, B>(obj: &Object<'_>, name: &str, a: A, b: B) -> napi_ohos::Result<()>
+fn call_method_2<A, B>(env: &Env, obj: &Object<'_>, name: &str, a: A, b: B) -> napi_ohos::Result<()>
 where
     A: napi_ohos::bindgen_prelude::ToNapiValue,
     B: napi_ohos::bindgen_prelude::ToNapiValue,
 {
-    let func: Function<'_, FnArgs<(A, B)>, Unknown<'_>> = obj.get_named_property(name)?;
-    let _ = func.apply(obj, FnArgs::from((a, b)))?;
+    let func: Function<'_, FnArgs<(A, B)>, Unknown<'_>> =
+        finish_napi_call(env, obj.get_named_property(name))?;
+    let _ = finish_napi_call(env, func.apply(obj, FnArgs::from((a, b))))?;
     Ok(())
 }
 
@@ -1159,11 +1431,10 @@ fn make_log_callback<'env>(
     env: &'env Env,
     op: &'static str,
 ) -> napi_ohos::Result<Function<'env, (), ()>> {
-    env.create_function_from_closure::<(), (), _>(op, move |ctx| {
+    create_safe_callback(env, op, move |ctx| {
         if let Some(err_msg) = extract_callback_error(&ctx) {
             log::warn!(target: "nsh_music_remote", "AVSession {op} callback error: {err_msg}");
         }
-        Ok(())
     })
 }
 
@@ -1171,16 +1442,19 @@ fn extract_callback_error(ctx: &FunctionCallContext<'_>) -> Option<String> {
     if ctx.length() == 0 {
         return None;
     }
-    let arg0 = ctx.get::<Unknown<'_>>(0).ok()?;
-    let ty = arg0.get_type().ok()?;
+    let env: &Env = ctx.env;
+    let arg0 = finish_napi_call(env, ctx.get::<Unknown<'_>>(0)).ok()?;
+    let ty = finish_napi_call(env, arg0.get_type()).ok()?;
     if matches!(ty, ValueType::Undefined | ValueType::Null) {
         return None;
     }
     if ty == ValueType::Object
-        && let Ok(obj) = arg0.coerce_to_object()
+        && let Ok(obj) = finish_napi_call(env, arg0.coerce_to_object())
     {
-        let code = obj.get::<i32>("code").ok().flatten();
-        let message = obj.get::<String>("message").ok().flatten();
+        let code = finish_napi_call(env, obj.get::<i32>("code")).ok().flatten();
+        let message = finish_napi_call(env, obj.get::<String>("message"))
+            .ok()
+            .flatten();
         match (code, message) {
             (Some(c), Some(m)) => return Some(format!("code={c} {m}")),
             (Some(c), None) => return Some(format!("code={c}")),
@@ -1188,9 +1462,9 @@ fn extract_callback_error(ctx: &FunctionCallContext<'_>) -> Option<String> {
             (None, None) => {}
         }
     }
-    arg0.coerce_to_string()
+    finish_napi_call(env, arg0.coerce_to_string())
         .ok()
-        .and_then(|s| s.into_utf8().ok())
+        .and_then(|s| finish_napi_call(env, s.into_utf8()).ok())
         .and_then(|u| u.as_str().ok().map(str::to_owned))
         .or_else(|| Some(format!("{ty:?}")))
 }
@@ -1199,11 +1473,12 @@ fn read_optional_f64(ctx: &FunctionCallContext<'_>, idx: usize) -> Option<f64> {
     if ctx.length() <= idx {
         return None;
     }
-    let raw = ctx.get::<Unknown<'_>>(idx).ok()?;
-    if raw.get_type().ok()? != ValueType::Number {
+    let env: &Env = ctx.env;
+    let raw = finish_napi_call(env, ctx.get::<Unknown<'_>>(idx)).ok()?;
+    if finish_napi_call(env, raw.get_type()).ok()? != ValueType::Number {
         return None;
     }
-    ctx.get::<f64>(idx).ok()
+    finish_napi_call(env, ctx.get::<f64>(idx)).ok()
 }
 
 const fn loop_mode_to_ohos(mode: RemoteLoopMode) -> i32 {

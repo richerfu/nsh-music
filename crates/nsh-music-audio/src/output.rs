@@ -612,24 +612,383 @@ mod cpal_impl {
 #[cfg(not(any(target_arch = "wasm32", target_env = "ohos")))]
 pub use cpal_impl::CpalOutput;
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OhosPcmFormat {
+    F32Le,
+    S16Le,
+}
+
+/// Standard sampling rates accepted by HarmonyOS `OH_AudioStreamBuilder_SetSamplingRate`.
+#[allow(dead_code)]
+const OHOS_STANDARD_SAMPLE_RATES: &[u32] = &[
+    8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000, 88_200, 96_000,
+    176_400, 192_000,
+];
+
+/// Builds an ordered list of `(sample_rate, channels, format)` candidates for
+/// `OH_AudioRenderer` creation, normalizing exotic/multi-channel local files and
+/// falling back cleanly to 48 kHz stereo and `S16Le` if hardware rejects `F32Le`
+/// or hi-res rates (leaving resampling/downmixing to `EngineActor::convert_pcm`).
+#[allow(dead_code)]
+fn ohos_candidate_configs(spec: OutputConfig) -> Vec<(u32, u16, OhosPcmFormat)> {
+    let req_rate = if OHOS_STANDARD_SAMPLE_RATES.contains(&spec.sample_rate) {
+        spec.sample_rate
+    } else {
+        48_000
+    };
+    let req_ch = spec.channels.clamp(1, 2);
+
+    let mut out = Vec::with_capacity(4);
+    for fmt in [OhosPcmFormat::F32Le, OhosPcmFormat::S16Le] {
+        let primary = (req_rate, req_ch, fmt);
+        if !out.contains(&primary) {
+            out.push(primary);
+        }
+        let fallback = (48_000, 2, fmt);
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
 #[cfg(target_env = "ohos")]
 mod ohos_impl {
+    use std::ffi::c_void;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use ohos_audio_binding::{
-        AudioDataCallbackResult, AudioRenderer, AudioStreamBuilder, DeviceChangeReason,
-        EncodingType, InterruptForceType, InterruptHint, InterruptMode, LatencyMode, SampleFormat,
-        StreamState, StreamUsage,
-    };
+    use ohos_audio_binding::sys;
 
-    use super::{AudioOutput, AudioOutputEvent, OutputConfig, OutputEventCallback, RenderCallback};
+    use super::{
+        AudioOutput, AudioOutputEvent, OhosPcmFormat, OutputConfig, OutputEventCallback,
+        RenderCallback, ohos_candidate_configs,
+    };
     use crate::{AudioError, AudioResult};
 
-    /// HarmonyOS / OpenHarmony Tier-1 audio output wrapping `ohos-audio-binding`
-    /// (`OH_AudioRenderer`).
+    fn check_ohos(op: &str, code: sys::OH_AudioStream_Result) -> AudioResult<()> {
+        if code == sys::OH_AudioStream_Result_AUDIOSTREAM_SUCCESS {
+            Ok(())
+        } else {
+            Err(AudioError::Output(format!(
+                "OHAudio {op} failed (code={code})"
+            )))
+        }
+    }
+
+    struct WriteDataState {
+        fmt: OhosPcmFormat,
+        render_slot: Arc<Mutex<Option<RenderCallback>>>,
+        local_render: Option<RenderCallback>,
+        scratch: Vec<f32>,
+    }
+
+    /// Single unified `userData` context shared across all OHAudio renderer
+    /// callbacks.
+    ///
+    /// HarmonyOS `libohaudio.so` stores a single shared `userData` slot on
+    /// `OH_AudioStreamBuilder` for `SetRendererWriteDataCallback`,
+    /// `SetRendererInterruptCallback`, and `SetRendererErrorCallback` (each
+    /// overwrites the same field). Passing separate per-callback pointers (as
+    /// `ohos-audio-binding 0.1.1` does) causes type-confusion UB/crashes on the
+    /// first write callback. Sharing one `SharedCallbackContext` pointer across
+    /// all callbacks keeps every trampoline sound regardless of OS layout.
+    struct SharedCallbackContext {
+        write: Mutex<WriteDataState>,
+        event_cb: Arc<Mutex<Option<OutputEventCallback>>>,
+        running: Arc<AtomicBool>,
+    }
+
+    unsafe extern "C" fn on_write_data(
+        _renderer: *mut sys::OH_AudioRenderer,
+        user_data: *mut c_void,
+        audio_data: *mut c_void,
+        audio_data_size: i32,
+    ) -> sys::OH_AudioData_Callback_Result {
+        if user_data.is_null() || audio_data.is_null() || audio_data_size <= 0 {
+            return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+        }
+        let ctx = unsafe { &*user_data.cast::<SharedCallbackContext>() };
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(audio_data.cast::<u8>(), audio_data_size as usize)
+        };
+        match catch_unwind(AssertUnwindSafe(|| {
+            let Ok(mut state) = ctx.write.lock() else {
+                return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+            };
+            if state.local_render.is_none() {
+                let taken = state.render_slot.lock().ok().and_then(|mut g| g.take());
+                match taken {
+                    Some(r) => state.local_render = Some(r),
+                    None => {
+                        return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+                    }
+                }
+            }
+            let fmt = state.fmt;
+            let WriteDataState {
+                local_render,
+                scratch,
+                ..
+            } = &mut *state;
+            let Some(render) = local_render.as_mut() else {
+                return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+            };
+            match fmt {
+                OhosPcmFormat::F32Le => {
+                    let sample_count = bytes.len() / 4;
+                    if sample_count == 0 {
+                        return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+                    }
+                    scratch.resize(sample_count, 0.0);
+                    scratch.fill(0.0);
+                    render(scratch);
+                    for (dst, &sample) in
+                        bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
+                    {
+                        *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
+                    }
+                }
+                OhosPcmFormat::S16Le => {
+                    let sample_count = bytes.len() / 2;
+                    if sample_count == 0 {
+                        return sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID;
+                    }
+                    scratch.resize(sample_count, 0.0);
+                    scratch.fill(0.0);
+                    render(scratch);
+                    for (dst, &sample) in
+                        bytes.as_chunks_mut::<2>().0.iter_mut().zip(scratch.iter())
+                    {
+                        let s = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        *dst = s.to_le_bytes();
+                    }
+                }
+            }
+            sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_VALID
+        })) {
+            Ok(res) => res,
+            Err(_) => sys::OH_AudioData_Callback_Result_AUDIO_DATA_CALLBACK_RESULT_INVALID,
+        }
+    }
+
+    unsafe extern "C" fn on_device_change(
+        _renderer: *mut sys::OH_AudioRenderer,
+        user_data: *mut c_void,
+        reason: sys::OH_AudioStream_DeviceChangeReason,
+    ) {
+        if user_data.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*user_data.cast::<SharedCallbackContext>() };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if reason == sys::OH_AudioStream_DeviceChangeReason_REASON_OLD_DEVICE_UNAVAILABLE {
+                log::info!("OHAudio output device unavailable -> DeviceDisconnected");
+                if let Some(cb) = ctx.event_cb.lock().ok().and_then(|g| g.clone()) {
+                    cb(AudioOutputEvent::DeviceDisconnected);
+                }
+            } else {
+                log::debug!("OHAudio output device changed: reason={reason}");
+            }
+        }));
+    }
+
+    unsafe extern "C" fn on_interrupt(
+        _renderer: *mut sys::OH_AudioRenderer,
+        user_data: *mut c_void,
+        force_type: sys::OH_AudioInterrupt_ForceType,
+        hint: sys::OH_AudioInterrupt_Hint,
+    ) {
+        if user_data.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*user_data.cast::<SharedCallbackContext>() };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let is_force =
+                force_type == sys::OH_AudioInterrupt_ForceType_AUDIOSTREAM_INTERRUPT_FORCE;
+            let event = match hint {
+                sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_PAUSE
+                | sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_MUTE => {
+                    if is_force {
+                        ctx.running.store(false, Ordering::Release);
+                    }
+                    log::info!(
+                        "OHAudio interrupt (force={force_type}, hint={hint}) -> SystemPause"
+                    );
+                    Some(AudioOutputEvent::SystemPause)
+                }
+                sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_STOP => {
+                    if is_force {
+                        ctx.running.store(false, Ordering::Release);
+                    }
+                    log::info!("OHAudio interrupt (force={force_type}, hint={hint}) -> SystemStop");
+                    Some(AudioOutputEvent::SystemStop)
+                }
+                sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_RESUME
+                | sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_UNMUTE => {
+                    log::info!(
+                        "OHAudio interrupt (force={force_type}, hint={hint}) -> SystemResume"
+                    );
+                    Some(AudioOutputEvent::SystemResume)
+                }
+                sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_DUCK => {
+                    log::info!("OHAudio interrupt (force={force_type}) -> Duck");
+                    Some(AudioOutputEvent::Duck)
+                }
+                sys::OH_AudioInterrupt_Hint_AUDIOSTREAM_INTERRUPT_HINT_UNDUCK => {
+                    log::info!("OHAudio interrupt (force={force_type}, hint={hint}) -> Unduck");
+                    Some(AudioOutputEvent::Unduck)
+                }
+                _ => {
+                    log::debug!("OHAudio interrupt (force={force_type}, hint={hint})");
+                    None
+                }
+            };
+            if let Some(ev) = event
+                && let Some(cb) = ctx.event_cb.lock().ok().and_then(|g| g.clone())
+            {
+                cb(ev);
+            }
+        }));
+    }
+
+    unsafe extern "C" fn on_error(
+        _renderer: *mut sys::OH_AudioRenderer,
+        user_data: *mut c_void,
+        error: sys::OH_AudioStream_Result,
+    ) {
+        if user_data.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*user_data.cast::<SharedCallbackContext>() };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            log::warn!("OHAudio renderer error (code={error}) -> SystemStop");
+            ctx.running.store(false, Ordering::Release);
+            if let Some(cb) = ctx.event_cb.lock().ok().and_then(|g| g.clone()) {
+                cb(AudioOutputEvent::SystemStop);
+            }
+        }));
+    }
+
+    struct BuilderGuard {
+        raw: NonNull<sys::OH_AudioStreamBuilder>,
+        ctx: Option<*mut SharedCallbackContext>,
+    }
+
+    impl Drop for BuilderGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { sys::OH_AudioStreamBuilder_Destroy(self.raw.as_ptr()) };
+            if let Some(ctx) = self.ctx.take() {
+                unsafe {
+                    drop(Box::from_raw(ctx));
+                }
+            }
+        }
+    }
+
+    struct OhosRenderer {
+        raw: Option<NonNull<sys::OH_AudioRenderer>>,
+        ctx: Option<*mut SharedCallbackContext>,
+    }
+
+    // SAFETY: `OH_AudioRenderer` is controlled exclusively via `&mut self`, and
+    // `SharedCallbackContext` is `Send + Sync`.
+    unsafe impl Send for OhosRenderer {}
+
+    impl OhosRenderer {
+        fn raw_ptr(&self) -> AudioResult<*mut sys::OH_AudioRenderer> {
+            self.raw
+                .map(NonNull::as_ptr)
+                .ok_or_else(|| AudioError::Output("OHAudio renderer is closed".into()))
+        }
+
+        fn start(&mut self) -> AudioResult<()> {
+            check_ohos("start", unsafe {
+                sys::OH_AudioRenderer_Start(self.raw_ptr()?)
+            })
+        }
+
+        fn pause(&mut self) -> AudioResult<()> {
+            check_ohos("pause", unsafe {
+                sys::OH_AudioRenderer_Pause(self.raw_ptr()?)
+            })
+        }
+
+        fn stop(&mut self) -> AudioResult<()> {
+            check_ohos("stop", unsafe {
+                sys::OH_AudioRenderer_Stop(self.raw_ptr()?)
+            })
+        }
+
+        fn flush(&mut self) -> AudioResult<()> {
+            check_ohos("flush", unsafe {
+                sys::OH_AudioRenderer_Flush(self.raw_ptr()?)
+            })
+        }
+
+        fn state(&mut self) -> AudioResult<sys::OH_AudioStream_State> {
+            let mut state: sys::OH_AudioStream_State =
+                sys::OH_AudioStream_State_AUDIOSTREAM_STATE_INVALID;
+            check_ohos("get_current_state", unsafe {
+                sys::OH_AudioRenderer_GetCurrentState(self.raw_ptr()?, &mut state)
+            })?;
+            Ok(state)
+        }
+
+        fn sampling_rate(&mut self) -> AudioResult<i32> {
+            let mut rate = 0;
+            check_ohos("get_sampling_rate", unsafe {
+                sys::OH_AudioRenderer_GetSamplingRate(self.raw_ptr()?, &mut rate)
+            })?;
+            Ok(rate)
+        }
+
+        fn channel_count(&mut self) -> AudioResult<i32> {
+            let mut count = 0;
+            check_ohos("get_channel_count", unsafe {
+                sys::OH_AudioRenderer_GetChannelCount(self.raw_ptr()?, &mut count)
+            })?;
+            Ok(count)
+        }
+
+        fn close(mut self) -> AudioResult<()> {
+            self.release_inner()
+        }
+
+        fn release_inner(&mut self) -> AudioResult<()> {
+            let Some(raw) = self.raw.take() else {
+                return Ok(());
+            };
+            let res = check_ohos("release", unsafe {
+                sys::OH_AudioRenderer_Release(raw.as_ptr())
+            });
+            if res.is_ok() {
+                if let Some(ctx) = self.ctx.take() {
+                    unsafe {
+                        drop(Box::from_raw(ctx));
+                    }
+                }
+            } else {
+                // Native release failed; leak context rather than risking UAF.
+                let _ = self.ctx.take();
+            }
+            res
+        }
+    }
+
+    impl Drop for OhosRenderer {
+        fn drop(&mut self) {
+            let _ = self.release_inner();
+        }
+    }
+
+    /// HarmonyOS / OpenHarmony Tier-1 audio output wrapping native OHAudio
+    /// (`OH_AudioRenderer`) with a single shared `userData` callback context.
     pub struct OhosAudioOutput {
-        renderer: Option<AudioRenderer>,
+        renderer: Option<OhosRenderer>,
         running: Arc<AtomicBool>,
         event_cb: Arc<Mutex<Option<OutputEventCallback>>>,
     }
@@ -648,185 +1007,234 @@ mod ohos_impl {
                 event_cb: Arc::new(Mutex::new(None)),
             }
         }
+
+        fn try_start_candidate(
+            &self,
+            rate: u32,
+            channels: u16,
+            fmt: OhosPcmFormat,
+            render_slot: &Arc<Mutex<Option<RenderCallback>>>,
+        ) -> AudioResult<(OhosRenderer, OutputConfig)> {
+            let mut raw_builder: *mut sys::OH_AudioStreamBuilder = ptr::null_mut();
+            check_ohos("builder_create", unsafe {
+                sys::OH_AudioStreamBuilder_Create(
+                    &mut raw_builder,
+                    sys::OH_AudioStream_Type_AUDIOSTREAM_TYPE_RENDERER,
+                )
+            })?;
+            let raw_builder = NonNull::new(raw_builder).ok_or_else(|| {
+                AudioError::Output("OH_AudioStreamBuilder_Create returned null".into())
+            })?;
+            let mut builder = BuilderGuard {
+                raw: raw_builder,
+                ctx: None,
+            };
+
+            let b = builder.raw.as_ptr();
+            check_ohos("set_sampling_rate", unsafe {
+                sys::OH_AudioStreamBuilder_SetSamplingRate(b, rate as i32)
+            })?;
+            check_ohos("set_channel_count", unsafe {
+                sys::OH_AudioStreamBuilder_SetChannelCount(b, channels as i32)
+            })?;
+            let native_fmt = match fmt {
+                OhosPcmFormat::F32Le => sys::OH_AudioStream_SampleFormat_AUDIOSTREAM_SAMPLE_F32LE,
+                OhosPcmFormat::S16Le => sys::OH_AudioStream_SampleFormat_AUDIOSTREAM_SAMPLE_S16LE,
+            };
+            check_ohos("set_sample_format", unsafe {
+                sys::OH_AudioStreamBuilder_SetSampleFormat(b, native_fmt)
+            })?;
+            check_ohos("set_encoding_type", unsafe {
+                sys::OH_AudioStreamBuilder_SetEncodingType(
+                    b,
+                    sys::OH_AudioStream_EncodingType_AUDIOSTREAM_ENCODING_TYPE_RAW,
+                )
+            })?;
+            check_ohos("set_renderer_info", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererInfo(
+                    b,
+                    sys::OH_AudioStream_Usage_AUDIOSTREAM_USAGE_MUSIC,
+                )
+            })?;
+            check_ohos("set_latency_mode", unsafe {
+                sys::OH_AudioStreamBuilder_SetLatencyMode(
+                    b,
+                    sys::OH_AudioStream_LatencyMode_AUDIOSTREAM_LATENCY_MODE_NORMAL,
+                )
+            })?;
+
+            if let Err(err) = check_ohos("set_interrupt_mode", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererInterruptMode(
+                    b,
+                    sys::OH_AudioInterrupt_Mode_AUDIOSTREAM_INTERRUPT_MODE_SHARE,
+                )
+            }) {
+                log::warn!("OHAudio interrupt_mode(Share) failed: {err}");
+            }
+
+            let ctx_ptr = Box::into_raw(Box::new(SharedCallbackContext {
+                write: Mutex::new(WriteDataState {
+                    fmt,
+                    render_slot: Arc::clone(render_slot),
+                    local_render: None,
+                    scratch: Vec::with_capacity(4096),
+                }),
+                event_cb: Arc::clone(&self.event_cb),
+                running: Arc::clone(&self.running),
+            }));
+            builder.ctx = Some(ctx_ptr);
+            let user_data = ctx_ptr.cast::<c_void>();
+
+            check_ohos("set_write_data_callback", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererWriteDataCallback(
+                    b,
+                    Some(on_write_data),
+                    user_data,
+                )
+            })?;
+
+            if let Err(err) = check_ohos("set_device_change_callback", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererOutputDeviceChangeCallback(
+                    b,
+                    Some(on_device_change),
+                    user_data,
+                )
+            }) {
+                log::warn!("OHAudio output_device_change_callback setup failed: {err}");
+            }
+
+            if let Err(err) = check_ohos("set_interrupt_callback", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererInterruptCallback(
+                    b,
+                    Some(on_interrupt),
+                    user_data,
+                )
+            }) {
+                log::warn!("OHAudio interrupt_callback setup failed: {err}");
+            }
+
+            if let Err(err) = check_ohos("set_error_callback", unsafe {
+                sys::OH_AudioStreamBuilder_SetRendererErrorCallback(b, Some(on_error), user_data)
+            }) {
+                log::warn!("OHAudio error_callback setup failed: {err}");
+            }
+
+            let mut raw_renderer: *mut sys::OH_AudioRenderer = ptr::null_mut();
+            check_ohos("generate_renderer", unsafe {
+                sys::OH_AudioStreamBuilder_GenerateRenderer(b, &mut raw_renderer)
+            })?;
+            let raw_renderer = NonNull::new(raw_renderer).ok_or_else(|| {
+                AudioError::Output("OH_AudioStreamBuilder_GenerateRenderer returned null".into())
+            })?;
+
+            // Transfer callback context ownership to the live renderer before
+            // dropping the builder.
+            let transferred_ctx = builder.ctx.take();
+            drop(builder);
+
+            let mut renderer = OhosRenderer {
+                raw: Some(raw_renderer),
+                ctx: transferred_ctx,
+            };
+
+            let actual_rate = renderer
+                .sampling_rate()
+                .ok()
+                .filter(|&r| r > 0)
+                .map(|r| r as u32)
+                .unwrap_or(rate);
+            let actual_channels = renderer
+                .channel_count()
+                .ok()
+                .filter(|&c| c > 0)
+                .map(|c| c as u16)
+                .unwrap_or(channels);
+            renderer.start()?;
+
+            log::info!(
+                "OHAudio renderer started: requested={}Hz/{}ch/{:?}, actual={}Hz/{}ch",
+                rate,
+                channels,
+                fmt,
+                actual_rate,
+                actual_channels
+            );
+
+            Ok((
+                renderer,
+                OutputConfig {
+                    sample_rate: actual_rate,
+                    channels: actual_channels,
+                },
+            ))
+        }
     }
 
     impl AudioOutput for OhosAudioOutput {
         fn start(
             &mut self,
             spec: OutputConfig,
-            mut render: RenderCallback,
+            render: RenderCallback,
         ) -> AudioResult<OutputConfig> {
             self.stop()?;
 
-            let mut builder = AudioStreamBuilder::new_renderer()
-                .map_err(|e| AudioError::Output(format!("OHAudio builder create failed: {e}")))?;
-            builder
-                .sampling_rate(spec.sample_rate as i32)
-                .map_err(|e| AudioError::Output(format!("OHAudio sampling_rate failed: {e}")))?;
-            builder
-                .channel_count(spec.channels as i32)
-                .map_err(|e| AudioError::Output(format!("OHAudio channel_count failed: {e}")))?;
-            builder
-                .sample_format(SampleFormat::F32Le)
-                .map_err(|e| AudioError::Output(format!("OHAudio sample_format failed: {e}")))?;
-            builder
-                .encoding_type(EncodingType::Raw)
-                .map_err(|e| AudioError::Output(format!("OHAudio encoding_type failed: {e}")))?;
-            builder
-                .usage(StreamUsage::Music)
-                .map_err(|e| AudioError::Output(format!("OHAudio usage failed: {e}")))?;
-            builder
-                .latency_mode(LatencyMode::Normal)
-                .map_err(|e| AudioError::Output(format!("OHAudio latency_mode failed: {e}")))?;
+            let render_slot = Arc::new(Mutex::new(Some(render)));
+            let candidates = ohos_candidate_configs(spec);
+            let mut last_err = None;
 
-            if let Err(err) = builder.interrupt_mode(InterruptMode::Share) {
-                log::warn!("OHAudio interrupt_mode(Share) failed: {err}");
-            }
-
-            let mut scratch = Vec::<f32>::with_capacity(4096);
-            builder
-                .write_data_callback(move |bytes: &mut [u8]| {
-                    let sample_count = bytes.len() / 4;
-                    if sample_count == 0 {
-                        return AudioDataCallbackResult::Invalid;
+            for (rate, channels, fmt) in candidates {
+                match self.try_start_candidate(rate, channels, fmt, &render_slot) {
+                    Ok((renderer, negotiated)) => {
+                        self.renderer = Some(renderer);
+                        self.running.store(true, Ordering::Release);
+                        return Ok(negotiated);
                     }
-                    scratch.resize(sample_count, 0.0);
-                    scratch.fill(0.0);
-                    render(&mut scratch);
-                    for (dst, &sample) in
-                        bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
-                    {
-                        *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
-                    }
-                    AudioDataCallbackResult::Valid
-                })
-                .map_err(|e| AudioError::Output(format!("OHAudio callback setup failed: {e}")))?;
-
-            let device_cb = Arc::clone(&self.event_cb);
-            if let Err(err) = builder.output_device_change_callback(move |reason| match reason {
-                DeviceChangeReason::OldDeviceUnavailable => {
-                    log::info!("OHAudio output device unavailable -> DeviceDisconnected");
-                    if let Some(cb) = device_cb.lock().ok().and_then(|g| g.clone()) {
-                        cb(AudioOutputEvent::DeviceDisconnected);
+                    Err(err) => {
+                        log::warn!(
+                            "OHAudio candidate ({rate}Hz, {channels}ch, {fmt:?}) failed: {err}"
+                        );
+                        last_err = Some(err);
+                        // If the render callback was already moved into a started stream,
+                        // do not retry with an empty slot.
+                        if render_slot.lock().ok().is_none_or(|g| g.is_none()) {
+                            break;
+                        }
                     }
                 }
-                other => {
-                    log::debug!("OHAudio output device changed: {other:?}");
-                }
-            }) {
-                log::warn!("OHAudio output_device_change_callback setup failed: {err}");
             }
 
-            let interrupt_cb = Arc::clone(&self.event_cb);
-            let interrupt_running = Arc::clone(&self.running);
-            if let Err(err) =
-                builder.interrupt_callback(move |force: InterruptForceType, hint: InterruptHint| {
-                    let event = match hint {
-                        InterruptHint::Pause | InterruptHint::Mute => {
-                            if force == InterruptForceType::Force {
-                                interrupt_running.store(false, Ordering::Release);
-                            }
-                            log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemPause");
-                            Some(AudioOutputEvent::SystemPause)
-                        }
-                        InterruptHint::Stop => {
-                            if force == InterruptForceType::Force {
-                                interrupt_running.store(false, Ordering::Release);
-                            }
-                            log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemStop");
-                            Some(AudioOutputEvent::SystemStop)
-                        }
-                        InterruptHint::Resume | InterruptHint::Unmute => {
-                            log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemResume");
-                            Some(AudioOutputEvent::SystemResume)
-                        }
-                        InterruptHint::Duck => {
-                            log::info!("OHAudio interrupt ({force:?}) -> Duck");
-                            Some(AudioOutputEvent::Duck)
-                        }
-                        InterruptHint::Unduck => {
-                            log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> Unduck");
-                            Some(AudioOutputEvent::Unduck)
-                        }
-                        InterruptHint::None => {
-                            log::debug!("OHAudio interrupt ({force:?}, None)");
-                            None
-                        }
-                    };
-                    if let Some(ev) = event
-                        && let Some(cb) = interrupt_cb.lock().ok().and_then(|g| g.clone())
-                    {
-                        cb(ev);
-                    }
-                })
-            {
-                log::warn!("OHAudio interrupt_callback setup failed: {err}");
-            }
-
-            let error_cb = Arc::clone(&self.event_cb);
-            let error_running = Arc::clone(&self.running);
-            if let Err(err) = builder.error_callback(move |err| {
-                log::warn!("OHAudio renderer error ({err}) -> SystemStop");
-                error_running.store(false, Ordering::Release);
-                if let Some(cb) = error_cb.lock().ok().and_then(|g| g.clone()) {
-                    cb(AudioOutputEvent::SystemStop);
-                }
-            }) {
-                log::warn!("OHAudio error_callback setup failed: {err}");
-            }
-
-            let mut renderer = builder
-                .build()
-                .map_err(|e| AudioError::Output(format!("OHAudio build failed: {e}")))?;
-            let actual_rate = renderer
-                .sampling_rate()
-                .map(|r| r as u32)
-                .unwrap_or(spec.sample_rate);
-            let actual_channels = renderer
-                .channel_count()
-                .map(|c| c as u16)
-                .unwrap_or(spec.channels);
-            renderer
-                .start()
-                .map_err(|e| AudioError::Output(format!("OHAudio start failed: {e}")))?;
-
-            self.renderer = Some(renderer);
-            self.running.store(true, Ordering::Release);
-            Ok(OutputConfig {
-                sample_rate: actual_rate,
-                channels: actual_channels,
-            })
+            Err(last_err.unwrap_or_else(|| {
+                AudioError::Output("OHAudio failed to initialize audio stream".into())
+            }))
         }
 
         fn pause(&mut self) -> AudioResult<()> {
             self.running.store(false, Ordering::Release);
             if let Some(ref mut renderer) = self.renderer {
                 match renderer.state() {
-                    Ok(StreamState::Running) => {
+                    Ok(sys::OH_AudioStream_State_AUDIOSTREAM_STATE_RUNNING) => {
                         if let Err(err) = renderer.pause() {
                             // The OS may have already force-paused or force-stopped the stream
                             // concurrently; check state before treating ILLEGAL_STATE as an error.
                             let already_inactive = matches!(
                                 renderer.state(),
-                                Ok(StreamState::Paused
-                                    | StreamState::Stopped
-                                    | StreamState::Prepared
-                                    | StreamState::Released)
+                                Ok(sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PAUSED
+                                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_STOPPED
+                                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PREPARED
+                                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_RELEASED)
                             );
                             if !already_inactive {
-                                return Err(AudioError::Output(format!(
-                                    "OHAudio pause failed: {err}"
-                                )));
+                                return Err(err);
                             }
                         }
                     }
                     Ok(
-                        StreamState::Paused
-                        | StreamState::Stopped
-                        | StreamState::Prepared
-                        | StreamState::New,
+                        sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PAUSED
+                        | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_STOPPED
+                        | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PREPARED
+                        | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_NEW,
                     ) => {}
-                    Ok(StreamState::Released | StreamState::Invalid) | Err(_) => {
+                    Ok(_) | Err(_) => {
                         self.renderer = None;
                     }
                 }
@@ -842,14 +1250,16 @@ mod ohos_impl {
                 ));
             };
             match renderer.state() {
-                Ok(StreamState::Running) => {
+                Ok(sys::OH_AudioStream_State_AUDIOSTREAM_STATE_RUNNING) => {
                     self.running.store(true, Ordering::Release);
                     Ok(())
                 }
-                Ok(StreamState::Prepared | StreamState::Paused | StreamState::Stopped) => {
-                    renderer
-                        .start()
-                        .map_err(|e| AudioError::Output(format!("OHAudio resume failed: {e}")))?;
+                Ok(
+                    sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PREPARED
+                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PAUSED
+                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_STOPPED,
+                ) => {
+                    renderer.start()?;
                     self.running.store(true, Ordering::Release);
                     Ok(())
                 }
@@ -896,22 +1306,26 @@ mod ohos_impl {
                 return Some(AudioOutputEvent::SystemStop);
             };
             match renderer.state() {
-                Ok(StreamState::Running) => None,
-                Ok(StreamState::Paused) => {
+                Ok(sys::OH_AudioStream_State_AUDIOSTREAM_STATE_RUNNING) => None,
+                Ok(sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PAUSED) => {
                     self.running.store(false, Ordering::Release);
                     log::info!(
                         "OHAudio external pause detected via OH_AudioRenderer_GetCurrentState -> SystemPause"
                     );
                     Some(AudioOutputEvent::SystemPause)
                 }
-                Ok(StreamState::Stopped | StreamState::Prepared | StreamState::New) => {
+                Ok(
+                    sys::OH_AudioStream_State_AUDIOSTREAM_STATE_STOPPED
+                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_PREPARED
+                    | sys::OH_AudioStream_State_AUDIOSTREAM_STATE_NEW,
+                ) => {
                     self.running.store(false, Ordering::Release);
                     log::info!(
                         "OHAudio external stop detected via OH_AudioRenderer_GetCurrentState -> SystemStop"
                     );
                     Some(AudioOutputEvent::SystemStop)
                 }
-                Ok(StreamState::Released | StreamState::Invalid) | Err(_) => {
+                Ok(_) | Err(_) => {
                     self.renderer = None;
                     self.running.store(false, Ordering::Release);
                     log::warn!("OHAudio renderer invalidated externally -> SystemStop");
@@ -953,5 +1367,63 @@ pub fn default_audio_output() -> Box<dyn AudioOutput> {
     #[cfg(target_arch = "wasm32")]
     {
         Box::new(NullOutput::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ohos_candidate_configs_prioritize_native_then_fallback_to_48k_and_s16() {
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+            vec![
+                (44_100, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (44_100, 2, OhosPcmFormat::S16Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        // 48 kHz stereo deduplicates primary and fallback for each format.
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            vec![
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        // Exotic sample rates and surround channel counts normalize cleanly.
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 37_800,
+                channels: 6,
+            }),
+            vec![
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 0,
+                channels: 0,
+            }),
+            vec![
+                (48_000, 1, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 1, OhosPcmFormat::S16Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
     }
 }
