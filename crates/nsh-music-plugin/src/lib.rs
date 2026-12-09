@@ -44,7 +44,8 @@ pub use crate::host::{
 };
 pub use crate::installer::{
     GitHubRepoSpec, InstallSource, InstalledPluginMeta, InstallerError, ORIGIN_FILE,
-    PendingPluginInstall, PluginInstaller, PluginOrigin, read_plugin_origin,
+    PendingPluginInstall, PluginInstaller, PluginOrigin, PluginRelease, is_newer_version,
+    permissions_expanded, read_plugin_origin,
 };
 pub use crate::manifest::{
     ManifestError, PluginLocales, PluginManifest, PluginPermissions, effective_host_version,
@@ -91,12 +92,47 @@ pub struct PluginSummary {
     pub granted: bool,
     pub dir: PathBuf,
     pub source: InstallSource,
+    #[serde(default)]
+    pub origin: Option<PluginOrigin>,
+    #[serde(default)]
+    pub permissions: PluginPermissions,
     pub compat: SourceCompat,
     pub report: CompatReport,
     pub settings: Vec<SettingDef>,
     pub load_error: Option<String>,
     #[serde(default)]
     pub runtime_error: Option<String>,
+}
+
+impl PluginSummary {
+    /// Returns the installed upstream version tracked by `.origin.json` (release tag or commit SHA),
+    /// falling back to `InstallSource::GitHubRepo.git_ref` or `self.version`.
+    pub fn installed_origin_version(&self) -> &str {
+        if let Some(ref origin) = self.origin
+            && !origin.version.is_empty()
+        {
+            return &origin.version;
+        }
+        if let InstallSource::GitHubRepo { ref git_ref, .. } = self.source
+            && !git_ref.is_empty()
+        {
+            return git_ref;
+        }
+        &self.version
+    }
+
+    /// Returns the GitHub `"owner/repo"` slug if this plugin tracks a GitHub origin.
+    pub fn github_origin_repo(&self) -> Option<String> {
+        if let Some(ref origin) = self.origin
+            && !origin.repo.is_empty()
+        {
+            return Some(origin.repo.clone());
+        }
+        match &self.source {
+            InstallSource::GitHubRepo { owner, repo, .. } => Some(format!("{owner}/{repo}")),
+            _ => None,
+        }
+    }
 }
 
 /// Manages lifecycle, persistence, installation, and runtime actors for all installed music plugins.
@@ -236,14 +272,73 @@ impl PluginManager {
         Ok(self.installer.stage_from_github(spec)?)
     }
 
+    /// Downloads and stages a previously resolved [`PluginRelease`] without re-querying GitHub API.
+    pub fn stage_from_release(
+        &self,
+        release: &PluginRelease,
+    ) -> Result<PendingPluginInstall, PluginError> {
+        Ok(self.installer.stage_from_release(release)?)
+    }
+
     /// Finalizes a staged installation with explicit program-permission grant state and loads it.
     pub fn confirm_staged(
         &self,
         pending: &PendingPluginInstall,
         granted: bool,
     ) -> Result<Arc<PluginSource>, PluginError> {
-        let meta = self.installer.confirm_staged(pending, granted)?;
+        let was_loaded = self.get(&pending.id).is_some();
+        if was_loaded {
+            self.unload(&pending.id);
+        }
+        let meta = match self.installer.confirm_staged(pending, granted) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if was_loaded {
+                    let _ = self.reload(&pending.id);
+                }
+                return Err(err.into());
+            }
+        };
+        let granted_path = self.data_dir.join(&meta.id).join("granted.json");
+        let _ = crate::installer::atomic_write(
+            &granted_path,
+            if meta.granted { b"true" } else { b"false" },
+        );
         self.load_from_meta(&meta)
+    }
+
+    /// Finalizes a staged install or update, safely shutting down any running runtime prior to
+    /// swapping files on disk, preserving disabled state if the plugin was disabled, and
+    /// hot-reloading the updated plugin if enabled.
+    pub fn apply_staged(
+        &self,
+        pending: &PendingPluginInstall,
+        granted: Option<bool>,
+    ) -> Result<InstalledPluginMeta, PluginError> {
+        let was_loaded = self.get(&pending.id).is_some();
+        if was_loaded {
+            self.unload(&pending.id);
+        }
+        let meta = match self.installer.confirm_staged_with_grant(pending, granted) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if was_loaded {
+                    let _ = self.reload(&pending.id);
+                }
+                return Err(err.into());
+            }
+        };
+        if granted.is_some() {
+            let granted_path = self.data_dir.join(&meta.id).join("granted.json");
+            let _ = crate::installer::atomic_write(
+                &granted_path,
+                if meta.granted { b"true" } else { b"false" },
+            );
+        }
+        if meta.enabled {
+            let _ = self.load_from_meta(&meta)?;
+        }
+        Ok(meta)
     }
 
     /// Discards a staged plugin installation.
@@ -264,6 +359,32 @@ impl PluginManager {
             loaded.restart()?;
         }
         Ok(())
+    }
+
+    /// Lists `(plugin_id, PluginOrigin)` for all installed plugins backed by a GitHub origin.
+    pub fn github_plugin_origins(&self) -> Vec<(String, PluginOrigin)> {
+        let Ok(installed) = self.installer.discover_plugins() else {
+            return Vec::new();
+        };
+        installed
+            .into_iter()
+            .filter_map(|meta| {
+                let origin = crate::installer::origin_for_installed_meta(&meta)?;
+                Some((meta.id, origin))
+            })
+            .collect()
+    }
+
+    /// Fetches the latest upstream [`PluginRelease`] for a GitHub-installed plugin.
+    pub fn latest_release(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<(PluginOrigin, PluginRelease)>, PluginError> {
+        let Some(origin) = self.installer.plugin_github_origin(plugin_id)? else {
+            return Ok(None);
+        };
+        let release = self.installer.latest_github_release(&origin.repo)?;
+        Ok(Some((origin, release)))
     }
 
     /// Checks whether a newer version is available upstream for a GitHub-installed plugin.
@@ -332,6 +453,7 @@ impl PluginManager {
             seen_ids.insert(meta.id.clone());
             let loaded_src = loaded_guard.as_ref().and_then(|m| m.get(&meta.id).cloned());
             let load_error = errors_guard.as_ref().and_then(|m| m.get(&meta.id).cloned());
+            let origin = crate::installer::origin_for_installed_meta(&meta);
 
             if let Some(src) = loaded_src {
                 let manifest = src.manifest();
@@ -349,6 +471,8 @@ impl PluginManager {
                     granted: meta.granted,
                     dir: meta.dir,
                     source: meta.source,
+                    origin,
+                    permissions: manifest.effective_permissions(),
                     compat: src.compatibility_info(),
                     report: src.compat_report().clone(),
                     settings: info.settings,
@@ -363,6 +487,7 @@ impl PluginManager {
                         version: meta.version.clone(),
                         ..PluginManifest::default()
                     });
+                let permissions = manifest.effective_permissions();
                 let locales = PluginLocales::load_from_dir(&meta.dir);
                 let info = manifest.to_source_info(&locales, &locale);
                 let report = analyze_plugin_dir(&meta.dir).unwrap_or_default();
@@ -380,6 +505,8 @@ impl PluginManager {
                     granted: meta.granted,
                     dir: meta.dir,
                     source: meta.source,
+                    origin,
+                    permissions,
                     compat,
                     report,
                     settings: info.settings,
@@ -410,6 +537,8 @@ impl PluginManager {
                     granted: true,
                     dir: PathBuf::new(),
                     source: InstallSource::Discovered,
+                    origin: None,
+                    permissions: manifest.effective_permissions(),
                     compat: src.compatibility_info(),
                     report: src.compat_report().clone(),
                     settings: info.settings,

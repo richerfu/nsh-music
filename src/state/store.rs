@@ -2,7 +2,7 @@
 //! `Signal`s and coordinating `LocalMusicSource`, `PluginManager`,
 //! `AudioEngine`, and `ArtworkLoader`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
@@ -32,8 +32,10 @@ use nsh_music_core::{
     source::{MusicSource, RequestKind, SourceCompat},
 };
 use nsh_music_plugin::{
-    PendingPluginInstall, PluginManager, PluginSummary,
+    InstallerError, ManifestError, PendingPluginInstall, PluginError, PluginManager, PluginRelease,
+    PluginSummary,
     host::{WebSignInRequest, WebSignInResult},
+    is_newer_version, permissions_expanded,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,6 +56,24 @@ const LYRICS_MEM_CACHE_MAX: usize = 128;
 const COMMENTS_MEM_CACHE_MAX: usize = 64;
 const DETAIL_MEM_CACHE_MAX: usize = 32;
 const CATALOG_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(300);
+
+/// Automatic background plugin update check interval (24 hours), matching `mygo-music`.
+pub const PLUGIN_UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Per-plugin manual update check status (mirrors `mygo-music`'s `pluginInstaller.checked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginUpdateCheckState {
+    Checking,
+    UpToDate,
+    Failed,
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 type CachedLyricsValue = (ParsedLyrics, String);
 
@@ -544,6 +564,10 @@ pub struct AppStore {
     pub plugins: Signal<Vec<PluginSummary>>,
     pub plugin_busy: Signal<bool>,
     pub plugin_error: Signal<Option<String>>,
+    pub plugin_updates: Signal<BTreeMap<String, String>>,
+    pub plugin_check_states: Signal<BTreeMap<String, PluginUpdateCheckState>>,
+    pub plugin_updating: Signal<HashSet<String>>,
+    pub plugin_update_errors: Signal<BTreeMap<String, String>>,
     pub signing_in_source: Signal<Option<String>>,
     pub backend_caps: Signal<AudioBackendCapabilities>,
 
@@ -683,6 +707,8 @@ pub struct AppStore {
     pending_session_save: Stored<Arc<Mutex<Option<PlaybackSession>>>>,
     session_saving: Stored<Arc<AtomicBool>>,
     app_update_progress: Stored<Option<Arc<UpdateProgress>>>,
+    plugin_found_releases: Stored<HashMap<String, PluginRelease>>,
+    plugin_auto_check_running: Stored<Arc<AtomicBool>>,
     root_owner: Owner,
 }
 
@@ -989,6 +1015,7 @@ impl AppStore {
             resolve_popup_window_id(requested, settings_window_open, focused_window)
         });
 
+        let initial_plugin_updates = settings.plugin_updates.clone();
         let store = Self {
             route: signal(Route::Home),
             nav_history: signal(vec![Route::Home]),
@@ -1003,6 +1030,10 @@ impl AppStore {
             plugins: signal(Vec::new()),
             plugin_busy: signal(false),
             plugin_error: signal(None),
+            plugin_updates: signal(initial_plugin_updates),
+            plugin_check_states: signal(BTreeMap::new()),
+            plugin_updating: signal(HashSet::new()),
+            plugin_update_errors: signal(BTreeMap::new()),
             signing_in_source: signal(None),
             backend_caps: signal(audio_backend_capabilities()),
 
@@ -1140,6 +1171,8 @@ impl AppStore {
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
             app_update_progress: stored(None),
+            plugin_found_releases: stored(HashMap::new()),
+            plugin_auto_check_running: stored(Arc::new(AtomicBool::new(false))),
             root_owner: Owner::current(),
         };
 
@@ -1173,6 +1206,19 @@ impl AppStore {
                 });
             }
         }
+
+        // Quietly check GitHub-installed plugins for updates on startup (respecting the persisted
+        // 24-hour cooldown) and repeat daily while the app stays open, matching `mygo-music`.
+        store.spawn_app(async move {
+            timer(Duration::from_secs(6)).await;
+            store.maybe_check_plugin_updates_auto();
+        });
+        set_interval(
+            Duration::from_secs(PLUGIN_UPDATE_CHECK_INTERVAL_SECS),
+            move || {
+                store.maybe_check_plugin_updates_auto();
+            },
+        );
 
         // Sync playback snapshots & 16-band spectrum from AudioEngine on a 60ms interval.
         set_interval(Duration::from_millis(60), move || {
@@ -2079,7 +2125,7 @@ impl AppStore {
                     store.open_modal(ActiveModal::ConfirmPluginInstall { pending });
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
+                    let msg = store.format_plugin_error(&err);
                     store.plugin_error.set(Some(msg.clone()));
                     store.toasts.error(msg);
                 }
@@ -2111,7 +2157,7 @@ impl AppStore {
                     store.open_modal(ActiveModal::ConfirmPluginInstall { pending });
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
+                    let msg = store.format_plugin_error(&err);
                     store.plugin_error.set(Some(msg.clone()));
                     store.toasts.error(msg);
                 }
@@ -2154,7 +2200,7 @@ impl AppStore {
                     store.open_modal(ActiveModal::ConfirmPluginInstall { pending });
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
+                    let msg = store.format_plugin_error(&err);
                     store.plugin_error.set(Some(msg.clone()));
                     store.toasts.error(msg);
                 }
@@ -2167,11 +2213,100 @@ impl AppStore {
         });
     }
 
+    /// Formats a plugin installer/runtime error into user-facing localized copy.
+    fn format_plugin_error(&self, err: &PluginError) -> String {
+        match err {
+            PluginError::Manifest(ManifestError::NeedsNewerApp {
+                plugin, required, ..
+            })
+            | PluginError::Installer(InstallerError::Manifest(ManifestError::NeedsNewerApp {
+                plugin,
+                required,
+                ..
+            })) => self
+                .t_fmt(
+                    "plugins.needs_newer_app_fmt",
+                    &[("plugin", plugin), ("version", required)],
+                )
+                .to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Returns the number of currently installed plugins that have a newer upstream version
+    /// recorded in [`Self::plugin_updates`].
+    pub fn available_plugin_update_count(&self) -> usize {
+        self.plugins.with(|list| {
+            self.plugin_updates.with(|updates| {
+                list.iter()
+                    .filter(|p| {
+                        updates
+                            .get(&p.id)
+                            .is_some_and(|v| is_newer_version(v, p.installed_origin_version()))
+                    })
+                    .count()
+            })
+        })
+    }
+
+    /// Returns `true` if at least one installed plugin tracks a GitHub origin.
+    pub fn has_github_plugins(&self) -> bool {
+        self.plugins
+            .with(|list| list.iter().any(|p| p.github_origin_repo().is_some()))
+    }
+
+    /// Clears cached update state for `plugin_id` after installation, update, or removal,
+    /// persisting `settings.plugin_updates` cleanly.
+    fn clear_plugin_update_state(&self, plugin_id: &str) {
+        self.plugin_found_releases.with(|map| {
+            map.remove(plugin_id);
+        });
+        let mut settings_changed = false;
+        batch(|| {
+            self.plugin_updating.update(|set| {
+                set.remove(plugin_id);
+            });
+            self.plugin_check_states.update(|map| {
+                map.remove(plugin_id);
+            });
+            self.plugin_update_errors.update(|map| {
+                map.remove(plugin_id);
+            });
+            self.plugin_updates.update(|map| {
+                map.remove(plugin_id);
+            });
+            self.settings.update(|s| {
+                if s.plugin_updates.remove(plugin_id).is_some() {
+                    settings_changed = true;
+                }
+            });
+        });
+        if settings_changed {
+            self.persist_settings();
+        }
+    }
+
+    /// Completes state cleanup, cache invalidation, hot-reload of active source, and toast
+    /// notification after a plugin is installed or updated.
+    fn finish_plugin_installed(&self, plugin_id: &str, display_name: &str, is_update: bool) {
+        self.clear_plugin_update_state(plugin_id);
+        self.refresh_after_plugin_config_change(plugin_id);
+        let key = if is_update {
+            "plugins.updated_fmt"
+        } else {
+            "plugins.installed_fmt"
+        };
+        self.toasts
+            .success(self.t_fmt(key, &[("name", display_name)]));
+    }
+
     /// Confirms and activates a staged plugin installation with explicit program grant state.
     pub fn confirm_plugin_install(&self, pending: PendingPluginInstall, granted: bool) {
         if self.plugin_busy.get_untracked() {
             return;
         }
+        let is_update = pending.is_update;
+        let fallback_name = pending.name.clone();
         batch(|| {
             self.plugin_busy.set(true);
             self.plugin_error.set(None);
@@ -2179,19 +2314,25 @@ impl AppStore {
         let mgr = self.plugin_mgr.get();
         let store = *self;
         self.spawn_app(async move {
-            let res = blocking(move || mgr.confirm_staged(&pending, granted)).await;
+            let res = blocking(move || mgr.apply_staged(&pending, Some(granted))).await;
             store.plugin_busy.set(false);
             match res {
-                Ok(Ok(src)) => {
-                    let name = src.info().name;
-                    store.refresh_sources();
+                Ok(Ok(meta)) => {
+                    let display_name = store
+                        .plugin_mgr
+                        .with(|m| m.get(&meta.id).map(|s| s.info().name))
+                        .unwrap_or_else(|| {
+                            if fallback_name.is_empty() {
+                                meta.name.clone()
+                            } else {
+                                fallback_name
+                            }
+                        });
                     store.close_modal();
-                    store
-                        .toasts
-                        .success(store.t_fmt("plugins.installed_fmt", &[("name", &name)]));
+                    store.finish_plugin_installed(&meta.id, &display_name, is_update);
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
+                    let msg = store.format_plugin_error(&err);
                     store.plugin_error.set(Some(msg.clone()));
                     store.refresh_sources();
                     store.toasts.error(msg);
@@ -2228,23 +2369,390 @@ impl AppStore {
         }
     }
 
-    pub fn check_plugin_update(&self, plugin_id: &str) {
+    /// Returns `true` when the persisted 24-hour automatic plugin update check cooldown has elapsed.
+    pub fn is_plugin_auto_check_due(&self, now_secs: u64) -> bool {
+        let last = self.settings.with_untracked(|s| s.plugins_checked_at);
+        last == 0 || now_secs.saturating_sub(last) >= PLUGIN_UPDATE_CHECK_INTERVAL_SECS
+    }
+
+    /// Quietly checks all GitHub-installed plugins for updates at most once every 24 hours,
+    /// persisting `plugins_checked_at` and discovered `plugin_updates` (aligned with `mygo-music`'s
+    /// `checkPluginUpdates`).
+    pub fn maybe_check_plugin_updates_auto(&self) {
+        let now = current_unix_secs();
+        if !self.is_plugin_auto_check_due(now) {
+            return;
+        }
+        let origins = self.plugin_mgr.with(|m| m.github_plugin_origins());
+        if origins.is_empty() {
+            return;
+        }
+        let running = self.plugin_auto_check_running.get();
+        if running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        self.settings.update(|s| {
+            s.plugins_checked_at = now;
+        });
+        self.persist_settings();
+
         let mgr = self.plugin_mgr.get();
-        let pid = plugin_id.to_owned();
         let store = *self;
         self.spawn_app(async move {
-            let res = blocking(move || mgr.check_update(&pid)).await;
+            let checked = blocking(move || {
+                let mut found: HashMap<String, PluginRelease> = HashMap::new();
+                for (id, origin) in origins {
+                    match mgr.installer().latest_github_release(&origin.repo) {
+                        Ok(rel) => {
+                            if is_newer_version(&rel.version, &origin.version) {
+                                found.insert(id, rel);
+                            }
+                        }
+                        Err(err) => {
+                            log::debug!(
+                                target: "nsh_music",
+                                "background plugin update check failed for `{id}` ({}): {err}",
+                                origin.repo
+                            );
+                        }
+                    }
+                }
+                found
+            })
+            .await;
+
+            running.store(false, Ordering::Release);
+            let Ok(found) = checked else {
+                return;
+            };
+            store.apply_auto_plugin_update_results(found);
+        });
+    }
+
+    /// Commits results from a background sweep, filtering against currently installed plugin
+    /// versions so updates installed or plugins removed during the sweep are never re-flagged.
+    fn apply_auto_plugin_update_results(&self, found: HashMap<String, PluginRelease>) {
+        let installed_versions: HashMap<String, String> = self.plugins.with_untracked(|list| {
+            list.iter()
+                .map(|p| (p.id.clone(), p.installed_origin_version().to_owned()))
+                .collect()
+        });
+        let mut valid_releases = HashMap::new();
+        let mut updates_map = BTreeMap::new();
+        for (id, rel) in found {
+            if let Some(current_ver) = installed_versions.get(&id)
+                && is_newer_version(&rel.version, current_ver)
+            {
+                updates_map.insert(id.clone(), rel.version.clone());
+                valid_releases.insert(id, rel);
+            }
+        }
+        self.plugin_found_releases.with(|map| {
+            *map = valid_releases;
+        });
+        batch(|| {
+            self.plugin_updates.set(updates_map.clone());
+            self.settings.update(|s| {
+                s.plugin_updates = updates_map;
+            });
+        });
+        self.persist_settings();
+    }
+
+    /// Triggers an immediate manual update check for every GitHub-installed plugin.
+    pub fn check_all_plugin_updates_manual(&self) {
+        let ids: Vec<String> = self.plugins.with_untracked(|list| {
+            list.iter()
+                .filter(|p| p.github_origin_repo().is_some())
+                .map(|p| p.id.clone())
+                .collect()
+        });
+        for id in ids {
+            self.check_plugin_update(&id);
+        }
+    }
+
+    /// Manually checks a single GitHub-installed plugin for updates (ignoring the 24-hour cooldown)
+    /// and updates its inline check status and persisted `plugin_updates` map (aligned with
+    /// `mygo-music`'s `checkPluginUpdate`).
+    pub fn check_plugin_update(&self, plugin_id: &str) {
+        let already_busy = self
+            .plugin_check_states
+            .with_untracked(|m| matches!(m.get(plugin_id), Some(PluginUpdateCheckState::Checking)))
+            || self
+                .plugin_updating
+                .with_untracked(|set| set.contains(plugin_id));
+        if already_busy {
+            return;
+        }
+
+        let Some((repo, installed_ver)) = self.plugins.with_untracked(|list| {
+            list.iter().find(|p| p.id == plugin_id).and_then(|p| {
+                Some((
+                    p.github_origin_repo()?,
+                    p.installed_origin_version().to_owned(),
+                ))
+            })
+        }) else {
+            return;
+        };
+
+        let pid = plugin_id.to_owned();
+        batch(|| {
+            self.plugin_check_states.update(|m| {
+                m.insert(pid.clone(), PluginUpdateCheckState::Checking);
+            });
+            self.plugin_update_errors.update(|m| {
+                m.remove(&pid);
+            });
+        });
+
+        let mgr = self.plugin_mgr.get();
+        let store = *self;
+        let repo_for_log = repo.clone();
+        self.spawn_app(async move {
+            let res = blocking(move || mgr.installer().latest_github_release(&repo)).await;
             match res {
-                Ok(Ok(Some(ver))) => {
-                    store
-                        .toasts
-                        .info(store.t_fmt("plugins.update_available", &[("version", &ver)]));
+                Ok(Ok(rel)) => {
+                    store.apply_manual_plugin_check_result(&pid, &installed_ver, Ok(rel));
                 }
-                Ok(Ok(None)) => {
-                    store.toasts.info(store.t("plugins.up_to_date"));
+                Ok(Err(err)) => {
+                    log::warn!(
+                        target: "nsh_music",
+                        "manual plugin update check failed for `{pid}` ({repo_for_log}): {err}"
+                    );
+                    store.apply_manual_plugin_check_result(&pid, &installed_ver, Err(()));
                 }
-                Ok(Err(err)) => store.toasts.error(err.to_string()),
-                Err(err) => store.toasts.error(err.to_string()),
+                Err(err) => {
+                    log::warn!(
+                        target: "nsh_music",
+                        "manual plugin update check task failed for `{pid}`: {err}"
+                    );
+                    store.apply_manual_plugin_check_result(&pid, &installed_ver, Err(()));
+                }
+            }
+        });
+    }
+
+    fn apply_manual_plugin_check_result(
+        &self,
+        plugin_id: &str,
+        fallback_installed_ver: &str,
+        result: Result<PluginRelease, ()>,
+    ) {
+        let Ok(rel) = result else {
+            self.plugin_check_states.update(|m| {
+                m.insert(plugin_id.to_owned(), PluginUpdateCheckState::Failed);
+            });
+            return;
+        };
+
+        let current_ver = self
+            .plugins
+            .with_untracked(|list| {
+                list.iter()
+                    .find(|p| p.id == plugin_id)
+                    .map(|p| p.installed_origin_version().to_owned())
+            })
+            .unwrap_or_else(|| fallback_installed_ver.to_owned());
+
+        if is_newer_version(&rel.version, &current_ver) {
+            let ver = rel.version.clone();
+            self.plugin_found_releases.with(|map| {
+                map.insert(plugin_id.to_owned(), rel);
+            });
+            batch(|| {
+                self.plugin_check_states.update(|m| {
+                    m.remove(plugin_id);
+                });
+                self.plugin_updates.update(|m| {
+                    m.insert(plugin_id.to_owned(), ver.clone());
+                });
+                self.settings.update(|s| {
+                    s.plugin_updates.insert(plugin_id.to_owned(), ver);
+                });
+            });
+            self.persist_settings();
+        } else {
+            self.plugin_found_releases.with(|map| {
+                map.remove(plugin_id);
+            });
+            let mut settings_changed = false;
+            batch(|| {
+                self.plugin_check_states.update(|m| {
+                    m.insert(plugin_id.to_owned(), PluginUpdateCheckState::UpToDate);
+                });
+                self.plugin_updates.update(|m| {
+                    m.remove(plugin_id);
+                });
+                self.settings.update(|s| {
+                    if s.plugin_updates.remove(plugin_id).is_some() {
+                        settings_changed = true;
+                    }
+                });
+            });
+            if settings_changed {
+                self.persist_settings();
+            }
+        }
+    }
+
+    /// Downloads and installs the latest release for a GitHub-installed plugin, aligned with
+    /// `mygo-music`'s `updatePlugin`:
+    ///
+    /// - Reuses the cached [`PluginRelease`] from the last check when its version matches.
+    /// - Compares incoming declared permissions against installed permissions via
+    ///   [`permissions_expanded`]:
+    ///   - If new permissions are requested -> opens [`ActiveModal::ConfirmPluginInstall`] so the
+    ///     user explicitly reviews and approves them.
+    ///   - If permissions did not expand -> installs atomically in-place, preserves plugin data
+    ///     and existing grant/enabled state, and hot-reloads the runtime without a modal prompt.
+    pub fn update_plugin(&self, plugin_id: &str) {
+        if self.plugin_busy.get_untracked()
+            || self
+                .plugin_updating
+                .with_untracked(|set| set.contains(plugin_id))
+        {
+            return;
+        }
+
+        let Some((repo, had_perms, prev_granted)) = self.plugins.with_untracked(|list| {
+            list.iter()
+                .find(|p| p.id == plugin_id)
+                .and_then(|p| Some((p.github_origin_repo()?, p.permissions.clone(), p.granted)))
+        }) else {
+            return;
+        };
+
+        let wanted_ver = self
+            .plugin_updates
+            .with_untracked(|m| m.get(plugin_id).cloned());
+        let cached_release = self.plugin_found_releases.with(|map| {
+            map.get(plugin_id)
+                .filter(|rel| wanted_ver.as_deref().is_none_or(|v| v == rel.version))
+                .cloned()
+        });
+
+        let pid = plugin_id.to_owned();
+        batch(|| {
+            self.plugin_updating.update(|set| {
+                set.insert(pid.clone());
+            });
+            self.plugin_update_errors.update(|m| {
+                m.remove(&pid);
+            });
+            self.plugin_check_states.update(|m| {
+                m.remove(&pid);
+            });
+        });
+
+        let mgr = self.plugin_mgr.get();
+        let store = *self;
+        self.spawn_app(async move {
+            let staged = blocking(move || -> Result<PendingPluginInstall, PluginError> {
+                let rel = match cached_release {
+                    Some(rel) => rel,
+                    None => mgr.installer().latest_github_release(&repo)?,
+                };
+                mgr.stage_from_release(&rel)
+            })
+            .await;
+
+            match staged {
+                Ok(Ok(pending)) => {
+                    store.proceed_with_staged_plugin_update(&pid, had_perms, prev_granted, pending);
+                }
+                Ok(Err(err)) => {
+                    let msg = store.format_plugin_error(&err);
+                    batch(|| {
+                        store.plugin_updating.update(|set| {
+                            set.remove(&pid);
+                        });
+                        store.plugin_update_errors.update(|m| {
+                            m.insert(pid.clone(), msg);
+                        });
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    batch(|| {
+                        store.plugin_updating.update(|set| {
+                            set.remove(&pid);
+                        });
+                        store.plugin_update_errors.update(|m| {
+                            m.insert(pid.clone(), msg);
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    /// Evaluates permission expansion for a staged plugin update and either opens the confirmation
+    /// modal (when permissions expanded) or applies the update directly in-place.
+    fn proceed_with_staged_plugin_update(
+        &self,
+        plugin_id: &str,
+        had_perms: nsh_music_plugin::PluginPermissions,
+        prev_granted: bool,
+        pending: PendingPluginInstall,
+    ) {
+        if permissions_expanded(&had_perms, &pending.permissions) {
+            self.plugin_updating.update(|set| {
+                set.remove(plugin_id);
+            });
+            self.open_modal(ActiveModal::ConfirmPluginInstall { pending });
+            return;
+        }
+
+        let mgr = self.plugin_mgr.get();
+        let pid = plugin_id.to_owned();
+        let fallback_name = pending.name.clone();
+        let store = *self;
+        self.spawn_app(async move {
+            let res = blocking(move || mgr.apply_staged(&pending, Some(prev_granted))).await;
+            match res {
+                Ok(Ok(meta)) => {
+                    let display_name = store
+                        .plugin_mgr
+                        .with(|m| m.get(&meta.id).map(|s| s.info().name))
+                        .unwrap_or_else(|| {
+                            if fallback_name.is_empty() {
+                                meta.name.clone()
+                            } else {
+                                fallback_name
+                            }
+                        });
+                    store.finish_plugin_installed(&meta.id, &display_name, true);
+                }
+                Ok(Err(err)) => {
+                    let msg = store.format_plugin_error(&err);
+                    batch(|| {
+                        store.plugin_updating.update(|set| {
+                            set.remove(&pid);
+                        });
+                        store.plugin_update_errors.update(|m| {
+                            m.insert(pid.clone(), msg);
+                        });
+                    });
+                    store.refresh_sources();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    batch(|| {
+                        store.plugin_updating.update(|set| {
+                            set.remove(&pid);
+                        });
+                        store.plugin_update_errors.update(|m| {
+                            m.insert(pid.clone(), msg);
+                        });
+                    });
+                    store.refresh_sources();
+                }
             }
         });
     }
@@ -2288,6 +2796,7 @@ impl AppStore {
         let res = self.plugin_mgr.with(|m| m.uninstall(plugin_id));
         match res {
             Ok(()) => {
+                self.clear_plugin_update_state(plugin_id);
                 self.invalidate_browse_cache();
                 self.invalidate_source_snapshot(plugin_id);
                 if self.active_source_id.get_untracked() == plugin_id {
@@ -7004,6 +7513,10 @@ impl AppStore {
             plugins: signal(Vec::new()),
             plugin_busy: signal(false),
             plugin_error: signal(None),
+            plugin_updates: signal(BTreeMap::new()),
+            plugin_check_states: signal(BTreeMap::new()),
+            plugin_updating: signal(HashSet::new()),
+            plugin_update_errors: signal(BTreeMap::new()),
             signing_in_source: signal(None),
             backend_caps: signal(audio_backend_capabilities()),
 
@@ -7136,6 +7649,8 @@ impl AppStore {
             pending_session_save: stored(Arc::new(Mutex::new(None))),
             session_saving: stored(Arc::new(AtomicBool::new(false))),
             app_update_progress: stored(None),
+            plugin_found_releases: stored(HashMap::new()),
+            plugin_auto_check_running: stored(Arc::new(AtomicBool::new(false))),
             root_owner: Owner::current(),
         }
     }
@@ -8622,5 +9137,251 @@ mod tests {
 
         let mut app = nsh_testing::Headless::start(config).expect("start external interrupt test");
         app.wait_for("id:external-interrupt-ui-sync-ok").unwrap();
+    }
+
+    #[component]
+    fn PluginUpdateLifecycleTestApp() -> impl IntoElement {
+        use std::io::{Cursor, Read as _, Write as _};
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-plugin-update-lifecycle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = AppStore::new_isolated_for_test(&root);
+
+        let make_plugin_zip = |version: &str, hosts: &[&str]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut buf);
+                let opts = SimpleFileOptions::default();
+                let manifest = serde_json::json!({
+                    "id": "demo-gh-plugin",
+                    "name": "Demo GH Plugin",
+                    "version": version,
+                    "main": "index.js",
+                    "permissions": { "network": hosts }
+                });
+                zw.start_file("pkg/plugin.json", opts).unwrap();
+                zw.write_all(manifest.to_string().as_bytes()).unwrap();
+                zw.start_file("pkg/index.js", opts).unwrap();
+                zw.write_all(
+                    format!(
+                        "export const version = '{version}'; export async function search() {{ return {{ tracks: [] }}; }}"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        // 1. Install v1.0.0 from GitHub origin and store custom user data inside plugin data dir.
+        let zip_v1 = make_plugin_zip("1.0.0", &["api.demo.test"]);
+        let mgr = store.plugin_manager();
+        mgr.installer()
+            .install_from_zip_bytes(
+                &zip_v1,
+                nsh_music_plugin::InstallSource::GitHubRepo {
+                    owner: "alice".to_owned(),
+                    repo: "demo-gh-plugin".to_owned(),
+                    git_ref: "v1.0.0".to_owned(),
+                },
+            )
+            .expect("install v1");
+        let _ = mgr.load_all();
+        let data_file = mgr
+            .data_dir()
+            .join("demo-gh-plugin")
+            .join("user-state.json");
+        std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+        std::fs::write(&data_file, br#"{"token":"keep-me"}"#).unwrap();
+        store.refresh_sources();
+        assert_eq!(store.plugins.with_untracked(Vec::len), 1);
+        assert!(store.has_github_plugins());
+
+        // 2. Verify 24h auto-check cooldown math.
+        assert!(store.is_plugin_auto_check_due(1_700_000_000));
+        store.settings.update(|s| {
+            s.plugins_checked_at = 1_700_000_000;
+        });
+        assert!(!store.is_plugin_auto_check_due(1_700_000_000 + 3600));
+        assert!(store.is_plugin_auto_check_due(1_700_000_000 + PLUGIN_UPDATE_CHECK_INTERVAL_SECS));
+
+        // 3. Exercise manual check result states: Failed -> UpToDate -> Newer v1.1.0.
+        store.apply_manual_plugin_check_result("demo-gh-plugin", "v1.0.0", Err(()));
+        assert_eq!(
+            store
+                .plugin_check_states
+                .with_untracked(|m| m.get("demo-gh-plugin").copied()),
+            Some(PluginUpdateCheckState::Failed)
+        );
+
+        store.apply_manual_plugin_check_result(
+            "demo-gh-plugin",
+            "v1.0.0",
+            Ok(PluginRelease {
+                repo: "alice/demo-gh-plugin".to_owned(),
+                version: "v1.0.0".to_owned(),
+                archive_url: "http://127.0.0.1:1/unused.zip".to_owned(),
+            }),
+        );
+        assert_eq!(
+            store
+                .plugin_check_states
+                .with_untracked(|m| m.get("demo-gh-plugin").copied()),
+            Some(PluginUpdateCheckState::UpToDate)
+        );
+        assert_eq!(store.available_plugin_update_count(), 0);
+
+        // Start a local mock HTTP server serving v1.1.0 (same permissions) and v2.0.0 (expanded permissions).
+        let zip_v11 = make_plugin_zip("1.1.0", &["api.demo.test"]);
+        let zip_v20 = make_plugin_zip("2.0.0", &["api.demo.test", "cdn.demo.test"]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock zip server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let payload = if req.contains("v2.0.0") {
+                    &zip_v20
+                } else {
+                    &zip_v11
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(payload);
+            }
+        });
+
+        // 4. Record discovered v1.1.0 release -> persisted in settings & cached in plugin_found_releases.
+        let rel_v11 = PluginRelease {
+            repo: "alice/demo-gh-plugin".to_owned(),
+            version: "v1.1.0".to_owned(),
+            archive_url: format!("http://{addr}/v1.1.0.zip"),
+        };
+        store.apply_manual_plugin_check_result("demo-gh-plugin", "v1.0.0", Ok(rel_v11.clone()));
+        assert_eq!(store.available_plugin_update_count(), 1);
+        assert_eq!(
+            store
+                .settings
+                .with_untracked(|s| s.plugin_updates.get("demo-gh-plugin").cloned()),
+            Some("v1.1.0".to_owned())
+        );
+
+        // Stage v1.1.0 (unchanged permissions) and apply directly via `apply_staged` / `finish_plugin_installed`:
+        // verify permission check does NOT ask for more and does NOT open ConfirmPluginInstall.
+        let had_v1 = store
+            .plugins
+            .with_untracked(|list| list[0].permissions.clone());
+        let pending_v11 = mgr.stage_from_release(&rel_v11).expect("stage v1.1.0");
+        assert!(
+            !permissions_expanded(&had_v1, &pending_v11.permissions),
+            "unchanged permissions must install silently without confirmation modal"
+        );
+        let meta_v11 = mgr
+            .apply_staged(&pending_v11, Some(true))
+            .expect("apply v1.1.0");
+        store.finish_plugin_installed(&meta_v11.id, &meta_v11.name, true);
+        assert_eq!(store.active_modal.get_untracked(), ActiveModal::None);
+        assert_eq!(store.available_plugin_update_count(), 0);
+        assert_eq!(
+            store.plugins.with_untracked(|list| list[0].version.clone()),
+            "1.1.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&data_file).unwrap(),
+            r#"{"token":"keep-me"}"#,
+            "plugin data directory must be preserved across updates"
+        );
+
+        // 5. Discover v2.0.0 with expanded permissions -> `proceed_with_staged_plugin_update`
+        // MUST open `ConfirmPluginInstall` instead of installing silently.
+        let rel_v20 = PluginRelease {
+            repo: "alice/demo-gh-plugin".to_owned(),
+            version: "v2.0.0".to_owned(),
+            archive_url: format!("http://{addr}/v2.0.0.zip"),
+        };
+        store.apply_manual_plugin_check_result("demo-gh-plugin", "v1.1.0", Ok(rel_v20.clone()));
+        assert_eq!(store.available_plugin_update_count(), 1);
+        let had_v11 = store
+            .plugins
+            .with_untracked(|list| list[0].permissions.clone());
+        let pending_v20 = mgr.stage_from_release(&rel_v20).expect("stage v2.0.0");
+        assert!(permissions_expanded(&had_v11, &pending_v20.permissions));
+        store.proceed_with_staged_plugin_update("demo-gh-plugin", had_v11, true, pending_v20);
+        assert!(
+            matches!(
+                store.active_modal.get_untracked(),
+                ActiveModal::ConfirmPluginInstall { ref pending }
+                    if pending.id == "demo-gh-plugin" && pending.is_update && pending.version == "2.0.0"
+            ),
+            "expanded permissions must prompt ConfirmPluginInstall modal"
+        );
+        if let ActiveModal::ConfirmPluginInstall { pending } = store.active_modal.get_untracked() {
+            mgr.cancel_staged(&pending);
+            store.close_modal();
+        }
+
+        // 6. Uninstalling clears persisted `plugin_updates`.
+        store.uninstall_plugin("demo-gh-plugin");
+        assert_eq!(store.available_plugin_update_count(), 0);
+        assert!(
+            store
+                .settings
+                .with_untracked(|s| s.plugin_updates.is_empty())
+        );
+
+        store.audio.with(|a| a.shutdown());
+        mgr.shutdown_all();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+
+        view()
+            .test_id("plugin-update-lifecycle-ok")
+            .w(px(120.0))
+            .h(px(40.0))
+            .child(text("ok"))
+    }
+
+    #[test]
+    fn store_plugin_update_lifecycle_aligned_with_mygo_music() {
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(1280.0),
+            nsh_core::geometry::Points(800.0),
+        );
+        let root = nsh_testing::windowed_root::<PluginUpdateLifecycleTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.test");
+        let env = nsh_engine::Environment {
+            window: viewport,
+            os: nsh_core::platform::Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..nsh_engine::Environment::default()
+        };
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+
+        let mut app =
+            nsh_testing::Headless::start(config).expect("start plugin update lifecycle test");
+        app.wait_for("id:plugin-update-lifecycle-ok").unwrap();
     }
 }

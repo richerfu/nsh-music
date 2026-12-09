@@ -36,8 +36,8 @@ use qrcode::{Color as QrColor, QrCode};
 
 use crate::pages::{PagesOwner, page_scroll, page_scroll_refreshable, refresh_pill_button};
 use crate::state::{
-    ActiveModal, AppStore, AppUpdateState, NowPlayingMode, NowPlayingStageStyle, RelaunchStrategy,
-    Route, SettingsSection, web_cookies,
+    ActiveModal, AppStore, AppUpdateState, NowPlayingMode, NowPlayingStageStyle,
+    PluginUpdateCheckState, RelaunchStrategy, Route, SettingsSection, web_cookies,
 };
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
@@ -528,8 +528,14 @@ fn phone_settings_list(store: AppStore, form: DeviceForm) -> View {
                 store,
                 SettingsSection::Plugins,
                 move || {
-                    let count = store.plugins.with(Vec::len).to_string();
-                    store.t_fmt("settings.plugins_count", &[("count", &count)])
+                    let updates = store.available_plugin_update_count();
+                    if updates > 0 {
+                        let n = updates.to_string();
+                        store.t_fmt("plugins.updates_available_count", &[("count", &n)])
+                    } else {
+                        let count = store.plugins.with(Vec::len).to_string();
+                        store.t_fmt("settings.plugins_count", &[("count", &count)])
+                    }
                 },
             )],
         ))
@@ -897,6 +903,29 @@ fn settings_nav_item(
                     }
                 }),
         )
+        .children((section == SettingsSection::Plugins).then(|| {
+            when(
+                move || store.available_plugin_update_count() > 0,
+                move || {
+                    view()
+                        .flex_shrink_0()
+                        .min_w(px(18.0))
+                        .h(px(18.0))
+                        .px_1p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme::primary)
+                        .child(
+                            text(move || store.available_plugin_update_count().to_string())
+                                .number_of_lines(1)
+                                .text_size(px(font_size::MICRO))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::primary_fg),
+                        )
+                },
+            )
+        }))
 }
 
 fn settings_detail_body(
@@ -2316,6 +2345,35 @@ fn import_toolbar(store: AppStore, form: DeviceForm, mobile_ui: bool) -> View {
         )
         .test_id("plugins-btn-open-dir")
     }))
+    .child(when(
+        move || store.has_github_plugins(),
+        move || {
+            let is_checking_any = computed(move || {
+                store.plugin_check_states.with(|m| {
+                    m.values()
+                        .any(|s| matches!(s, PluginUpdateCheckState::Checking))
+                })
+            });
+            toolbar_action_button(
+                Icon::Refresh,
+                move || {
+                    if is_checking_any.get() {
+                        store.t("plugins.checking_updates")
+                    } else {
+                        store.t("plugins.check_update")
+                    }
+                },
+                form,
+                move || store.check_all_plugin_updates_manual(),
+            )
+            .disabled(move || {
+                store.plugin_busy.get()
+                    || is_checking_any.get()
+                    || store.plugin_updating.with(|s| !s.is_empty())
+            })
+            .test_id("plugins-btn-check-updates")
+        },
+    ))
     .child(refresh_pill_button(
         store,
         form,
@@ -2726,6 +2784,216 @@ fn plugin_signed_in_pill(label: SharedString) -> View {
         )
 }
 
+/// Reactive `Update to {version}` / `Updating…` action button aligned with `mygo-music`'s
+/// `pluginUpdateButton`. Renders nothing when no newer version is known and no update is running.
+fn plugin_update_button(
+    store: AppStore,
+    form: DeviceForm,
+    plugin_id: String,
+    installed_origin_ver: String,
+    test_id_prefix: &'static str,
+) -> impl IntoElement {
+    let is_phone = form.is_phone();
+    let min_h = px(form.min_touch_target());
+    let pid_avail = plugin_id.clone();
+    let pid_upd = plugin_id.clone();
+    let available_version = computed(move || {
+        store.plugin_updates.with(|map| {
+            map.get(&pid_avail)
+                .filter(|v| nsh_music_plugin::is_newer_version(v, &installed_origin_ver))
+                .cloned()
+        })
+    });
+    let is_updating = computed(move || store.plugin_updating.with(|set| set.contains(&pid_upd)));
+    let tid = format!("{test_id_prefix}-{plugin_id}");
+
+    when(
+        move || available_version.with(Option::is_some) || is_updating.get(),
+        move || {
+            let pid_press = plugin_id.clone();
+            let tid_btn = tid.clone();
+            button()
+                .test_id(&tid_btn)
+                .group()
+                .on_press(move || {
+                    motion::haptic_light();
+                    store.update_plugin(&pid_press);
+                })
+                .disabled(move || is_updating.get() || store.plugin_busy.get())
+                .min_h(min_h)
+                .justify_center()
+                .rounded_full()
+                .bg(colors::TRANSPARENT)
+                .transition_transform()
+                .duration(move || motion::transition_ms(140.0))
+                .active(|s| s.scale(motion::press_scale))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .disabled_style(|s| s.opacity(0.65))
+                .child(
+                    view()
+                        .h(px(if is_phone { 32.0 } else { 34.0 }))
+                        .px(px(if is_phone { 12.0 } else { 14.0 }))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .rounded(px(if is_phone {
+                            radius::PILL
+                        } else {
+                            radius::CONTROL
+                        }))
+                        .bg(theme::primary)
+                        .group_hover(|s| s.bg(theme::primary_hover))
+                        .child(
+                            when(
+                                move || is_updating.get(),
+                                || loading_spinner(13.0, colors::PRIMARY_FOREGROUND),
+                            )
+                            .otherwise(|| icon(Icon::Download, 13.5, colors::PRIMARY_FOREGROUND)),
+                        )
+                        .child(
+                            text(move || {
+                                if is_updating.get() {
+                                    store.t("plugins.updating")
+                                } else if let Some(ver) = available_version.get() {
+                                    store.t_fmt("plugins.update_to_fmt", &[("version", &ver)])
+                                } else {
+                                    store.t("plugins.updating")
+                                }
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::primary_fg),
+                        ),
+                )
+        },
+    )
+}
+
+/// Reactive inline update error banner for a single plugin (dismissible).
+fn plugin_update_error_banner(store: AppStore, plugin_id: String) -> impl IntoElement {
+    let pid_check = plugin_id.clone();
+    let pid_read = plugin_id.clone();
+    let pid_clear = plugin_id.clone();
+    let tid = format!("plugin-update-error-{plugin_id}");
+    when(
+        move || {
+            store
+                .plugin_update_errors
+                .with(|m| m.contains_key(&pid_check))
+        },
+        move || {
+            let pid_text = pid_read.clone();
+            let pid_dismiss = pid_clear.clone();
+            let tid_inner = tid.clone();
+            view()
+                .test_id(&tid_inner)
+                .w_full()
+                .p_2p5()
+                .rounded(px(radius::CONTROL))
+                .bg(theme::danger_soft)
+                .border_1()
+                .border_color(theme::danger)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || {
+                        store
+                            .plugin_update_errors
+                            .with(|m| m.get(&pid_text).cloned().unwrap_or_default())
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(theme::danger),
+                )
+                .child(icon_button_sized(
+                    Icon::Close,
+                    28.0,
+                    13.0,
+                    theme::danger,
+                    move || store.t("common.close"),
+                    move || {
+                        store.plugin_update_errors.update(|m| {
+                            m.remove(&pid_dismiss);
+                        });
+                    },
+                ))
+        },
+    )
+}
+
+/// Reactive inline manual update check status line (`Checking…` / `Up to date` / `Couldn't check`),
+/// matching `mygo-music`'s `pluginUpdateError` status display.
+fn plugin_check_status_line(store: AppStore, plugin_id: String) -> impl IntoElement {
+    let pid_has = plugin_id.clone();
+    let pid_state = plugin_id.clone();
+    let tid = format!("plugin-check-status-{plugin_id}");
+    when(
+        move || {
+            store.plugin_check_states.with(|m| m.contains_key(&pid_has))
+                && !store
+                    .plugin_update_errors
+                    .with(|m| m.contains_key(&pid_has))
+        },
+        move || {
+            let pid_inner = pid_state.clone();
+            let tid_inner = tid.clone();
+            view().w_full().child(dynamic(move || {
+                let _loc = store.locale.get();
+                let state = store
+                    .plugin_check_states
+                    .with(|m| m.get(&pid_inner).copied());
+                let tid_row = tid_inner.clone();
+                untracked(move || match state {
+                    Some(PluginUpdateCheckState::Checking) => view()
+                        .test_id(&tid_row)
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(loading_spinner(12.0, colors::MUTED_FOREGROUND))
+                        .child(
+                            text(move || store.t("plugins.checking_updates"))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::muted_fg),
+                        )
+                        .into_element(),
+                    Some(PluginUpdateCheckState::UpToDate) => view()
+                        .test_id(&tid_row)
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(Icon::Check, 12.5, colors::OK))
+                        .child(
+                            text(move || store.t("plugins.up_to_date"))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::ok),
+                        )
+                        .into_element(),
+                    Some(PluginUpdateCheckState::Failed) => view()
+                        .test_id(&tid_row)
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(move || store.t("plugins.check_failed"))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::danger),
+                        )
+                        .into_element(),
+                    None => view().into_element(),
+                })
+            }))
+        },
+    )
+}
+
 /// Standardized plugin card shown in the Plugins list: displays only clean,
 /// scannable standard metadata, critical alerts, quick source/sign-in actions,
 /// and a drill-in trigger to enter the deeper plugin detail page.
@@ -3019,7 +3287,11 @@ fn plugin_card(
         );
     }
 
-    // Band 3: Minimal footer bar — quick source/sign-in on left, drill-in `设置 ›` on right
+    card = card
+        .child(plugin_update_error_banner(store, plugin.id.clone()))
+        .child(plugin_check_status_line(store, plugin.id.clone()));
+
+    // Band 3: Minimal footer bar — quick source/sign-in/update on left, drill-in `设置 ›` on right
     let mut left_actions = view()
         .flex_row()
         .items_center()
@@ -3042,6 +3314,16 @@ fn plugin_card(
             tasks,
             pid.clone(),
             supports_qr,
+        ));
+    }
+
+    if plugin.github_origin_repo().is_some() {
+        left_actions = left_actions.child(plugin_update_button(
+            store,
+            form,
+            pid.clone(),
+            plugin.installed_origin_version().to_owned(),
+            "plugin-update-btn",
         ));
     }
 
@@ -3312,7 +3594,47 @@ fn plugin_detail_view(
                                             text(format!("v{}", plugin.version))
                                                 .text_size(px(font_size::CAPTION))
                                                 .text_color(theme::muted_fg)
-                                        })),
+                                        }))
+                                        .children(plugin.github_origin_repo().is_some().then(
+                                            || {
+                                                let pid_pill = plugin.id.clone();
+                                                let ver_pill =
+                                                    plugin.installed_origin_version().to_owned();
+                                                let available = computed(move || {
+                                                    store.plugin_updates.with(|m| {
+                                                        m.get(&pid_pill)
+                                                            .filter(|v| {
+                                                                nsh_music_plugin::is_newer_version(
+                                                                    v, &ver_pill,
+                                                                )
+                                                            })
+                                                            .cloned()
+                                                    })
+                                                });
+                                                when(
+                                                    move || available.with(Option::is_some),
+                                                    move || {
+                                                        view()
+                                                            .px_2()
+                                                            .py(px(1.5))
+                                                            .rounded_full()
+                                                            .bg(theme::primary_soft)
+                                                            .child(
+                                                                text(move || {
+                                                                    let ver = available
+                                                                        .get()
+                                                                        .unwrap_or_default();
+                                                                    format!("→ {ver}")
+                                                                })
+                                                                .number_of_lines(1)
+                                                                .text_size(px(font_size::MICRO))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::primary),
+                                                            )
+                                                    },
+                                                )
+                                            },
+                                        )),
                                 )
                                 .child(
                                     view()
@@ -3589,11 +3911,14 @@ fn plugin_detail_view(
             };
             let min_h = px(form.min_touch_target());
             let pid_update = plugin.id.clone();
+            let pid_check_busy = plugin.id.clone();
+            let pid_check_lbl = plugin.id.clone();
             let pid_reveal = plugin.id.clone();
             let pid_reload = plugin.id.clone();
             let pid_remove = plugin.id.clone();
             let plugin_name_for_remove = plugin.name.clone();
-            let is_github_source = matches!(plugin.source, InstallSource::GitHubRepo { .. });
+            let is_github_source = plugin.github_origin_repo().is_some();
+            let installed_origin_ver = plugin.installed_origin_version().to_owned();
 
             let mut left = view()
                 .flex_row()
@@ -3602,16 +3927,47 @@ fn plugin_detail_view(
                 .gap(px(if is_phone { 6.0 } else { 8.0 }));
 
             if is_github_source {
-                left = left.child(
-                    ghost_button(
-                        move || store.t("plugins.check_update"),
-                        move || {
-                            store.check_plugin_update(&pid_update);
-                        },
-                    )
-                    .disabled(move || store.plugin_busy.get())
-                    .min_h(min_h),
-                );
+                let check_tid = format!("plugin-check-update-btn-{}", plugin.id);
+                left = left
+                    .child(plugin_update_button(
+                        store,
+                        form,
+                        plugin.id.clone(),
+                        installed_origin_ver,
+                        "plugin-maint-update-btn",
+                    ))
+                    .child(
+                        ghost_button(
+                            move || {
+                                let checking = store.plugin_check_states.with(|m| {
+                                    matches!(
+                                        m.get(&pid_check_lbl),
+                                        Some(PluginUpdateCheckState::Checking)
+                                    )
+                                });
+                                if checking {
+                                    store.t("plugins.checking_updates")
+                                } else {
+                                    store.t("plugins.check_update")
+                                }
+                            },
+                            move || {
+                                store.check_plugin_update(&pid_update);
+                            },
+                        )
+                        .test_id(&check_tid)
+                        .disabled(move || {
+                            store.plugin_busy.get()
+                                || store.plugin_updating.with(|s| s.contains(&pid_check_busy))
+                                || store.plugin_check_states.with(|m| {
+                                    matches!(
+                                        m.get(&pid_check_busy),
+                                        Some(PluginUpdateCheckState::Checking)
+                                    )
+                                })
+                        })
+                        .min_h(min_h),
+                    );
             }
             if !mobile_ui {
                 left = left.child(
@@ -3691,17 +4047,30 @@ fn plugin_detail_view(
                 view()
                     .w_full()
                     .p(px(if is_phone { 14.0 } else { 18.0 }))
+                    .gap_2p5()
                     .rounded(px(if is_phone { radius::LG } else { radius::XL }))
                     .bg(theme::card)
                     .border_1()
                     .border_color(theme::border)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2p5()
-                    .child(left)
-                    .child(remove_btn),
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2p5()
+                            .child(left)
+                            .child(remove_btn),
+                    )
+                    .children(
+                        is_github_source
+                            .then(|| plugin_update_error_banner(store, plugin.id.clone())),
+                    )
+                    .children(
+                        is_github_source
+                            .then(|| plugin_check_status_line(store, plugin.id.clone())),
+                    ),
                 Elevation::Subtle,
             )
             .into_element()

@@ -333,6 +333,10 @@ pub enum SettingsError {
     Json(#[from] serde_json::Error),
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Persistent application settings for `nsh-music`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -358,6 +362,12 @@ pub struct AppSettings {
     pub disabled_plugins: Vec<String>,
     pub plugin_configs: BTreeMap<String, serde_json::Value>,
     pub plugin_proxies: BTreeMap<String, PluginProxyConfig>,
+    /// Unix timestamp (seconds) of the last automatic plugin update sweep.
+    #[serde(default, skip_serializing_if = "is_zero_u64", alias = "pluginsChecked")]
+    pub plugins_checked_at: u64,
+    /// Persisted map of `plugin_id -> latest_upstream_version` discovered by update checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_updates: BTreeMap<String, String>,
     pub mobile_virtual_compat: bool,
     pub ffmpeg_path: Option<PathBuf>,
     pub local_folders: Vec<PathBuf>,
@@ -387,6 +397,8 @@ impl Default for AppSettings {
             disabled_plugins: Vec::new(),
             plugin_configs: BTreeMap::new(),
             plugin_proxies: BTreeMap::new(),
+            plugins_checked_at: 0,
+            plugin_updates: BTreeMap::new(),
             mobile_virtual_compat: true,
             ffmpeg_path: None,
             local_folders: Vec::new(),
@@ -677,6 +689,31 @@ mod tests {
         off.save_to(&path).expect("save 0");
         let reloaded = AppSettings::load_from(&path).expect("reload 0");
         assert_eq!(reloaded.prefetch_count, 0);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn plugin_update_metadata_roundtrips_and_omits_defaults() {
+        let default_json = serde_json::to_string(&AppSettings::default()).expect("serialize");
+        assert!(!default_json.contains("pluginsCheckedAt"));
+        assert!(!default_json.contains("pluginUpdates"));
+
+        let from_legacy: AppSettings = serde_json::from_str(
+            r#"{"pluginsChecked": 1700000000, "pluginUpdates": {"demo": "v1.2.0"}}"#,
+        )
+        .expect("deserialize alias");
+        assert_eq!(from_legacy.plugins_checked_at, 1_700_000_000);
+        assert_eq!(
+            from_legacy.plugin_updates.get("demo").map(String::as_str),
+            Some("v1.2.0")
+        );
+
+        let path = temp_file_path("plugin-updates.json");
+        from_legacy.save_to(&path).expect("save");
+        let reloaded = AppSettings::load_from(&path).expect("reload");
+        assert_eq!(reloaded.plugins_checked_at, 1_700_000_000);
+        assert_eq!(reloaded.plugin_updates, from_legacy.plugin_updates);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
