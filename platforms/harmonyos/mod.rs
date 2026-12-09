@@ -789,9 +789,14 @@ fn drain_and_apply(env: &Env, shared: &Arc<SharedSync>) {
             start_background_task_if_needed(env);
         }
         RemotePlaybackStatus::Stopped => {
+            SESSION_STATE.with(|cell| cell.borrow_mut().active = false);
             stop_background_task_if_running(env);
         }
-        RemotePlaybackStatus::Paused => {}
+        RemotePlaybackStatus::Paused => {
+            // Allow a subsequent `Playing` transition to re-activate `AVSession` so Control
+            // Center / lock screen controls cleanly reclaim focus after an external audio app.
+            SESSION_STATE.with(|cell| cell.borrow_mut().active = false);
+        }
     }
 }
 

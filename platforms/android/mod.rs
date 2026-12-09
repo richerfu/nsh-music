@@ -25,8 +25,8 @@ use jni::objects::{GlobalRef, JClass, JObject, JValue};
 use jni::sys::{JNI_OK, jint, jlong, jsize};
 use jni::{JNIEnv, JavaVM, NativeMethod};
 use nsh_music_audio::{
-    NowPlayingMetadata, PlatformRemoteDriver, RemoteBackend, RemoteCommand, RemoteController,
-    RemotePlaybackStatus,
+    AudioOutputEvent, NowPlayingMetadata, PlatformRemoteDriver, RemoteBackend, RemoteCommand,
+    RemoteController, RemotePlaybackStatus,
 };
 
 use crate::{
@@ -75,10 +75,16 @@ const CMD_SEEK: jint = 6;
 const CMD_FAVORITE: jint = 7;
 const CMD_LOOP: jint = 8;
 const CMD_TOGGLE_PLAY_PAUSE: jint = 9;
+const CMD_FOCUS_LOSS_PERMANENT: jint = 10;
+const CMD_FOCUS_LOSS_TRANSIENT: jint = 11;
+const CMD_FOCUS_LOSS_CAN_DUCK: jint = 12;
+const CMD_FOCUS_GAIN: jint = 13;
+const CMD_BECOMING_NOISY: jint = 14;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static ACTIVE_REMOTE: Mutex<Option<RemoteController>> = Mutex::new(None);
 static NOTIF_PERMISSION_PROMPTED: AtomicBool = AtomicBool::new(false);
+static AUDIO_FOCUS_HELD: AtomicBool = AtomicBool::new(false);
 
 /// JNI callback target invoked from `com.richerfu.nshmusic.NshMediaBridge.nativeOnAction`.
 #[unsafe(no_mangle)]
@@ -105,6 +111,24 @@ pub extern "system" fn Java_com_richerfu_nshmusic_NshMediaBridge_nativeOnAction(
             remote.dispatch(RemoteCommand::SetLoopMode(next));
         }
         CMD_TOGGLE_PLAY_PAUSE => remote.dispatch(RemoteCommand::TogglePlayPause),
+        CMD_FOCUS_LOSS_PERMANENT => {
+            AUDIO_FOCUS_HELD.store(false, Ordering::Release);
+            remote.dispatch_output_event(AudioOutputEvent::SystemStop);
+        }
+        CMD_FOCUS_LOSS_TRANSIENT => {
+            remote.dispatch_output_event(AudioOutputEvent::SystemPause);
+        }
+        CMD_FOCUS_LOSS_CAN_DUCK => {
+            remote.dispatch_output_event(AudioOutputEvent::Duck);
+        }
+        CMD_FOCUS_GAIN => {
+            AUDIO_FOCUS_HELD.store(true, Ordering::Release);
+            remote.dispatch_output_event(AudioOutputEvent::Unduck);
+            remote.dispatch_output_event(AudioOutputEvent::SystemResume);
+        }
+        CMD_BECOMING_NOISY => {
+            remote.dispatch_output_event(AudioOutputEvent::DeviceDisconnected);
+        }
         _ => {}
     }
 }
@@ -279,6 +303,7 @@ struct AndroidSessionRefs {
     bridge_class: Option<GlobalRef>,
     _session_callback: Option<GlobalRef>,
     action_receiver: Option<GlobalRef>,
+    noisy_receiver: Option<GlobalRef>,
     wake_lock: Option<GlobalRef>,
     wake_lock_held: bool,
     session_active: bool,
@@ -356,6 +381,13 @@ fn run_android_worker(shared: Arc<SharedState>) {
 
             let playing = meta.status.is_playing();
             sync_wake_lock(env, refs, playing);
+            if playing {
+                if !AUDIO_FOCUS_HELD.load(Ordering::Acquire) {
+                    sync_audio_focus(env, refs, true);
+                }
+            } else if meta.status == RemotePlaybackStatus::Stopped {
+                sync_audio_focus(env, refs, false);
+            }
 
             if refs.sdk_int >= 33
                 && !NOTIF_PERMISSION_PROMPTED.load(Ordering::Relaxed)
@@ -459,7 +491,7 @@ fn create_android_session(env: &mut JNIEnv<'_>) -> Option<AndroidSessionRefs> {
         clear_pending_exception(env);
     }
 
-    let (bridge_class, session_callback, action_receiver) =
+    let (bridge_class, session_callback, action_receiver, noisy_receiver) =
         install_media_bridge(env, &app_obj, &session_obj);
 
     let token_obj = env
@@ -488,6 +520,7 @@ fn create_android_session(env: &mut JNIEnv<'_>) -> Option<AndroidSessionRefs> {
         bridge_class,
         _session_callback: session_callback,
         action_receiver,
+        noisy_receiver,
         wake_lock,
         wake_lock_held: false,
         session_active: false,
@@ -507,10 +540,15 @@ fn install_media_bridge(
     env: &mut JNIEnv<'_>,
     context: &JObject<'_>,
     session: &JObject<'_>,
-) -> (Option<GlobalRef>, Option<GlobalRef>, Option<GlobalRef>) {
+) -> (
+    Option<GlobalRef>,
+    Option<GlobalRef>,
+    Option<GlobalRef>,
+    Option<GlobalRef>,
+) {
     let Ok(dex_arr) = env.byte_array_from_slice(MEDIA_BRIDGE_DEX) else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let dex_obj = JObject::from(dex_arr);
     let Ok(buf_val) = env.call_static_method(
@@ -520,28 +558,28 @@ fn install_media_bridge(
         &[JValue::Object(&dex_obj)],
     ) else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let Ok(buf_obj) = buf_val.l() else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     if clear_pending_exception(env) || buf_obj.is_null() {
-        return (None, None, None);
+        return (None, None, None, None);
     }
 
     let Ok(parent_loader_val) =
         env.call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
     else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let Ok(parent_loader) = parent_loader_val.l() else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     if clear_pending_exception(env) || parent_loader.is_null() {
-        return (None, None, None);
+        return (None, None, None, None);
     }
 
     let Ok(dex_loader) = env.new_object(
@@ -550,15 +588,15 @@ fn install_media_bridge(
         &[JValue::Object(&buf_obj), JValue::Object(&parent_loader)],
     ) else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     if clear_pending_exception(env) || dex_loader.is_null() {
-        return (None, None, None);
+        return (None, None, None, None);
     }
 
     let Ok(jcls_name) = env.new_string(MEDIA_BRIDGE_CLASS) else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let Ok(cls_val) = env.call_method(
         &dex_loader,
@@ -567,14 +605,14 @@ fn install_media_bridge(
         &[JValue::Object(&jcls_name)],
     ) else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let Ok(cls_obj) = cls_val.l() else {
         clear_pending_exception(env);
-        return (None, None, None);
+        return (None, None, None, None);
     };
     if clear_pending_exception(env) || cls_obj.is_null() {
-        return (None, None, None);
+        return (None, None, None, None);
     }
 
     let bridge_cls = JClass::from(cls_obj);
@@ -588,7 +626,7 @@ fn install_media_bridge(
         .is_err()
         || clear_pending_exception(env)
     {
-        return (None, None, None);
+        return (None, None, None, None);
     }
 
     let cb_ref = env
@@ -615,8 +653,54 @@ fn install_media_bridge(
         .filter(|obj| !clear_pending_exception(env) && !obj.is_null())
         .and_then(|obj| env.new_global_ref(&obj).ok());
 
+    let noisy_ref = env
+        .call_static_method(
+            &bridge_cls,
+            "registerNoisyReceiver",
+            "(Landroid/content/Context;)Landroid/content/BroadcastReceiver;",
+            &[JValue::Object(context)],
+        )
+        .ok()
+        .and_then(|v| v.l().ok())
+        .filter(|obj| !clear_pending_exception(env) && !obj.is_null())
+        .and_then(|obj| env.new_global_ref(&obj).ok());
+
     let bridge_ref = env.new_global_ref(&bridge_cls).ok();
-    (bridge_ref, cb_ref, rx_ref)
+    (bridge_ref, cb_ref, rx_ref, noisy_ref)
+}
+
+fn sync_audio_focus(env: &mut JNIEnv<'_>, refs: &AndroidSessionRefs, request: bool) {
+    let Some(ref bridge_ref) = refs.bridge_class else {
+        return;
+    };
+    let Ok(local_cls_obj) = env.new_local_ref(bridge_ref.as_obj()) else {
+        clear_pending_exception(env);
+        return;
+    };
+    let bridge_cls = JClass::from(local_cls_obj);
+    if request {
+        let granted = env
+            .call_static_method(
+                &bridge_cls,
+                "requestAudioFocus",
+                "(Landroid/content/Context;)Z",
+                &[JValue::Object(refs.context.as_obj())],
+            )
+            .ok()
+            .and_then(|v| v.z().ok())
+            .unwrap_or(false);
+        if !clear_pending_exception(env) {
+            AUDIO_FOCUS_HELD.store(granted, Ordering::Release);
+        }
+    } else if AUDIO_FOCUS_HELD.swap(false, Ordering::AcqRel) {
+        let _ = env.call_static_method(
+            &bridge_cls,
+            "abandonAudioFocus",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(refs.context.as_obj())],
+        );
+        clear_pending_exception(env);
+    }
 }
 
 fn maybe_request_post_notifications(env: &mut JNIEnv<'_>, refs: &AndroidSessionRefs) {
@@ -1469,6 +1553,7 @@ fn post_media_notification(
 
 fn clear_android_session(env: &mut JNIEnv<'_>, refs: &mut AndroidSessionRefs) {
     sync_wake_lock(env, refs, false);
+    sync_audio_focus(env, refs, false);
 
     let _ = env.call_method(
         refs.session.as_obj(),
@@ -1499,7 +1584,17 @@ fn clear_android_session(env: &mut JNIEnv<'_>, refs: &mut AndroidSessionRefs) {
 
 fn release_android_session(env: &mut JNIEnv<'_>, refs: &mut AndroidSessionRefs) {
     sync_wake_lock(env, refs, false);
+    sync_audio_focus(env, refs, false);
 
+    if let Some(ref receiver) = refs.noisy_receiver {
+        let _ = env.call_method(
+            refs.context.as_obj(),
+            "unregisterReceiver",
+            "(Landroid/content/BroadcastReceiver;)V",
+            &[JValue::Object(receiver.as_obj())],
+        );
+        clear_pending_exception(env);
+    }
     if let Some(ref receiver) = refs.action_receiver {
         let _ = env.call_method(
             refs.context.as_obj(),
