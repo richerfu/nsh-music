@@ -1019,6 +1019,226 @@ mod tests {
     }
 
     #[test]
+    fn test_output_system_stop_pauses_and_never_auto_resumes() {
+        let dir = unique_temp_dir("system-stop");
+        let null_out = NullOutput::with_tick_interval(Duration::from_millis(2));
+        let emitter = null_out.event_emitter();
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 2 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(null_out),
+        )
+        .expect("create engine");
+
+        engine.play_track(make_demo_track("stop-1", "Permanent Focus Loss", 30_000));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && engine.snapshot().status != PlaybackStatus::Playing {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+
+        // Direct SystemStop (e.g. OHAudio InterruptHint::Stop) must pause and never auto-resume.
+        emitter.emit(AudioOutputEvent::SystemStop);
+        let p_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < p_deadline && engine.snapshot().status != PlaybackStatus::Paused {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Paused);
+        assert_eq!(
+            engine.remote_controller().metadata().status,
+            RemotePlaybackStatus::Paused
+        );
+
+        emitter.emit(AudioOutputEvent::SystemResume);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            engine.snapshot().status,
+            PlaybackStatus::Paused,
+            "permanent SystemStop must never auto-resume on stray SystemResume"
+        );
+
+        // Resume explicitly, then verify RemoteController::dispatch_output_event (used by Android AudioFocus).
+        engine.play();
+        let r_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < r_deadline && engine.snapshot().status != PlaybackStatus::Playing {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+
+        engine
+            .remote_controller()
+            .dispatch_output_event(AudioOutputEvent::SystemStop);
+        let p2_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < p2_deadline && engine.snapshot().status != PlaybackStatus::Paused {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Paused);
+        assert_eq!(
+            engine.remote_controller().metadata().status,
+            RemotePlaybackStatus::Paused
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_output_poll_external_event_detects_missed_interrupt_callback() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        struct PollingMockOutput {
+            inner: NullOutput,
+            pending_poll: Arc<Mutex<Option<AudioOutputEvent>>>,
+            fail_resume: Arc<AtomicBool>,
+            fail_start: Arc<AtomicBool>,
+            start_count: Arc<AtomicUsize>,
+        }
+
+        impl AudioOutput for PollingMockOutput {
+            fn start(
+                &mut self,
+                spec: OutputConfig,
+                render: RenderCallback,
+            ) -> AudioResult<OutputConfig> {
+                self.start_count.fetch_add(1, Ordering::SeqCst);
+                if self.fail_start.load(Ordering::Acquire) {
+                    return Err(AudioError::Output("simulated focus denied".into()));
+                }
+                self.inner.start(spec, render)
+            }
+
+            fn pause(&mut self) -> AudioResult<()> {
+                self.inner.pause()
+            }
+
+            fn resume(&mut self) -> AudioResult<()> {
+                if self.fail_resume.load(Ordering::Acquire) {
+                    return Err(AudioError::Output("simulated invalidated stream".into()));
+                }
+                self.inner.resume()
+            }
+
+            fn stop(&mut self) -> AudioResult<()> {
+                self.inner.stop()
+            }
+
+            fn is_running(&self) -> bool {
+                self.inner.is_running()
+            }
+
+            fn backend_name(&self) -> &'static str {
+                "polling-mock"
+            }
+
+            fn set_event_callback(&mut self, callback: Option<OutputEventCallback>) {
+                self.inner.set_event_callback(callback);
+            }
+
+            fn poll_external_event(&mut self) -> Option<AudioOutputEvent> {
+                self.pending_poll.lock().ok().and_then(|mut g| g.take())
+            }
+        }
+
+        let dir = unique_temp_dir("poll-external-event");
+        let pending_poll = Arc::new(Mutex::new(None));
+        let fail_resume = Arc::new(AtomicBool::new(false));
+        let fail_start = Arc::new(AtomicBool::new(false));
+        let start_count = Arc::new(AtomicUsize::new(0));
+
+        let mock = PollingMockOutput {
+            inner: NullOutput::with_tick_interval(Duration::from_millis(2)),
+            pending_poll: Arc::clone(&pending_poll),
+            fail_resume: Arc::clone(&fail_resume),
+            fail_start: Arc::clone(&fail_start),
+            start_count: Arc::clone(&start_count),
+        };
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 2 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(mock),
+        )
+        .expect("create engine");
+
+        engine.play_track(make_demo_track("poll-1", "Polled Track", 30_000));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && engine.snapshot().status != PlaybackStatus::Playing {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+        assert_eq!(start_count.load(Ordering::SeqCst), 1);
+
+        // Simulate OS forcibly stopping the hardware stream WITHOUT firing an interrupt callback.
+        *pending_poll.lock().unwrap() = Some(AudioOutputEvent::SystemStop);
+        let pause_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < pause_deadline && engine.snapshot().status != PlaybackStatus::Paused
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            engine.snapshot().status,
+            PlaybackStatus::Paused,
+            "tick_audio polling must detect external hardware stop and update status to Paused"
+        );
+        assert_eq!(
+            engine.remote_controller().metadata().status,
+            RemotePlaybackStatus::Paused
+        );
+
+        // If resume fails and stream recreation also fails (e.g. external app holds exclusive focus),
+        // engine must remain Paused instead of falsely claiming Playing.
+        fail_resume.store(true, Ordering::Release);
+        fail_start.store(true, Ordering::Release);
+        engine.play();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            engine.snapshot().status,
+            PlaybackStatus::Paused,
+            "failed resume + recreate must keep PlaybackStatus::Paused"
+        );
+        assert_eq!(
+            engine.remote_controller().metadata().status,
+            RemotePlaybackStatus::Paused
+        );
+
+        // Once start succeeds again (even while old stream resume fails), engine recreates the
+        // stream and cleanly resumes to Playing.
+        fail_start.store(false, Ordering::Release);
+        let before_starts = start_count.load(Ordering::SeqCst);
+        engine.play();
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < resume_deadline
+            && engine.snapshot().status != PlaybackStatus::Playing
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+        assert!(
+            start_count.load(Ordering::SeqCst) > before_starts,
+            "invalidated stream resume failure must trigger stream recreation"
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_output_duck_and_unduck_scale_effective_volume_without_mutating_snapshot() {
         let dir = unique_temp_dir("duck-unduck");
         let null_out = NullOutput::with_tick_interval(Duration::from_millis(2));

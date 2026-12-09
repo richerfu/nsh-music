@@ -514,6 +514,7 @@ impl AudioEngine {
         });
 
         let weak_inner = Arc::downgrade(&inner);
+        let weak_inner_ev = Arc::downgrade(&inner);
         let worker_signals = Arc::clone(&signals);
         let worker_handle = thread::Builder::new()
             .name("nsh-audio-engine".into())
@@ -566,6 +567,12 @@ impl AudioEngine {
                 | RemoteCommand::QuitApp => {
                     // Handled by AppStore remote command listener.
                 }
+            }
+        }));
+
+        inner.remote.on_output_event(Arc::new(move |ev| {
+            if let Some(strong) = weak_inner_ev.upgrade() {
+                let _ = strong.cmd_tx.send(EngineCommand::OutputEvent(ev));
             }
         }));
 
@@ -909,6 +916,7 @@ struct EngineActor {
     crossfade_pos: usize,
     last_position_publish: Instant,
     last_remote_pos_sync: Instant,
+    last_output_poll: Instant,
     last_published_spectrum: [f32; SPECTRUM_BANDS],
     attempted_prefetch_keys: Arc<Mutex<HashSet<String>>>,
     active_prefetch: Option<ActivePrefetchWorker>,
@@ -956,6 +964,7 @@ impl EngineActor {
             crossfade_pos: 0,
             last_position_publish: Instant::now(),
             last_remote_pos_sync: Instant::now(),
+            last_output_poll: Instant::now(),
             last_published_spectrum: [0.0; SPECTRUM_BANDS],
             attempted_prefetch_keys: Arc::new(Mutex::new(HashSet::new())),
             active_prefetch: None,
@@ -1351,51 +1360,57 @@ impl EngineActor {
                 self.abort_active_prefetch();
                 self.clear_attempted_prefetch_keys();
             }
-            EngineCommand::OutputEvent(ev) => match ev {
-                AudioOutputEvent::DeviceDisconnected => {
-                    self.paused_by_interrupt = false;
-                    if self.snapshot.status.is_playing() {
-                        self.pause_internal();
-                    } else if self.snapshot.status.is_loading() {
-                        self.pending_pause_after_load = true;
-                    }
-                }
-                AudioOutputEvent::SystemPause => {
-                    if self.snapshot.status.is_playing() {
-                        self.paused_by_interrupt = true;
-                        self.pause_internal();
-                    } else if self.snapshot.status.is_loading() {
-                        self.paused_by_interrupt = true;
-                        self.pending_pause_after_load = true;
-                    }
-                }
-                AudioOutputEvent::SystemResume => {
-                    if self.paused_by_interrupt
-                        && self.snapshot.status.is_paused()
-                        && self.decoder.is_some()
-                    {
-                        self.paused_by_interrupt = false;
-                        self.resume_internal();
-                    } else if self.paused_by_interrupt && self.snapshot.status.is_loading() {
-                        self.paused_by_interrupt = false;
-                        self.pending_pause_after_load = false;
-                    }
-                }
-                AudioOutputEvent::Duck => {
-                    self.ducked = true;
-                    self.atomics.set_volume(self.effective_volume());
-                }
-                AudioOutputEvent::Unduck => {
-                    self.ducked = false;
-                    self.atomics.set_volume(self.effective_volume());
-                }
-            },
+            EngineCommand::OutputEvent(ev) => {
+                self.handle_output_event(ev);
+            }
             EngineCommand::Shutdown => {
                 self.stop_internal();
                 return true;
             }
         }
         false
+    }
+
+    fn handle_output_event(&mut self, ev: AudioOutputEvent) {
+        match ev {
+            AudioOutputEvent::DeviceDisconnected | AudioOutputEvent::SystemStop => {
+                self.paused_by_interrupt = false;
+                if self.snapshot.status.is_playing() {
+                    self.pause_internal();
+                } else if self.snapshot.status.is_loading() {
+                    self.pending_pause_after_load = true;
+                }
+            }
+            AudioOutputEvent::SystemPause => {
+                if self.snapshot.status.is_playing() {
+                    self.paused_by_interrupt = true;
+                    self.pause_internal();
+                } else if self.snapshot.status.is_loading() {
+                    self.paused_by_interrupt = true;
+                    self.pending_pause_after_load = true;
+                }
+            }
+            AudioOutputEvent::SystemResume => {
+                if self.paused_by_interrupt
+                    && self.snapshot.status.is_paused()
+                    && self.decoder.is_some()
+                {
+                    self.paused_by_interrupt = false;
+                    self.resume_internal();
+                } else if self.paused_by_interrupt && self.snapshot.status.is_loading() {
+                    self.paused_by_interrupt = false;
+                    self.pending_pause_after_load = false;
+                }
+            }
+            AudioOutputEvent::Duck => {
+                self.ducked = true;
+                self.atomics.set_volume(self.effective_volume());
+            }
+            AudioOutputEvent::Unduck => {
+                self.ducked = false;
+                self.atomics.set_volume(self.effective_volume());
+            }
+        }
     }
 
     fn clear_ring_and_timeline(&mut self, base_position_ms: u64) {
@@ -1410,8 +1425,13 @@ impl EngineActor {
 
     fn ensure_output_started(&mut self, desired: OutputConfig) -> AudioResult<()> {
         if self.output_started {
-            let _ = self.output.resume();
-            return Ok(());
+            if self.output.resume().is_ok() {
+                self.last_output_poll = Instant::now();
+                return Ok(());
+            }
+            log::warn!("audio output resume failed in ensure_output_started; recreating stream");
+            let _ = self.output.stop();
+            self.output_started = false;
         }
 
         let ring = Arc::clone(&self.ring);
@@ -1507,6 +1527,7 @@ impl EngineActor {
 
         self.output_started = true;
         self.output_config = negotiated;
+        self.last_output_poll = Instant::now();
         self.snapshot.output_backend = self.output.backend_name().to_owned();
         self.atomics
             .sample_rate
@@ -1872,6 +1893,7 @@ impl EngineActor {
             return;
         }
         self.snapshot.status = PlaybackStatus::Playing;
+        self.last_output_poll = Instant::now();
         self.atomics.trigger_fade_in(12);
 
         // Prime ring buffer immediately before enabling playback so first callback never underruns.
@@ -1913,8 +1935,25 @@ impl EngineActor {
         self.atomics.trigger_fade_in(10);
         self.atomics.playing.store(true, Ordering::Release);
         if let Err(err) = self.output.resume() {
-            log::warn!("audio output resume failed: {err}");
+            log::warn!("audio output resume failed ({err}); recreating stream");
+            let _ = self.output.stop();
+            self.output_started = false;
+            if let Err(recreate_err) = self.ensure_output_started(self.output_config) {
+                log::warn!("audio output recreate failed after resume error: {recreate_err}");
+                self.atomics.playing.store(false, Ordering::Release);
+                self.snapshot.status = PlaybackStatus::Paused;
+                self.publish_snapshot();
+                self.remote.update_playback_full(
+                    RemotePlaybackStatus::Paused,
+                    self.snapshot.position_ms,
+                    self.snapshot.duration_ms,
+                    self.snapshot.buffered_ms,
+                );
+                self.last_remote_pos_sync = Instant::now();
+                return;
+            }
         }
+        self.last_output_poll = Instant::now();
         self.snapshot.status = PlaybackStatus::Playing;
         self.publish_snapshot();
         self.remote.update_playback_full(
@@ -1987,6 +2026,18 @@ impl EngineActor {
     }
 
     fn tick_audio(&mut self) {
+        if self.snapshot.status.is_playing()
+            && self.last_output_poll.elapsed() >= Duration::from_millis(200)
+        {
+            self.last_output_poll = Instant::now();
+            if let Some(ev) = self.output.poll_external_event() {
+                self.handle_output_event(ev);
+                if !self.snapshot.status.is_playing() {
+                    return;
+                }
+            }
+        }
+
         if self.snapshot.status.is_playing() {
             self.fill_decoder_buffer();
         }

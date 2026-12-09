@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
-use nsh_music_audio::{RemoteBackend, RemoteCommand, RemoteController};
+use nsh_music_audio::{RemoteBackend, RemoteController};
 use objc2::AnyThread;
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -21,10 +21,8 @@ use crate::apple_common::{AppleNowPlayingDriver, ApplePlatform, wrap_media_item_
 #[link(name = "AVFAudio", kind = "framework")]
 unsafe extern "C" {
     static AVAudioSessionInterruptionNotification: *const NSString;
-    static AVAudioSessionRouteChangeNotification: *const NSString;
     static AVAudioSessionInterruptionTypeKey: *const NSString;
     static AVAudioSessionInterruptionOptionKey: *const NSString;
-    static AVAudioSessionRouteChangeReasonKey: *const NSString;
 }
 
 #[link(name = "UIKit", kind = "framework")]
@@ -57,10 +55,10 @@ impl ApplePlatform for IosPlatform {
         wrap_media_item_artwork(img, sz)
     }
 
-    fn create_session_state(remote: &RemoteController) -> Self::SessionState {
+    fn create_session_state(_remote: &RemoteController) -> Self::SessionState {
         let audio_session_activated = Arc::new(AtomicBool::new(false));
         let notification_observers =
-            register_ios_audio_session_observers(remote, Arc::clone(&audio_session_activated));
+            register_ios_audio_session_observers(Arc::clone(&audio_session_activated));
         IosSessionState {
             notification_observers,
             audio_session_activated,
@@ -138,7 +136,6 @@ fn add_ios_notification_observer(
 }
 
 fn register_ios_audio_session_observers(
-    remote: &RemoteController,
     audio_session_activated: Arc<AtomicBool>,
 ) -> Vec<Retained<AnyObject>> {
     let mut observers = Vec::new();
@@ -155,9 +152,10 @@ fn register_ios_audio_session_observers(
         .as_deref()
         .map_or(std::ptr::null(), |q| q as *const AnyObject);
 
-    // Pause on audio session interruption began (phone call, Siri, alarm) and
-    // resume when interruption ends with `AVAudioSessionInterruptionOptionShouldResume`.
-    let remote_int = remote.clone();
+    // Track `AVAudioSession` activation across OS interruptions; playback pause/resume
+    // and AirPods/headset route-disconnect events are owned exclusively by
+    // `nsh_music_audio::output_monitor` via `AudioOutputEvent` so transient interrupt
+    // auto-resume state is never clobbered by duplicate `RemoteCommand::Pause/Play`.
     let activated_flag = Arc::clone(&audio_session_activated);
     let interruption_block = RcBlock::new(move |note_ptr: *mut AnyObject| {
         let Some(note) = (unsafe { note_ptr.as_ref() }) else {
@@ -180,7 +178,6 @@ fn register_ios_audio_session_observers(
             // AVAudioSessionInterruptionTypeBegan (1)
             1 => {
                 activated_flag.store(false, Ordering::Release);
-                remote_int.dispatch(RemoteCommand::Pause);
             }
             // AVAudioSessionInterruptionTypeEnded (0)
             0 => {
@@ -195,7 +192,6 @@ fn register_ios_audio_session_observers(
                 if opts.is_some_and(|v| v & 1 != 0) {
                     let activated = activate_ios_audio_session();
                     activated_flag.store(activated, Ordering::Release);
-                    remote_int.dispatch(RemoteCommand::Play);
                 }
             }
             _ => {}
@@ -207,37 +203,6 @@ fn register_ios_audio_session_observers(
         unsafe { AVAudioSessionInterruptionNotification },
         "AVAudioSessionInterruptionNotification",
         interruption_block,
-    ) {
-        observers.push(tok);
-    }
-
-    // Pause when headphones / AirPods are unplugged (`OldDeviceUnavailable` == 2).
-    let remote_route = remote.clone();
-    let route_block = RcBlock::new(move |note_ptr: *mut AnyObject| {
-        let Some(note) = (unsafe { note_ptr.as_ref() }) else {
-            return;
-        };
-        let user_info: Option<Retained<AnyObject>> = unsafe { msg_send![note, userInfo] };
-        let Some(user_info) = user_info else {
-            return;
-        };
-        let reason = unsafe {
-            notification_u64(
-                &user_info,
-                AVAudioSessionRouteChangeReasonKey,
-                "AVAudioSessionRouteChangeReasonKey",
-            )
-        };
-        if reason == Some(2) {
-            remote_route.dispatch(RemoteCommand::Pause);
-        }
-    });
-    if let Some(tok) = add_ios_notification_observer(
-        &nc,
-        queue_ptr,
-        unsafe { AVAudioSessionRouteChangeNotification },
-        "AVAudioSessionRouteChangeNotification",
-        route_block,
     ) {
         observers.push(tok);
     }

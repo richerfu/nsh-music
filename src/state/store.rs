@@ -650,6 +650,7 @@ pub struct AppStore {
     last_played_reported_id: Stored<Option<String>>,
     last_snapshot: Stored<Option<PlaybackSnapshot>>,
     pending_seek: Stored<Option<(u64, Instant)>>,
+    pending_play_intent: Stored<Option<(bool, Instant)>>,
     active_station_id: Stored<Option<String>>,
     pending_sign_in_prompt: Stored<PendingSignInSlot>,
     has_sign_in_prompt: Stored<Arc<AtomicBool>>,
@@ -1106,6 +1107,7 @@ impl AppStore {
             last_played_reported_id: stored(None),
             last_snapshot: stored(None),
             pending_seek: stored(None),
+            pending_play_intent: stored(None),
             active_station_id: stored(None),
             pending_sign_in_prompt: stored(pending_sign_in_prompt),
             has_sign_in_prompt: stored(has_sign_in_prompt),
@@ -2622,6 +2624,7 @@ impl AppStore {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.active_station_id.replace(None);
         self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
         self.audio.with(|a| {
             a.set_radio_refill(None);
             a.play_track(track.clone());
@@ -2649,6 +2652,7 @@ impl AppStore {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.active_station_id.replace(None);
         self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
         self.audio.with(|a| {
             a.set_radio_refill(None);
             a.play_queue(tracks.clone(), idx);
@@ -2850,6 +2854,7 @@ impl AppStore {
         self.last_played_reported_id.replace(None);
         self.last_snapshot.replace(None);
         self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
         self.spectrum_is_zero.replace(true);
         self.pending_remote_toggle_favorite
             .with(|f| f.store(false, Ordering::Release));
@@ -2904,8 +2909,18 @@ impl AppStore {
                 }
             }
         }
-        self.audio.with(|a| a.toggle_play());
         let next_playing = !currently_playing;
+        self.pending_play_intent
+            .replace(Some((next_playing, Instant::now())));
+        // Send explicit play/pause rather than blind toggle so an asynchronous
+        // external interruption arriving before the next 60ms UI poll cannot invert intent.
+        self.audio.with(|a| {
+            if next_playing {
+                a.play();
+            } else {
+                a.pause();
+            }
+        });
         batch(|| {
             self.is_playing.set(next_playing);
             self.playback_status.set(if next_playing {
@@ -2923,6 +2938,8 @@ impl AppStore {
     }
 
     pub fn pause(&self) {
+        self.pending_play_intent
+            .replace(Some((false, Instant::now())));
         self.audio.with(|a| a.pause());
         batch(|| {
             self.is_playing.set(false);
@@ -2933,6 +2950,7 @@ impl AppStore {
     pub fn next_track(&self) {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
         self.audio.with(|a| a.next_track());
         let q = self.queue.get_untracked();
         if q.is_empty() {
@@ -2957,6 +2975,7 @@ impl AppStore {
     pub fn prev_track(&self) {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
         self.audio.with(|a| a.prev_track());
         let q = self.queue.get_untracked();
         if q.is_empty() {
@@ -6141,10 +6160,39 @@ impl AppStore {
 
         let (snap, current_epoch) = self.audio.with(|a| (a.snapshot(), a.current_epoch()));
 
-        let snapshot_changed = snap.epoch >= current_epoch
-            && self.last_snapshot.with(|prev| prev.as_ref() != Some(&snap));
+        let epoch_fresh = snap.epoch >= current_epoch;
+        let snapshot_changed =
+            epoch_fresh && self.last_snapshot.with(|prev| prev.as_ref() != Some(&snap));
+        let engine_status_changed = snapshot_changed
+            && self
+                .last_snapshot
+                .with(|prev| prev.as_ref().is_none_or(|p| p.status != snap.status));
 
-        if snapshot_changed {
+        let suppress_optimistic = if epoch_fresh {
+            if let Some((desired_playing, at)) = self.pending_play_intent.with(|p| *p) {
+                if snap.status.is_playing() == desired_playing
+                    || engine_status_changed
+                    || at.elapsed() >= Duration::from_millis(350)
+                {
+                    self.pending_play_intent.replace(None);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let ui_status_drifted = epoch_fresh
+            && !suppress_optimistic
+            && (snap.current_track.is_some() || snap.status != PlaybackStatus::Stopped)
+            && (self.is_playing.get_untracked() != snap.status.is_playing()
+                || self.playback_status.with_untracked(|s| *s != snap.status));
+
+        if snapshot_changed || ui_status_drifted {
             let engine_has_track = snap.current_track.is_some();
             let engine_playing = snap.status.is_playing();
             let status_changed = self.playback_status.with_untracked(|s| *s != snap.status);
@@ -6169,15 +6217,17 @@ impl AppStore {
             let mut loop_mode_changed = false;
             batch(|| {
                 if engine_has_track || snap.status != PlaybackStatus::Stopped {
-                    if status_changed {
-                        self.playback_status.set(snap.status.clone());
-                        if let PlaybackStatus::Error(ref msg) = snap.status {
-                            log::warn!(target: "nsh_music_ui", "playback error: {msg}");
-                            playback_error_toast = Some(msg.clone());
+                    if !suppress_optimistic {
+                        if status_changed {
+                            self.playback_status.set(snap.status.clone());
+                            if let PlaybackStatus::Error(ref msg) = snap.status {
+                                log::warn!(target: "nsh_music_ui", "playback error: {msg}");
+                                playback_error_toast = Some(msg.clone());
+                            }
                         }
-                    }
-                    if self.is_playing.get_untracked() != engine_playing {
-                        self.is_playing.set(engine_playing);
+                        if self.is_playing.get_untracked() != engine_playing {
+                            self.is_playing.set(engine_playing);
+                        }
                     }
 
                     let skip_stale_pos = if let Some((target, at)) = self.pending_seek.with(|p| *p)
@@ -7053,6 +7103,7 @@ impl AppStore {
             last_played_reported_id: stored(None),
             last_snapshot: stored(None),
             pending_seek: stored(None),
+            pending_play_intent: stored(None),
             active_station_id: stored(None),
             pending_sign_in_prompt: stored(Arc::new(Mutex::new(None))),
             has_sign_in_prompt: stored(Arc::new(AtomicBool::new(false))),
@@ -8436,5 +8487,140 @@ mod tests {
 
         let mut app = nsh_testing::Headless::start(config).expect("start popup isolation test");
         app.wait_for("id:window-popup-isolation-ok").unwrap();
+    }
+
+    #[component]
+    fn ExternalInterruptUiSyncTestApp() -> impl IntoElement {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-external-interrupt-ui-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = AppStore::new_isolated_for_test(&root);
+
+        let wav_path = root.join("external-interrupt-test.wav");
+        {
+            let sample_rate: u32 = 8_000;
+            let num_samples: u32 = sample_rate * 3;
+            let data_bytes: u32 = num_samples * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            wav.resize(44 + data_bytes as usize, 0u8);
+            std::fs::write(&wav_path, &wav).expect("write test wav");
+        }
+
+        let track = Track {
+            id: "ext-int-1".into(),
+            source: LocalMusicSource::SOURCE_ID.into(),
+            name: "External Interrupt Track".into(),
+            duration: 3_000,
+            local_path: wav_path.to_string_lossy().into_owned(),
+            ..Track::default()
+        };
+        store.play_track(track);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            store.sync_from_audio_engine();
+            if store.playback_status.get_untracked() == PlaybackStatus::Playing
+                && store.is_playing.get_untracked()
+            {
+                let snap = store.audio.with(|a| a.snapshot());
+                if snap.status == PlaybackStatus::Playing {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(store.is_playing.get_untracked());
+        assert_eq!(
+            store.playback_status.get_untracked(),
+            PlaybackStatus::Playing
+        );
+
+        // External audio interrupts playback via RemoteController/AudioOutputEvent.
+        store.audio.with(|a| {
+            a.remote_controller()
+                .dispatch_output_event(nsh_music_audio::AudioOutputEvent::SystemStop);
+        });
+        let pause_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < pause_deadline {
+            store.sync_from_audio_engine();
+            if !store.is_playing.get_untracked()
+                && store.playback_status.get_untracked() == PlaybackStatus::Paused
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !store.is_playing.get_untracked(),
+            "UI is_playing must immediately become false after external SystemStop"
+        );
+        assert_eq!(
+            store.playback_status.get_untracked(),
+            PlaybackStatus::Paused
+        );
+
+        // Simulate optimistic UI drift where UI shows Playing while engine snapshot stayed Paused
+        // (same snapshot as `last_snapshot`) and the optimistic window has expired -> sync must reconcile.
+        store.is_playing.set(true);
+        store.playback_status.set(PlaybackStatus::Playing);
+        store
+            .pending_play_intent
+            .replace(Some((true, Instant::now() - Duration::from_secs(1))));
+        store.sync_from_audio_engine();
+        assert!(
+            !store.is_playing.get_untracked(),
+            "expired optimistic UI playing state must reconcile back to engine Paused"
+        );
+        assert_eq!(
+            store.playback_status.get_untracked(),
+            PlaybackStatus::Paused
+        );
+
+        store.audio.with(|a| a.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+
+        view()
+            .test_id("external-interrupt-ui-sync-ok")
+            .w(px(120.0))
+            .h(px(40.0))
+            .child(text("ok"))
+    }
+
+    #[test]
+    fn store_reconciles_ui_state_after_external_audio_interrupt() {
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(1280.0),
+            nsh_core::geometry::Points(800.0),
+        );
+        let root = nsh_testing::windowed_root::<ExternalInterruptUiSyncTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.test");
+        let env = nsh_engine::Environment {
+            window: viewport,
+            os: nsh_core::platform::Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..nsh_engine::Environment::default()
+        };
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+
+        let mut app = nsh_testing::Headless::start(config).expect("start external interrupt test");
+        app.wait_for("id:external-interrupt-ui-sync-ok").unwrap();
     }
 }

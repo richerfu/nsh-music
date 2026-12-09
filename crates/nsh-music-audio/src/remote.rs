@@ -4,6 +4,8 @@ use nsh_music_core::model::{RepeatMode, Track};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::output::{AudioOutputEvent, OutputEventCallback};
+
 /// Operating-system media control backend identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -308,6 +310,7 @@ struct RemoteControllerInner {
     driver: Mutex<Arc<dyn PlatformRemoteDriver>>,
     metadata: Mutex<NowPlayingMetadata>,
     handlers: Mutex<Vec<RemoteCommandHandler>>,
+    output_event_handlers: Mutex<Vec<OutputEventCallback>>,
     cmd_tx: broadcast::Sender<RemoteCommand>,
 }
 
@@ -362,6 +365,7 @@ impl RemoteController {
                 driver: Mutex::new(driver),
                 metadata: Mutex::new(NowPlayingMetadata::default()),
                 handlers: Mutex::new(Vec::new()),
+                output_event_handlers: Mutex::new(Vec::new()),
                 cmd_tx,
             }),
         }
@@ -684,6 +688,28 @@ impl RemoteController {
             .unwrap_or_default();
         for handler in handlers {
             handler(cmd);
+        }
+    }
+
+    /// Registers a synchronous handler invoked when a platform bridge raises an OS
+    /// audio focus / routing [`AudioOutputEvent`] (for example Android `AudioFocus`
+    /// changes or `ACTION_AUDIO_BECOMING_NOISY`).
+    pub fn on_output_event(&self, handler: OutputEventCallback) {
+        if let Ok(mut guard) = self.inner.output_event_handlers.lock() {
+            guard.push(handler);
+        }
+    }
+
+    /// Dispatches an OS audio focus / routing [`AudioOutputEvent`] to all registered handlers.
+    pub fn dispatch_output_event(&self, event: AudioOutputEvent) {
+        let handlers = self
+            .inner
+            .output_event_handlers
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for handler in handlers {
+            handler(event);
         }
     }
 }
