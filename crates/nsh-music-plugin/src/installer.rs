@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
 
-use crate::manifest::{ManifestError, PluginManifest, effective_host_version, is_valid_plugin_id};
+use crate::manifest::{
+    ManifestError, PluginManifest, PluginPermissions, effective_host_version, is_valid_plugin_id,
+    parse_version_numbers,
+};
 
 /// File recorded inside an installed GitHub plugin directory tracking its originating repo/version.
 pub const ORIGIN_FILE: &str = ".origin.json";
@@ -20,6 +23,16 @@ pub const ORIGIN_FILE: &str = ".origin.json";
 pub struct PluginOrigin {
     pub repo: String,
     pub version: String,
+}
+
+/// Resolved upstream release (or HEAD commit) for a GitHub-installed plugin,
+/// matching `mygo-music`'s `plugin.Release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRelease {
+    pub repo: String,
+    pub version: String,
+    pub archive_url: String,
 }
 
 /// Maximum uncompressed bytes extracted from a plugin ZIP archive (256 MiB).
@@ -97,6 +110,7 @@ pub struct PendingPluginInstall {
     pub plugin_root: PathBuf,
     pub network_hosts: Vec<String>,
     pub process_commands: Vec<String>,
+    pub permissions: PluginPermissions,
     pub is_update: bool,
 }
 
@@ -500,6 +514,83 @@ impl PluginInstaller {
         self.build_pending_install(&manifest, staging, plugin_root, source)
     }
 
+    /// Resolves the latest release tag (or HEAD commit short SHA when a repository has no releases)
+    /// for a GitHub plugin repository, matching `mygo-music`'s `plugin.Latest`.
+    pub fn latest_github_release(&self, repo: &str) -> Result<PluginRelease, InstallerError> {
+        self.latest_github_release_with_bases(
+            repo,
+            "https://api.github.com",
+            Some("https://github.com"),
+        )
+    }
+
+    /// Testable variant of [`Self::latest_github_release`] accepting custom API and web base URLs.
+    pub(crate) fn latest_github_release_with_bases(
+        &self,
+        repo: &str,
+        api_base: &str,
+        web_base: Option<&str>,
+    ) -> Result<PluginRelease, InstallerError> {
+        let parsed = GitHubRepoSpec::parse(repo)?;
+        let owner = parsed.owner;
+        let repo_name = parsed.repo;
+        let slug = format!("{owner}/{repo_name}");
+        let api_base = api_base.trim_end_matches('/').to_owned();
+        let web_base = web_base.map(|b| b.trim_end_matches('/').to_owned());
+
+        run_future_blocking(async move {
+            let client = build_installer_http_client(Duration::from_secs(15))?;
+            match fetch_latest_release_archive_from(
+                &client,
+                &api_base,
+                web_base.as_deref(),
+                &owner,
+                &repo_name,
+            )
+            .await
+            {
+                ReleaseLookup::Found(version, archive_url) => Ok(PluginRelease {
+                    repo: slug,
+                    version,
+                    archive_url,
+                }),
+                ReleaseLookup::NotFound => {
+                    let (short_sha, archive_url) =
+                        fetch_head_commit_archive_from(&client, &api_base, &owner, &repo_name)
+                            .await?;
+                    Ok(PluginRelease {
+                        repo: slug,
+                        version: short_sha,
+                        archive_url,
+                    })
+                }
+                ReleaseLookup::Error(err) => Err(InstallerError::Http(err)),
+            }
+        })
+    }
+
+    /// Downloads and stages a previously resolved [`PluginRelease`] without re-querying GitHub API,
+    /// matching `mygo-music`'s `plugin.FetchRelease`.
+    pub fn stage_from_release(
+        &self,
+        release: &PluginRelease,
+    ) -> Result<PendingPluginInstall, InstallerError> {
+        let parsed = GitHubRepoSpec::parse(&release.repo)?;
+        let url = release.archive_url.clone();
+        let zip_bytes = run_future_blocking(async move {
+            let client = build_installer_http_client(Duration::from_secs(60))?;
+            download_github_zip(&client, &url).await
+        })?;
+        self.stage_from_zip_bytes(
+            &zip_bytes,
+            InstallSource::GitHubRepo {
+                owner: parsed.owner,
+                repo: parsed.repo,
+                git_ref: release.version.clone(),
+            },
+        )
+    }
+
     /// Downloads and stages a GitHub plugin repository for confirmation before installing.
     pub fn stage_from_github(&self, spec: &str) -> Result<PendingPluginInstall, InstallerError> {
         let parsed = GitHubRepoSpec::parse(spec)?;
@@ -523,8 +614,9 @@ impl PluginInstaller {
                     }
                     ReleaseLookup::NotFound => {
                         // 2. When `/releases/latest` returns 404, fall back to `/commits/HEAD` + zipball.
-                        if let Some((short_sha, zipball_url)) = fetch_head_commit_archive(
+                        if let Ok((short_sha, zipball_url)) = fetch_head_commit_archive_from(
                             &client,
+                            "https://api.github.com",
                             &spec_for_task.owner,
                             &spec_for_task.repo,
                         )
@@ -533,7 +625,7 @@ impl PluginInstaller {
                             candidates.push((short_sha, zipball_url));
                         }
                     }
-                    ReleaseLookup::Error => {}
+                    ReleaseLookup::Error(_) => {}
                 }
                 // 3. Also inspect repository default branch in case it isn't `main` or `master`.
                 if let Some(default_branch) =
@@ -557,32 +649,10 @@ impl PluginInstaller {
 
             let mut last_err = String::from("no candidate URLs");
             for (git_ref, url) in candidates {
-                let accept = if url.contains("/releases/assets/") {
-                    "application/octet-stream"
-                } else if url.starts_with("https://api.github.com/") {
-                    "application/vnd.github+json"
-                } else {
-                    ""
-                };
-                match github_send_with_retry(&client, &url, accept, Duration::from_secs(60)).await {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                        Ok(bytes) if bytes.starts_with(b"PK") => {
-                            return Ok((git_ref, bytes.to_vec()));
-                        }
-                        Ok(bytes) => {
-                            last_err = format!(
-                                "{url}: downloaded payload ({} bytes) is not a valid ZIP archive",
-                                bytes.len()
-                            );
-                        }
-                        Err(e) => last_err = format!("{url}: {e}"),
-                    },
-                    Ok(resp) => {
-                        last_err = format!("{url}: HTTP {}", resp.status());
-                    }
-                    Err(e) => {
-                        last_err = format!("{url}: {e}");
-                    }
+                match download_github_zip(&client, &url).await {
+                    Ok(bytes) => return Ok((git_ref, bytes)),
+                    Err(InstallerError::Http(err)) => last_err = err,
+                    Err(err) => last_err = err.to_string(),
                 }
             }
             Err(InstallerError::Http(last_err))
@@ -604,6 +674,16 @@ impl PluginInstaller {
         pending: &PendingPluginInstall,
         granted: bool,
     ) -> Result<InstalledPluginMeta, InstallerError> {
+        self.confirm_staged_with_grant(pending, Some(granted))
+    }
+
+    /// Finalizes a previously staged plugin installation with an optional explicit grant override
+    /// (`None` preserves the existing plugin's grant state on updates).
+    pub fn confirm_staged_with_grant(
+        &self,
+        pending: &PendingPluginInstall,
+        granted: Option<bool>,
+    ) -> Result<InstalledPluginMeta, InstallerError> {
         let manifest = PluginManifest::from_dir(&pending.plugin_root)?;
         manifest.check_min_app_version(&effective_host_version())?;
         let _ = manifest.resolve_entry_path(&pending.plugin_root)?;
@@ -611,7 +691,7 @@ impl PluginInstaller {
             &manifest,
             &pending.plugin_root,
             pending.source.clone(),
-            Some(granted),
+            granted,
         );
         self.cleanup_staging_dir(&pending.staging_dir);
         res
@@ -622,83 +702,27 @@ impl PluginInstaller {
         self.cleanup_staging_dir(&pending.staging_dir);
     }
 
-    /// Checks whether a GitHub-installed plugin has a newer upstream version available.
-    pub fn check_github_update(&self, plugin_id: &str) -> Result<Option<String>, InstallerError> {
+    /// Resolves the GitHub origin (`repo` + tracked `version`) for an installed plugin if applicable.
+    pub fn plugin_github_origin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<PluginOrigin>, InstallerError> {
         let reg = self.load_registry()?;
         let meta = reg
             .plugins
             .iter()
             .find(|p| p.id == plugin_id)
             .ok_or_else(|| InstallerError::NotInstalled(plugin_id.to_owned()))?;
+        Ok(origin_for_installed_meta(meta))
+    }
 
-        let InstallSource::GitHubRepo {
-            owner,
-            repo,
-            git_ref,
-        } = &meta.source
-        else {
+    /// Checks whether a GitHub-installed plugin has a newer upstream release or commit available.
+    pub fn check_github_update(&self, plugin_id: &str) -> Result<Option<String>, InstallerError> {
+        let Some(origin) = self.plugin_github_origin(plugin_id)? else {
             return Ok(None);
         };
-
-        let origin = read_plugin_origin(&meta.dir);
-        let current_version = origin
-            .as_ref()
-            .filter(|o| !o.version.is_empty())
-            .map(|o| o.version.clone())
-            .unwrap_or_else(|| meta.version.clone());
-        let owner = owner.clone();
-        let repo = repo.clone();
-        let git_ref = git_ref.clone();
-
-        let remote_version = run_future_blocking(async move {
-            let client = build_installer_http_client(Duration::from_secs(15))?;
-
-            // 1. Probe `/releases/latest` 302 redirect first (zero `api.github.com` rate limit).
-            if let Some(tag) = fetch_latest_release_tag_via_redirect(&owner, &repo).await {
-                let clean = tag.trim().trim_start_matches(['v', 'V']).to_owned();
-                if !clean.is_empty() {
-                    return Ok(Some(clean));
-                }
-            }
-
-            // 2. Check `raw.githubusercontent.com` manifest directly (also zero REST API quota).
-            let candidates = [
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/plugin.json"),
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/main/plugin.json"),
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/master/plugin.json"),
-            ];
-            for url in candidates {
-                if let Ok(resp) = client.get(&url).send().await
-                    && resp.status().is_success()
-                    && let Ok(text) = resp.text().await
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(ver) = val.get("version").and_then(|v| v.as_str())
-                {
-                    return Ok(Some(ver.to_owned()));
-                }
-            }
-
-            // 3. Fallback to `api.github.com` (e.g. authenticated private repos or commit SHAs).
-            match fetch_latest_release_archive(&client, &owner, &repo).await {
-                ReleaseLookup::Found(tag, _) => {
-                    let clean = tag.trim().trim_start_matches(['v', 'V']).to_owned();
-                    if !clean.is_empty() {
-                        return Ok(Some(clean));
-                    }
-                }
-                ReleaseLookup::NotFound => {
-                    if let Some((short_sha, _)) =
-                        fetch_head_commit_archive(&client, &owner, &repo).await
-                    {
-                        return Ok(Some(short_sha));
-                    }
-                }
-                ReleaseLookup::Error => {}
-            }
-            Ok(None)
-        })?;
-
-        Ok(remote_version.filter(|v| !v.is_empty() && is_newer_version(&current_version, v)))
+        let release = self.latest_github_release(&origin.repo)?;
+        Ok(is_newer_version(&release.version, &origin.version).then_some(release.version))
     }
 
     /// Removes an installed plugin from disk and registry.
@@ -801,6 +825,15 @@ impl PluginInstaller {
                 let Ok(manifest) = PluginManifest::from_dir(&path) else {
                     continue;
                 };
+                let origin_source = read_plugin_origin(&path).and_then(|o| {
+                    GitHubRepoSpec::parse(&o.repo)
+                        .ok()
+                        .map(|spec| InstallSource::GitHubRepo {
+                            owner: spec.owner,
+                            repo: spec.repo,
+                            git_ref: o.version,
+                        })
+                });
                 if let Some(existing) = reg.plugins.iter_mut().find(|p| p.id == manifest.id) {
                     if existing.name != manifest.name
                         || existing.version != manifest.version
@@ -811,6 +844,14 @@ impl PluginInstaller {
                         existing.dir = path;
                         changed = true;
                     }
+                    if let Some(gh_source) = origin_source
+                        && (existing.source == InstallSource::Discovered
+                            || (matches!(existing.source, InstallSource::GitHubRepo { .. })
+                                && existing.source != gh_source))
+                    {
+                        existing.source = gh_source;
+                        changed = true;
+                    }
                 } else {
                     reg.plugins.push(InstalledPluginMeta {
                         id: manifest.id,
@@ -818,7 +859,7 @@ impl PluginInstaller {
                         version: manifest.version,
                         enabled: true,
                         granted: true,
-                        source: InstallSource::Discovered,
+                        source: origin_source.unwrap_or(InstallSource::Discovered),
                         dir: path,
                         installed_at: now_unix_secs(),
                     });
@@ -862,6 +903,11 @@ impl PluginInstaller {
         }
         let report = crate::compat::analyze_plugin_dir(&plugin_root)?;
         let compat = report.to_source_compat(true);
+        let permissions = manifest.effective_permissions();
+        let mut network_hosts = compat.network_hosts;
+        if manifest.declares_wildcard_network() && !network_hosts.iter().any(|h| h == "*") {
+            network_hosts.insert(0, "*".to_owned());
+        }
         let locales = crate::manifest::PluginLocales::load_from_dir(&plugin_root);
         let info = manifest.to_source_info(&locales, "zh-CN");
         let is_update = self
@@ -878,8 +924,9 @@ impl PluginInstaller {
             source,
             staging_dir,
             plugin_root,
-            network_hosts: compat.network_hosts,
+            network_hosts,
             process_commands: compat.process_commands,
+            permissions,
             is_update,
         })
     }
@@ -938,6 +985,22 @@ impl PluginInstaller {
         if dest_dir.exists() {
             let existing_repo = read_plugin_origin(&dest_dir)
                 .map(|o| o.repo)
+                .or_else(|| {
+                    self.load_registry().ok().and_then(|reg| {
+                        reg.plugins.into_iter().find_map(|p| {
+                            if p.id == manifest.id {
+                                match p.source {
+                                    InstallSource::GitHubRepo { owner, repo, .. } => {
+                                        Some(format!("{owner}/{repo}"))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                })
                 .unwrap_or_default();
             if existing_repo != incoming_repo {
                 return Err(InstallerError::OriginConflict {
@@ -970,17 +1033,37 @@ impl PluginInstaller {
             }
         }
 
-        // Replace existing plugin directory safely.
-        if dest_dir.exists() {
-            fs::remove_dir_all(&dest_dir).map_err(|source| InstallerError::Io {
+        // Replace existing plugin directory atomically via backup + rename-in + restore-on-failure,
+        // matching `mygo-music`'s `Pending.Install`.
+        let backup_dir = if dest_dir.exists() {
+            let backup = self.create_staging_dir(&format!("backup-{}", manifest.id))?;
+            let _ = fs::remove_dir_all(&backup);
+            fs::rename(&dest_dir, &backup).map_err(|source| {
+                let _ = fs::remove_dir_all(&temp_dest);
+                InstallerError::Io {
+                    path: dest_dir.clone(),
+                    source,
+                }
+            })?;
+            Some(backup)
+        } else {
+            None
+        };
+
+        if let Err(source) = fs::rename(&temp_dest, &dest_dir) {
+            let _ = fs::remove_dir_all(&temp_dest);
+            if let Some(backup) = backup_dir {
+                let _ = fs::rename(&backup, &dest_dir);
+            }
+            return Err(InstallerError::Io {
                 path: dest_dir.clone(),
                 source,
-            })?;
+            });
         }
-        fs::rename(&temp_dest, &dest_dir).map_err(|source| InstallerError::Io {
-            path: dest_dir.clone(),
-            source,
-        })?;
+
+        if let Some(backup) = backup_dir {
+            let _ = fs::remove_dir_all(&backup);
+        }
 
         let mut reg = self.load_registry()?;
         let (enabled, prev_granted) = reg
@@ -1056,32 +1139,95 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn is_newer_version(current: &str, candidate: &str) -> bool {
-    let parse_parts = |s: &str| -> Vec<u64> {
-        s.trim()
-            .trim_start_matches('v')
-            .split(['.', '-', '+'])
-            .take(4)
-            .filter_map(|p| p.parse::<u64>().ok())
-            .collect()
+/// Resolves the GitHub origin (`repo` + tracked `version`) for an installed plugin record,
+/// preferring `.origin.json` on disk and falling back to `InstallSource::GitHubRepo`.
+pub(crate) fn origin_for_installed_meta(meta: &InstalledPluginMeta) -> Option<PluginOrigin> {
+    if let Some(mut origin) = read_plugin_origin(&meta.dir) {
+        if origin.version.is_empty() {
+            origin.version = meta.version.clone();
+        }
+        return Some(origin);
+    }
+    match &meta.source {
+        InstallSource::GitHubRepo {
+            owner,
+            repo,
+            git_ref,
+        } => Some(PluginOrigin {
+            repo: format!("{owner}/{repo}"),
+            version: if git_ref.is_empty() {
+                meta.version.clone()
+            } else {
+                git_ref.clone()
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Reports whether upstream `latest` should be offered as an update over `installed`,
+/// matching `mygo-music`'s `plugin.IsNewer(latest, installed)`:
+///
+/// - Empty `latest` or identical trimmed strings -> `false`.
+/// - When both parse strictly as dot-separated numeric version tags (optional leading `v`/`V`),
+///   compares components numerically (`latest > installed`, zero-padded).
+/// - Otherwise (commit SHAs, prerelease labels, branch refs), any difference counts as newer.
+pub fn is_newer_version(latest: &str, installed: &str) -> bool {
+    let latest = latest.trim();
+    let installed = installed.trim();
+    if latest.is_empty() || latest == installed {
+        return false;
+    }
+    let parse_tag = |raw: &str| {
+        let stripped = raw
+            .strip_prefix('v')
+            .or_else(|| raw.strip_prefix('V'))
+            .unwrap_or(raw);
+        parse_version_numbers(stripped)
     };
-    let cur = parse_parts(current);
-    let cand = parse_parts(candidate);
-    if !cur.is_empty() && !cand.is_empty() {
-        let len = cur.len().max(cand.len());
+    if let (Some(a), Some(b)) = (parse_tag(latest), parse_tag(installed)) {
+        let len = a.len().max(b.len());
         for i in 0..len {
-            let a = *cur.get(i).unwrap_or(&0);
-            let b = *cand.get(i).unwrap_or(&0);
-            if b > a {
-                return true;
-            }
-            if b < a {
-                return false;
+            let x = *a.get(i).unwrap_or(&0);
+            let y = *b.get(i).unwrap_or(&0);
+            if x != y {
+                return x > y;
             }
         }
         return false;
     }
-    candidate.trim() != current.trim()
+    true
+}
+
+/// Reports whether `wants` asks for any network host or external process permission
+/// that was not already declared in `had`, matching `mygo-music`'s `asksForMore`.
+pub fn permissions_expanded(had: &PluginPermissions, wants: &PluginPermissions) -> bool {
+    permission_list_expanded(&had.network, &wants.network, true)
+        || permission_list_expanded(&had.process, &wants.process, false)
+}
+
+fn permission_list_expanded(had: &[String], wants: &[String], case_insensitive: bool) -> bool {
+    if had.iter().any(|h| h.trim() == "*") {
+        return false;
+    }
+    for w in wants {
+        let w = w.trim();
+        if w.is_empty() {
+            continue;
+        }
+        let already_had = had.iter().any(|h| {
+            let h = h.trim();
+            if case_insensitive {
+                h.eq_ignore_ascii_case(w)
+            } else {
+                h == w
+            }
+        });
+        if !already_had {
+            return true;
+        }
+    }
+    false
 }
 
 /// Finds `plugin.json` either directly in `dir` or inside a single top-level wrapper folder.
@@ -1414,15 +1560,47 @@ async fn fetch_latest_release_tag_from_url(url: &str) -> Option<String> {
     extract_github_release_tag(location)
 }
 
-async fn fetch_latest_release_tag_via_redirect(owner: &str, repo: &str) -> Option<String> {
-    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+async fn download_github_zip(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, InstallerError> {
+    let accept = if url.contains("/releases/assets/") {
+        "application/octet-stream"
+    } else if url.starts_with("https://api.github.com/") {
+        "application/vnd.github+json"
+    } else {
+        ""
+    };
+    match github_send_with_retry(client, url, accept, Duration::from_secs(60)).await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) if bytes.starts_with(b"PK") => Ok(bytes.to_vec()),
+            Ok(bytes) => Err(InstallerError::Http(format!(
+                "{url}: downloaded payload ({} bytes) is not a valid ZIP archive",
+                bytes.len()
+            ))),
+            Err(e) => Err(InstallerError::Http(format!("{url}: {e}"))),
+        },
+        Ok(resp) => Err(InstallerError::Http(format!(
+            "{url}: HTTP {}",
+            resp.status()
+        ))),
+        Err(e) => Err(InstallerError::Http(format!("{url}: {e}"))),
+    }
+}
+
+async fn fetch_latest_release_tag_via_redirect_from(
+    web_base: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<String> {
+    let url = format!("{web_base}/{owner}/{repo}/releases/latest");
     fetch_latest_release_tag_from_url(&url).await
 }
 
 enum ReleaseLookup {
     Found(String, String),
     NotFound,
-    Error,
+    Error(String),
 }
 
 async fn fetch_latest_release_archive(
@@ -1430,7 +1608,24 @@ async fn fetch_latest_release_archive(
     owner: &str,
     repo: &str,
 ) -> ReleaseLookup {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    fetch_latest_release_archive_from(
+        client,
+        "https://api.github.com",
+        Some("https://github.com"),
+        owner,
+        repo,
+    )
+    .await
+}
+
+async fn fetch_latest_release_archive_from(
+    client: &reqwest::Client,
+    api_base: &str,
+    web_base: Option<&str>,
+    owner: &str,
+    repo: &str,
+) -> ReleaseLookup {
+    let url = format!("{api_base}/repos/{owner}/{repo}/releases/latest");
     let resp = match github_send_with_retry(
         client,
         &url,
@@ -1440,30 +1635,36 @@ async fn fetch_latest_release_archive(
     .await
     {
         Ok(resp) => resp,
-        Err(_) => {
-            if let Some(tag) = fetch_latest_release_tag_via_redirect(owner, repo).await {
+        Err(err) => {
+            if let Some(wb) = web_base
+                && let Some(tag) = fetch_latest_release_tag_via_redirect_from(wb, owner, repo).await
+            {
                 return ReleaseLookup::Found(
                     tag.clone(),
                     format!("https://codeload.github.com/{owner}/{repo}/zip/refs/tags/{tag}"),
                 );
             }
-            return ReleaseLookup::Error;
+            return ReleaseLookup::Error(format!("{url}: {err}"));
         }
     };
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return ReleaseLookup::NotFound;
     }
     if !resp.status().is_success() {
-        if let Some(tag) = fetch_latest_release_tag_via_redirect(owner, repo).await {
+        let status = resp.status();
+        if let Some(wb) = web_base
+            && let Some(tag) = fetch_latest_release_tag_via_redirect_from(wb, owner, repo).await
+        {
             return ReleaseLookup::Found(
                 tag.clone(),
                 format!("https://codeload.github.com/{owner}/{repo}/zip/refs/tags/{tag}"),
             );
         }
-        return ReleaseLookup::Error;
+        return ReleaseLookup::Error(format!("{url}: HTTP {status}"));
     }
-    let Ok(val) = resp.json::<serde_json::Value>().await else {
-        return ReleaseLookup::Error;
+    let val = match resp.json::<serde_json::Value>().await {
+        Ok(val) => val,
+        Err(err) => return ReleaseLookup::Error(format!("{url}: invalid JSON: {err}")),
     };
     let Some(tag) = val
         .get("tag_name")
@@ -1472,11 +1673,11 @@ async fn fetch_latest_release_archive(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
     else {
-        return ReleaseLookup::Error;
+        return ReleaseLookup::Error(format!("{url}: missing tag_name in latest release"));
     };
 
     if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
-        let has_token = github_api_token().is_some();
+        let has_token = api_base == "https://api.github.com" && github_api_token().is_some();
         let zip_assets: Vec<(&str, &str)> = assets
             .iter()
             .filter_map(|a| {
@@ -1512,12 +1713,13 @@ async fn fetch_latest_release_archive(
     )
 }
 
-async fn fetch_head_commit_archive(
+async fn fetch_head_commit_archive_from(
     client: &reqwest::Client,
+    api_base: &str,
     owner: &str,
     repo: &str,
-) -> Option<(String, String)> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/commits/HEAD");
+) -> Result<(String, String), InstallerError> {
+    let url = format!("{api_base}/repos/{owner}/{repo}/commits/HEAD");
     let resp = github_send_with_retry(
         client,
         &url,
@@ -1525,19 +1727,26 @@ async fn fetch_head_commit_archive(
         Duration::from_secs(12),
     )
     .await
-    .ok()?;
+    .map_err(|e| InstallerError::Http(format!("{url}: {e}")))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(InstallerError::Http(format!(
+            "{url}: HTTP {}",
+            resp.status()
+        )));
     }
-    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let val = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| InstallerError::Http(format!("{url}: invalid JSON: {e}")))?;
     let sha = val
         .get("sha")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| InstallerError::Http(format!("{url}: missing commit sha")))?;
     let short_sha = sha[..sha.len().min(12)].to_owned();
-    let zipball = format!("https://api.github.com/repos/{owner}/{repo}/zipball/{sha}");
-    Some((short_sha, zipball))
+    let zipball = format!("{api_base}/repos/{owner}/{repo}/zipball/{sha}");
+    Ok((short_sha, zipball))
 }
 
 fn pick_platform_zip_asset<'a>(assets: &[(&'a str, &'a str)]) -> Option<(&'a str, &'a str)> {
@@ -1893,5 +2102,295 @@ mod tests {
                 .expect("redirect probe completes");
         assert_eq!(tag.as_deref(), Some("v1.4.2"));
         let _ = server.join();
+    }
+
+    #[test]
+    fn is_newer_version_matches_mygo_music_semantics() {
+        assert!(is_newer_version("v1.2.0", "v1.1.9"));
+        assert!(is_newer_version("1.10.0", "1.2.0"));
+        assert!(is_newer_version("v1.2.0.1", "v1.2.0"));
+        assert!(is_newer_version("V2.0.0", "1.9.9"));
+        assert!(!is_newer_version("v1.2.0", "1.2.0"));
+        assert!(!is_newer_version("v1.2.0", "v1.2.0"));
+        assert!(!is_newer_version("1.1.0", "1.2.0"));
+        assert!(!is_newer_version("", "1.0.0"));
+
+        // Non-numeric tags (prereleases, commit SHAs including leading-digit SHAs):
+        // any difference counts as newer; identical strings are not newer.
+        assert!(is_newer_version("1.2.3", "1.2.3-beta"));
+        assert!(is_newer_version("1.2.3-rc.2", "1.2.3-rc.1"));
+        assert!(!is_newer_version("1.2.3-beta", "1.2.3-beta"));
+        assert!(is_newer_version("1234abcd5678", "1234ef009999"));
+        assert!(!is_newer_version("1234abcd5678", "1234abcd5678"));
+        assert!(is_newer_version("v1.0.0", ""));
+    }
+
+    #[test]
+    fn permissions_expanded_matches_mygo_asks_for_more() {
+        let perms = |net: &[&str], proc: &[&str]| PluginPermissions {
+            network: net.iter().map(|s| (*s).to_owned()).collect(),
+            process: proc.iter().map(|s| (*s).to_owned()).collect(),
+        };
+
+        // Unchanged or narrowed permissions -> false.
+        assert!(!permissions_expanded(
+            &perms(&["api.example.com", "cdn.example.com"], &["ffmpeg"]),
+            &perms(&["API.EXAMPLE.COM"], &["ffmpeg"]),
+        ));
+        assert!(!permissions_expanded(&perms(&[], &[]), &perms(&[], &[])));
+
+        // Wildcard already granted -> adding specific entries is not an expansion.
+        assert!(!permissions_expanded(
+            &perms(&["*"], &["*"]),
+            &perms(&["new.example.com"], &["yt-dlp"]),
+        ));
+
+        // New network host -> true.
+        assert!(permissions_expanded(
+            &perms(&["api.example.com"], &[]),
+            &perms(&["api.example.com", "cdn.example.com"], &[]),
+        ));
+
+        // Escalating to wildcard -> true.
+        assert!(permissions_expanded(
+            &perms(&["api.example.com"], &[]),
+            &perms(&["*"], &[]),
+        ));
+
+        // New external process command -> true.
+        assert!(permissions_expanded(
+            &perms(&["api.example.com"], &["ffmpeg"]),
+            &perms(&["api.example.com"], &["ffmpeg", "yt-dlp"]),
+        ));
+    }
+
+    #[test]
+    fn latest_github_release_handles_release_commit_fallback_and_rate_limit() {
+        use std::io::Read as _;
+
+        let root = temp_test_dir("latest-release-mock");
+        let installer = PluginInstaller::new(&root).expect("installer");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock api");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let resp = match path {
+                    "/repos/alice/with-asset/releases/latest" => {
+                        let body = serde_json::json!({
+                            "tag_name": "v1.5.0",
+                            "zipball_url": format!("{base_srv}/zipball/v1.5.0"),
+                            "assets": [
+                                {
+                                    "name": "plugin-universal.zip",
+                                    "browser_download_url": format!("{base_srv}/assets/plugin-universal.zip")
+                                }
+                            ]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/repos/alice/no-release/releases/latest" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    "/repos/alice/no-release/commits/HEAD" => {
+                        let body = serde_json::json!({
+                            "sha": "abcdef0123456789fedcba9876543210abcdef01"
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/repos/alice/rate-limited/releases/latest" => {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    "/alice/rate-limited/releases/latest" => {
+                        "HTTP/1.1 302 Found\r\nLocation: https://github.com/alice/rate-limited/releases/tag/v2.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    "/repos/alice/broken/releases/latest" => {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    _ => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // 1. Release with universal zip asset.
+        let r1 = installer
+            .latest_github_release_with_bases("alice/with-asset", &base, Some(&base))
+            .expect("release with asset");
+        assert_eq!(r1.repo, "alice/with-asset");
+        assert_eq!(r1.version, "v1.5.0");
+        assert_eq!(
+            r1.archive_url,
+            format!("{base}/assets/plugin-universal.zip")
+        );
+
+        // 2. Repo without releases falls back to `/commits/HEAD` 12-char SHA.
+        let r2 = installer
+            .latest_github_release_with_bases("alice/no-release", &base, Some(&base))
+            .expect("commit fallback");
+        assert_eq!(r2.version, "abcdef012345");
+        assert_eq!(
+            r2.archive_url,
+            format!(
+                "{base}/repos/alice/no-release/zipball/abcdef0123456789fedcba9876543210abcdef01"
+            )
+        );
+
+        // 3. Rate-limited API falls back to web redirect `/releases/latest`.
+        let r3 = installer
+            .latest_github_release_with_bases("alice/rate-limited", &base, Some(&base))
+            .expect("redirect fallback on 403");
+        assert_eq!(r3.version, "v2.0.1");
+        assert_eq!(
+            r3.archive_url,
+            "https://codeload.github.com/alice/rate-limited/zip/refs/tags/v2.0.1"
+        );
+
+        // 4. Hard HTTP failure propagates error instead of silently reporting up-to-date.
+        let err = installer
+            .latest_github_release_with_bases("alice/broken", &base, None)
+            .expect_err("500 must error");
+        assert!(matches!(err, InstallerError::Http(_)), "got {err:?}");
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_from_release_and_discover_reconciles_origin_json() {
+        use std::io::Read as _;
+
+        let root = temp_test_dir("stage-release-origin");
+        let installer = PluginInstaller::new(&root).expect("installer");
+
+        let make_zip = |version: &str, hosts: &[&str]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut buf);
+                let opts = SimpleFileOptions::default();
+                let manifest = serde_json::json!({
+                    "id": "rel-demo",
+                    "name": "Release Demo",
+                    "version": version,
+                    "main": "index.js",
+                    "permissions": { "network": hosts }
+                });
+                zw.start_file("pkg/plugin.json", opts).unwrap();
+                zw.write_all(manifest.to_string().as_bytes()).unwrap();
+                zw.start_file("pkg/index.js", opts).unwrap();
+                zw.write_all(format!("export const VER = '{version}';").as_bytes())
+                    .unwrap();
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let zip_v1 = make_zip("1.0.0", &["api.demo.test"]);
+        let zip_v2 = make_zip("1.1.0", &["api.demo.test", "cdn.demo.test"]);
+        let zip_v2_srv = zip_v2.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock archive");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zip_v2_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&zip_v2_srv);
+        });
+
+        // Install v1.0.0 first.
+        let meta_v1 = installer
+            .install_from_zip_bytes(
+                &zip_v1,
+                InstallSource::GitHubRepo {
+                    owner: "alice".to_owned(),
+                    repo: "rel-demo".to_owned(),
+                    git_ref: "v1.0.0".to_owned(),
+                },
+            )
+            .expect("install v1");
+        assert_eq!(read_plugin_origin(&meta_v1.dir).unwrap().version, "v1.0.0");
+
+        // Stage v1.1.0 via `stage_from_release`.
+        let rel = PluginRelease {
+            repo: "alice/rel-demo".to_owned(),
+            version: "v1.1.0".to_owned(),
+            archive_url: format!("http://{addr}/rel-demo-v1.1.0.zip"),
+        };
+        let pending = installer.stage_from_release(&rel).expect("stage release");
+        assert!(pending.is_update);
+        assert_eq!(pending.version, "1.1.0");
+        assert_eq!(
+            pending.permissions.network,
+            vec!["api.demo.test".to_owned(), "cdn.demo.test".to_owned()]
+        );
+
+        let meta_v2 = installer
+            .confirm_staged_with_grant(&pending, None)
+            .expect("apply release");
+        assert_eq!(meta_v2.version, "1.1.0");
+        assert_eq!(read_plugin_origin(&meta_v2.dir).unwrap().version, "v1.1.0");
+        assert!(
+            fs::read_to_string(meta_v2.dir.join("index.js"))
+                .unwrap()
+                .contains("1.1.0")
+        );
+
+        // Removing registry.json and running discover_plugins() reconciles `.origin.json` back to GitHubRepo.
+        let _ = fs::remove_file(root.join("registry.json"));
+        let discovered = installer.discover_plugins().expect("discover");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(
+            discovered[0].source,
+            InstallSource::GitHubRepo {
+                owner: "alice".to_owned(),
+                repo: "rel-demo".to_owned(),
+                git_ref: "v1.1.0".to_owned(),
+            }
+        );
+
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -154,7 +154,13 @@ fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
     match modal {
         ActiveModal::None => SharedString::default(),
         ActiveModal::InstallPlugin => store.t("dialog.install_plugin.title"),
-        ActiveModal::ConfirmPluginInstall { .. } => store.t("plugins.confirm_install.title"),
+        ActiveModal::ConfirmPluginInstall { pending } => {
+            if pending.is_update {
+                store.t("plugins.confirm_update.title")
+            } else {
+                store.t("plugins.confirm_install.title")
+            }
+        }
         ActiveModal::PluginConfig { .. } => store.t("dialog.plugin_config.title"),
         ActiveModal::QrSignIn { .. } => store.t("dialog.qr_sign_in.title"),
         ActiveModal::WebSignIn { title, .. } => {

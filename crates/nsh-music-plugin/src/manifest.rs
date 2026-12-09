@@ -507,6 +507,23 @@ impl PluginManifest {
         out
     }
 
+    /// Returns the normalized declared permission set (`network` merging `domains` and
+    /// `permissions.network`, preserving `"*"`, and `process` merging `commands` and
+    /// `permissions.process`, preserving `"*"`).
+    pub fn effective_permissions(&self) -> PluginPermissions {
+        let mut network = Vec::new();
+        for host in self.domains.iter().chain(self.permissions.network.iter()) {
+            let h = host.trim();
+            if !h.is_empty() && !network.iter().any(|x| x == h) {
+                network.push(h.to_owned());
+            }
+        }
+        PluginPermissions {
+            network,
+            process: self.all_process_commands(),
+        }
+    }
+
     /// Reports whether `command` is permitted by this manifest's declared process permissions
     /// (`permissions.process` and legacy `commands`), matching `mygo-music`'s `Programs.Allows`.
     pub fn allows_process(&self, plugin_dir: &Path, command: &str) -> bool {
