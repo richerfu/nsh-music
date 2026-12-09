@@ -134,6 +134,7 @@ pub(crate) mod decision {
             IOS_INTERRUPTION_ENDED if (options & IOS_INTERRUPTION_OPTION_SHOULD_RESUME) != 0 => {
                 Some(AudioOutputEvent::SystemResume)
             }
+            IOS_INTERRUPTION_ENDED => Some(AudioOutputEvent::SystemStop),
             _ => None,
         }
     }
@@ -713,6 +714,8 @@ mod platform {
 
         pub(crate) fn set_active(&mut self, _active: bool) {}
 
+        pub(crate) fn prepare_resume(&mut self) {}
+
         pub(crate) fn poll_interval(&self, _stream_running: bool) -> Option<Duration> {
             None
         }
@@ -898,6 +901,10 @@ mod platform {
         }
 
         pub(crate) fn set_active(&mut self, _active: bool) {}
+
+        pub(crate) fn prepare_resume(&mut self) {
+            configure_ios_audio_session();
+        }
 
         pub(crate) fn poll_interval(&self, _stream_running: bool) -> Option<Duration> {
             None
@@ -1134,6 +1141,8 @@ mod platform {
 
         pub(crate) fn set_active(&mut self, _active: bool) {}
 
+        pub(crate) fn prepare_resume(&mut self) {}
+
         pub(crate) fn poll_interval(&self, _stream_running: bool) -> Option<Duration> {
             None
         }
@@ -1197,6 +1206,8 @@ mod platform {
                 self.watcher.reset(current_default_device_name());
             }
         }
+
+        pub(crate) fn prepare_resume(&mut self) {}
 
         pub(crate) fn poll_interval(&self, stream_running: bool) -> Option<Duration> {
             if stream_running {
@@ -1395,6 +1406,8 @@ mod platform {
             }
         }
 
+        pub(crate) fn prepare_resume(&mut self) {}
+
         pub(crate) fn poll_interval(&self, stream_running: bool) -> Option<Duration> {
             if stream_running || self.state.is_paused_for_call() {
                 Some(POLL_INTERVAL)
@@ -1443,6 +1456,8 @@ mod platform {
         }
 
         pub(crate) fn set_active(&mut self, _active: bool) {}
+
+        pub(crate) fn prepare_resume(&mut self) {}
 
         pub(crate) fn poll_interval(&self, _stream_running: bool) -> Option<Duration> {
             None
@@ -1549,8 +1564,11 @@ mod tests {
             ),
             Some(AudioOutputEvent::SystemResume)
         );
-        // Interruption ended without ShouldResume bit -> stay paused.
-        assert_eq!(ios_eval_interruption(IOS_INTERRUPTION_ENDED, 0), None);
+        // Interruption ended without ShouldResume bit -> permanent stop (never auto-resume).
+        assert_eq!(
+            ios_eval_interruption(IOS_INTERRUPTION_ENDED, 0),
+            Some(AudioOutputEvent::SystemStop)
+        );
     }
 
     #[test]

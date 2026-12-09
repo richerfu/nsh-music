@@ -24,8 +24,12 @@ impl Default for OutputConfig {
 /// Hardware or OS-level audio focus / routing events raised by [`AudioOutput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioOutputEvent {
-    /// System audio focus requested pause/stop/mute (phone call, another media app, etc.).
+    /// System audio focus requested transient pause/mute (phone call, voice message, etc.);
+    /// playback may auto-resume on a matching [`Self::SystemResume`].
     SystemPause,
+    /// System audio focus was permanently lost (another media/video app took focus, or the OS
+    /// stopped/invalidated the hardware stream). Playback must pause and NEVER auto-resume.
+    SystemStop,
     /// System audio focus signaled that a transient interruption ended and playback may resume.
     SystemResume,
     /// Active audio output device disconnected (Bluetooth headphones, wired headset, USB DAC).
@@ -69,6 +73,12 @@ pub trait AudioOutput: Send {
     fn is_running(&self) -> bool;
     fn backend_name(&self) -> &'static str;
     fn set_event_callback(&mut self, _callback: Option<OutputEventCallback>) {}
+    /// Polls the backend for external hardware/OS state transitions (for example,
+    /// when the OS forcibly pauses, stops, or invalidates the native audio stream
+    /// without delivering an interrupt callback).
+    fn poll_external_event(&mut self) -> Option<AudioOutputEvent> {
+        None
+    }
 }
 
 /// Headless / software-paced audio output for tests, CI environments, and systems without
@@ -375,6 +385,9 @@ mod cpal_impl {
                                 let _ = reply.send(res);
                             }
                             CpalCmd::Resume(reply) => {
+                                if let Some(ref mut m) = monitor {
+                                    m.prepare_resume();
+                                }
                                 let res = if let Some(ref stream) = active_stream {
                                     stream
                                         .play()
@@ -601,12 +614,13 @@ pub use cpal_impl::CpalOutput;
 
 #[cfg(target_env = "ohos")]
 mod ohos_impl {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ohos_audio_binding::{
         AudioDataCallbackResult, AudioRenderer, AudioStreamBuilder, DeviceChangeReason,
         EncodingType, InterruptForceType, InterruptHint, InterruptMode, LatencyMode, SampleFormat,
-        StreamUsage,
+        StreamState, StreamUsage,
     };
 
     use super::{AudioOutput, AudioOutputEvent, OutputConfig, OutputEventCallback, RenderCallback};
@@ -616,7 +630,7 @@ mod ohos_impl {
     /// (`OH_AudioRenderer`).
     pub struct OhosAudioOutput {
         renderer: Option<AudioRenderer>,
-        running: bool,
+        running: Arc<AtomicBool>,
         event_cb: Arc<Mutex<Option<OutputEventCallback>>>,
     }
 
@@ -630,7 +644,7 @@ mod ohos_impl {
         pub fn new() -> Self {
             Self {
                 renderer: None,
-                running: false,
+                running: Arc::new(AtomicBool::new(false)),
                 event_cb: Arc::new(Mutex::new(None)),
             }
         }
@@ -669,6 +683,25 @@ mod ohos_impl {
                 log::warn!("OHAudio interrupt_mode(Share) failed: {err}");
             }
 
+            let mut scratch = Vec::<f32>::with_capacity(4096);
+            builder
+                .write_data_callback(move |bytes: &mut [u8]| {
+                    let sample_count = bytes.len() / 4;
+                    if sample_count == 0 {
+                        return AudioDataCallbackResult::Invalid;
+                    }
+                    scratch.resize(sample_count, 0.0);
+                    scratch.fill(0.0);
+                    render(&mut scratch);
+                    for (dst, &sample) in
+                        bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
+                    {
+                        *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
+                    }
+                    AudioDataCallbackResult::Valid
+                })
+                .map_err(|e| AudioError::Output(format!("OHAudio callback setup failed: {e}")))?;
+
             let device_cb = Arc::clone(&self.event_cb);
             if let Err(err) = builder.output_device_change_callback(move |reason| match reason {
                 DeviceChangeReason::OldDeviceUnavailable => {
@@ -685,12 +718,23 @@ mod ohos_impl {
             }
 
             let interrupt_cb = Arc::clone(&self.event_cb);
+            let interrupt_running = Arc::clone(&self.running);
             if let Err(err) =
                 builder.interrupt_callback(move |force: InterruptForceType, hint: InterruptHint| {
                     let event = match hint {
-                        InterruptHint::Pause | InterruptHint::Stop | InterruptHint::Mute => {
+                        InterruptHint::Pause | InterruptHint::Mute => {
+                            if force == InterruptForceType::Force {
+                                interrupt_running.store(false, Ordering::Release);
+                            }
                             log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemPause");
                             Some(AudioOutputEvent::SystemPause)
+                        }
+                        InterruptHint::Stop => {
+                            if force == InterruptForceType::Force {
+                                interrupt_running.store(false, Ordering::Release);
+                            }
+                            log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemStop");
+                            Some(AudioOutputEvent::SystemStop)
                         }
                         InterruptHint::Resume | InterruptHint::Unmute => {
                             log::info!("OHAudio interrupt ({force:?}, {hint:?}) -> SystemResume");
@@ -719,30 +763,17 @@ mod ohos_impl {
                 log::warn!("OHAudio interrupt_callback setup failed: {err}");
             }
 
-            if let Err(err) = builder.error_callback(|err| {
-                log::warn!("OHAudio renderer error: {err}");
+            let error_cb = Arc::clone(&self.event_cb);
+            let error_running = Arc::clone(&self.running);
+            if let Err(err) = builder.error_callback(move |err| {
+                log::warn!("OHAudio renderer error ({err}) -> SystemStop");
+                error_running.store(false, Ordering::Release);
+                if let Some(cb) = error_cb.lock().ok().and_then(|g| g.clone()) {
+                    cb(AudioOutputEvent::SystemStop);
+                }
             }) {
                 log::warn!("OHAudio error_callback setup failed: {err}");
             }
-
-            let mut scratch = Vec::<f32>::with_capacity(4096);
-            builder
-                .write_data_callback(move |bytes: &mut [u8]| {
-                    let sample_count = bytes.len() / 4;
-                    if sample_count == 0 {
-                        return AudioDataCallbackResult::Invalid;
-                    }
-                    scratch.resize(sample_count, 0.0);
-                    scratch.fill(0.0);
-                    render(&mut scratch);
-                    for (dst, &sample) in
-                        bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
-                    {
-                        *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
-                    }
-                    AudioDataCallbackResult::Valid
-                })
-                .map_err(|e| AudioError::Output(format!("OHAudio callback setup failed: {e}")))?;
 
             let mut renderer = builder
                 .build()
@@ -760,7 +791,7 @@ mod ohos_impl {
                 .map_err(|e| AudioError::Output(format!("OHAudio start failed: {e}")))?;
 
             self.renderer = Some(renderer);
-            self.running = true;
+            self.running.store(true, Ordering::Release);
             Ok(OutputConfig {
                 sample_rate: actual_rate,
                 channels: actual_channels,
@@ -768,23 +799,68 @@ mod ohos_impl {
         }
 
         fn pause(&mut self) -> AudioResult<()> {
+            self.running.store(false, Ordering::Release);
             if let Some(ref mut renderer) = self.renderer {
-                renderer
-                    .pause()
-                    .map_err(|e| AudioError::Output(format!("OHAudio pause failed: {e}")))?;
+                match renderer.state() {
+                    Ok(StreamState::Running) => {
+                        if let Err(err) = renderer.pause() {
+                            // The OS may have already force-paused or force-stopped the stream
+                            // concurrently; check state before treating ILLEGAL_STATE as an error.
+                            let already_inactive = matches!(
+                                renderer.state(),
+                                Ok(StreamState::Paused
+                                    | StreamState::Stopped
+                                    | StreamState::Prepared
+                                    | StreamState::Released)
+                            );
+                            if !already_inactive {
+                                return Err(AudioError::Output(format!(
+                                    "OHAudio pause failed: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(
+                        StreamState::Paused
+                        | StreamState::Stopped
+                        | StreamState::Prepared
+                        | StreamState::New,
+                    ) => {}
+                    Ok(StreamState::Released | StreamState::Invalid) | Err(_) => {
+                        self.renderer = None;
+                    }
+                }
             }
-            self.running = false;
             Ok(())
         }
 
         fn resume(&mut self) -> AudioResult<()> {
-            if let Some(ref mut renderer) = self.renderer {
-                renderer
-                    .start()
-                    .map_err(|e| AudioError::Output(format!("OHAudio resume failed: {e}")))?;
-                self.running = true;
+            let Some(ref mut renderer) = self.renderer else {
+                self.running.store(false, Ordering::Release);
+                return Err(AudioError::Output(
+                    "OHAudio renderer is not initialized".into(),
+                ));
+            };
+            match renderer.state() {
+                Ok(StreamState::Running) => {
+                    self.running.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Ok(StreamState::Prepared | StreamState::Paused | StreamState::Stopped) => {
+                    renderer
+                        .start()
+                        .map_err(|e| AudioError::Output(format!("OHAudio resume failed: {e}")))?;
+                    self.running.store(true, Ordering::Release);
+                    Ok(())
+                }
+                other => {
+                    self.renderer = None;
+                    self.running.store(false, Ordering::Release);
+                    Err(AudioError::Output(format!(
+                        "OHAudio renderer not resumable (state={other:?})"
+                    )))
+                }
             }
-            Ok(())
         }
 
         fn stop(&mut self) -> AudioResult<()> {
@@ -793,12 +869,12 @@ mod ohos_impl {
                 let _ = renderer.flush();
                 let _ = renderer.close();
             }
-            self.running = false;
+            self.running.store(false, Ordering::Release);
             Ok(())
         }
 
         fn is_running(&self) -> bool {
-            self.running
+            self.running.load(Ordering::Acquire)
         }
 
         fn backend_name(&self) -> &'static str {
@@ -808,6 +884,39 @@ mod ohos_impl {
         fn set_event_callback(&mut self, callback: Option<OutputEventCallback>) {
             if let Ok(mut guard) = self.event_cb.lock() {
                 *guard = callback;
+            }
+        }
+
+        fn poll_external_event(&mut self) -> Option<AudioOutputEvent> {
+            if !self.running.load(Ordering::Acquire) {
+                return None;
+            }
+            let Some(ref mut renderer) = self.renderer else {
+                self.running.store(false, Ordering::Release);
+                return Some(AudioOutputEvent::SystemStop);
+            };
+            match renderer.state() {
+                Ok(StreamState::Running) => None,
+                Ok(StreamState::Paused) => {
+                    self.running.store(false, Ordering::Release);
+                    log::info!(
+                        "OHAudio external pause detected via OH_AudioRenderer_GetCurrentState -> SystemPause"
+                    );
+                    Some(AudioOutputEvent::SystemPause)
+                }
+                Ok(StreamState::Stopped | StreamState::Prepared | StreamState::New) => {
+                    self.running.store(false, Ordering::Release);
+                    log::info!(
+                        "OHAudio external stop detected via OH_AudioRenderer_GetCurrentState -> SystemStop"
+                    );
+                    Some(AudioOutputEvent::SystemStop)
+                }
+                Ok(StreamState::Released | StreamState::Invalid) | Err(_) => {
+                    self.renderer = None;
+                    self.running.store(false, Ordering::Release);
+                    log::warn!("OHAudio renderer invalidated externally -> SystemStop");
+                    Some(AudioOutputEvent::SystemStop)
+                }
             }
         }
     }
