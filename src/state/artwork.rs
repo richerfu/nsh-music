@@ -784,6 +784,11 @@ mod tests {
         let fb_path = super::resolve_local_uri(fb.uri.as_str())
             .expect("fallback SVG must exist on disk after recreating cache_dir");
         assert!(fb_path.is_file());
+        let svg_text = std::fs::read_to_string(&fb_path).expect("read fallback SVG");
+        assert!(
+            svg_text.contains(r#"width="400" height="400""#),
+            "fallback SVG must specify explicit pixel dimensions"
+        );
 
         loader.write_accent_sidecar("seed-key", accent);
         assert!(loader.read_accent_sidecar("seed-key").is_some());

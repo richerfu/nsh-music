@@ -518,6 +518,7 @@ impl AudioEngine {
         let worker_signals = Arc::clone(&signals);
         let worker_handle = thread::Builder::new()
             .name("nsh-audio-engine".into())
+            .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 let mut actor = EngineActor::new(
                     config,
@@ -1448,7 +1449,7 @@ impl EngineActor {
         // The audio render callback owns `DspProcessor` exclusively (zero mutex around DSP/FFT),
         // uses non-blocking `try_lock` solely for a sub-microsecond bulk ring memcpy, and
         // communicates all telemetry & controls via lock-free atomics.
-        let mut dsp = DspProcessor::new(initial_dsp_cfg);
+        let mut dsp = Box::new(DspProcessor::new(initial_dsp_cfg));
         let mut seen_dsp_gen = 0u64;
         let mut seen_rate = desired.sample_rate;
         let mut seen_channels = desired.channels;
@@ -2133,13 +2134,13 @@ impl EngineActor {
                 break;
             };
             self.pcm_scratch.clear();
-            let spec = decoder.spec();
             match decoder.read_pcm(&mut self.pcm_scratch) {
                 Ok(0) => {
                     self.atomics.decoder_eof.store(true, Ordering::Release);
                     break;
                 }
                 Ok(_) => {
+                    let spec = decoder.spec();
                     self.resampled_scratch.clear();
                     convert_pcm(
                         &self.pcm_scratch,

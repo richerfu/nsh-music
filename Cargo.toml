@@ -96,7 +96,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "json",
 ] }
-ohos-audio-binding = { version = "0.1", default-features = false, features = ["api-20"] }
+ohos-audio-binding = { version = "0.1.2", default-features = false, features = ["api-20"] }
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 

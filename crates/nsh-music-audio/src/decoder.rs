@@ -642,7 +642,8 @@ pub mod symphonia_impl {
             let active_params = decoder.codec_params();
             let sample_rate = active_params
                 .sample_rate
-                .or(codec_params.sample_rate)
+                .filter(|&r| r > 0)
+                .or(codec_params.sample_rate.filter(|&r| r > 0))
                 .unwrap_or(44_100);
             let channels = active_params
                 .channels
@@ -845,7 +846,9 @@ pub mod symphonia_impl {
                 };
 
                 let decoded_spec = *decoded.spec();
-                self.spec.sample_rate = decoded_spec.rate;
+                if decoded_spec.rate > 0 {
+                    self.spec.sample_rate = decoded_spec.rate;
+                }
                 self.spec.channels = decoded_spec.channels.count().max(1) as u16;
 
                 let needed_capacity = decoded.capacity() as u64;

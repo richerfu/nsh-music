@@ -785,7 +785,7 @@ pub fn muted_backdrop_accent_from_rgb(hex24: u32) -> Hsla {
 pub fn fallback_cover_svg(seed: &str) -> String {
     let (hex_a, hex_b) = fallback_cover_hex_pair(seed);
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="{hex_a}"/>

@@ -612,6 +612,47 @@ mod cpal_impl {
 #[cfg(not(any(target_arch = "wasm32", target_env = "ohos")))]
 pub use cpal_impl::CpalOutput;
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OhosPcmFormat {
+    F32Le,
+    S16Le,
+}
+
+/// Standard sampling rates accepted by HarmonyOS `OH_AudioStreamBuilder_SetSamplingRate`.
+#[allow(dead_code)]
+const OHOS_STANDARD_SAMPLE_RATES: &[u32] = &[
+    8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000, 88_200, 96_000,
+    176_400, 192_000,
+];
+
+/// Builds an ordered list of `(sample_rate, channels, format)` candidates for
+/// `OH_AudioRenderer` creation, normalizing exotic/multi-channel local files and
+/// falling back cleanly to 48 kHz stereo and `S16Le` if hardware rejects `F32Le`
+/// or hi-res rates (leaving resampling/downmixing to `EngineActor::convert_pcm`).
+#[allow(dead_code)]
+fn ohos_candidate_configs(spec: OutputConfig) -> Vec<(u32, u16, OhosPcmFormat)> {
+    let req_rate = if OHOS_STANDARD_SAMPLE_RATES.contains(&spec.sample_rate) {
+        spec.sample_rate
+    } else {
+        48_000
+    };
+    let req_ch = spec.channels.clamp(1, 2);
+
+    let mut out = Vec::with_capacity(4);
+    for fmt in [OhosPcmFormat::F32Le, OhosPcmFormat::S16Le] {
+        let primary = (req_rate, req_ch, fmt);
+        if !out.contains(&primary) {
+            out.push(primary);
+        }
+        let fallback = (48_000, 2, fmt);
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
 #[cfg(target_env = "ohos")]
 mod ohos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -623,11 +664,14 @@ mod ohos_impl {
         StreamState, StreamUsage,
     };
 
-    use super::{AudioOutput, AudioOutputEvent, OutputConfig, OutputEventCallback, RenderCallback};
+    use super::{
+        AudioOutput, AudioOutputEvent, OhosPcmFormat, OutputConfig, OutputEventCallback,
+        RenderCallback, ohos_candidate_configs,
+    };
     use crate::{AudioError, AudioResult};
 
     /// HarmonyOS / OpenHarmony Tier-1 audio output wrapping `ohos-audio-binding`
-    /// (`OH_AudioRenderer`).
+    /// (`OH_AudioRenderer`, `>= 0.1.2` with unified `userData` callback storage).
     pub struct OhosAudioOutput {
         renderer: Option<AudioRenderer>,
         running: Arc<AtomicBool>,
@@ -648,26 +692,28 @@ mod ohos_impl {
                 event_cb: Arc::new(Mutex::new(None)),
             }
         }
-    }
 
-    impl AudioOutput for OhosAudioOutput {
-        fn start(
-            &mut self,
-            spec: OutputConfig,
-            mut render: RenderCallback,
-        ) -> AudioResult<OutputConfig> {
-            self.stop()?;
-
+        fn try_start_candidate(
+            &self,
+            rate: u32,
+            channels: u16,
+            fmt: OhosPcmFormat,
+            render_slot: &Arc<Mutex<Option<RenderCallback>>>,
+        ) -> AudioResult<(AudioRenderer, OutputConfig)> {
             let mut builder = AudioStreamBuilder::new_renderer()
                 .map_err(|e| AudioError::Output(format!("OHAudio builder create failed: {e}")))?;
             builder
-                .sampling_rate(spec.sample_rate as i32)
+                .sampling_rate(rate as i32)
                 .map_err(|e| AudioError::Output(format!("OHAudio sampling_rate failed: {e}")))?;
             builder
-                .channel_count(spec.channels as i32)
+                .channel_count(channels as i32)
                 .map_err(|e| AudioError::Output(format!("OHAudio channel_count failed: {e}")))?;
+            let native_fmt = match fmt {
+                OhosPcmFormat::F32Le => SampleFormat::F32Le,
+                OhosPcmFormat::S16Le => SampleFormat::S16Le,
+            };
             builder
-                .sample_format(SampleFormat::F32Le)
+                .sample_format(native_fmt)
                 .map_err(|e| AudioError::Output(format!("OHAudio sample_format failed: {e}")))?;
             builder
                 .encoding_type(EncodingType::Raw)
@@ -683,20 +729,51 @@ mod ohos_impl {
                 log::warn!("OHAudio interrupt_mode(Share) failed: {err}");
             }
 
+            let cb_render_slot = Arc::clone(render_slot);
+            let mut local_render: Option<RenderCallback> = None;
             let mut scratch = Vec::<f32>::with_capacity(4096);
             builder
                 .write_data_callback(move |bytes: &mut [u8]| {
-                    let sample_count = bytes.len() / 4;
-                    if sample_count == 0 {
-                        return AudioDataCallbackResult::Invalid;
-                    }
-                    scratch.resize(sample_count, 0.0);
-                    scratch.fill(0.0);
-                    render(&mut scratch);
-                    for (dst, &sample) in
-                        bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
-                    {
-                        *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
+                    let render = match local_render {
+                        Some(ref mut r) => r,
+                        None => {
+                            let taken = cb_render_slot.lock().ok().and_then(|mut g| g.take());
+                            match taken {
+                                Some(r) => local_render.insert(r),
+                                None => return AudioDataCallbackResult::Invalid,
+                            }
+                        }
+                    };
+                    match fmt {
+                        OhosPcmFormat::F32Le => {
+                            let sample_count = bytes.len() / 4;
+                            if sample_count == 0 {
+                                return AudioDataCallbackResult::Invalid;
+                            }
+                            scratch.resize(sample_count, 0.0);
+                            scratch.fill(0.0);
+                            render(&mut scratch);
+                            for (dst, &sample) in
+                                bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
+                            {
+                                *dst = sample.clamp(-1.0, 1.0).to_le_bytes();
+                            }
+                        }
+                        OhosPcmFormat::S16Le => {
+                            let sample_count = bytes.len() / 2;
+                            if sample_count == 0 {
+                                return AudioDataCallbackResult::Invalid;
+                            }
+                            scratch.resize(sample_count, 0.0);
+                            scratch.fill(0.0);
+                            render(&mut scratch);
+                            for (dst, &sample) in
+                                bytes.as_chunks_mut::<2>().0.iter_mut().zip(scratch.iter())
+                            {
+                                let s = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                *dst = s.to_le_bytes();
+                            }
+                        }
                     }
                     AudioDataCallbackResult::Valid
                 })
@@ -780,22 +857,75 @@ mod ohos_impl {
                 .map_err(|e| AudioError::Output(format!("OHAudio build failed: {e}")))?;
             let actual_rate = renderer
                 .sampling_rate()
+                .ok()
+                .filter(|&r| r > 0)
                 .map(|r| r as u32)
-                .unwrap_or(spec.sample_rate);
+                .unwrap_or(rate);
             let actual_channels = renderer
                 .channel_count()
+                .ok()
+                .filter(|&c| c > 0)
                 .map(|c| c as u16)
-                .unwrap_or(spec.channels);
+                .unwrap_or(channels);
             renderer
                 .start()
                 .map_err(|e| AudioError::Output(format!("OHAudio start failed: {e}")))?;
 
-            self.renderer = Some(renderer);
-            self.running.store(true, Ordering::Release);
-            Ok(OutputConfig {
-                sample_rate: actual_rate,
-                channels: actual_channels,
-            })
+            log::info!(
+                "OHAudio renderer started: requested={}Hz/{}ch/{:?}, actual={}Hz/{}ch",
+                rate,
+                channels,
+                fmt,
+                actual_rate,
+                actual_channels
+            );
+
+            Ok((
+                renderer,
+                OutputConfig {
+                    sample_rate: actual_rate,
+                    channels: actual_channels,
+                },
+            ))
+        }
+    }
+
+    impl AudioOutput for OhosAudioOutput {
+        fn start(
+            &mut self,
+            spec: OutputConfig,
+            render: RenderCallback,
+        ) -> AudioResult<OutputConfig> {
+            self.stop()?;
+
+            let render_slot = Arc::new(Mutex::new(Some(render)));
+            let candidates = ohos_candidate_configs(spec);
+            let mut last_err = None;
+
+            for (rate, channels, fmt) in candidates {
+                match self.try_start_candidate(rate, channels, fmt, &render_slot) {
+                    Ok((renderer, negotiated)) => {
+                        self.renderer = Some(renderer);
+                        self.running.store(true, Ordering::Release);
+                        return Ok(negotiated);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "OHAudio candidate ({rate}Hz, {channels}ch, {fmt:?}) failed: {err}"
+                        );
+                        last_err = Some(err);
+                        // If the render callback was already moved into a started stream,
+                        // do not retry with an empty slot.
+                        if render_slot.lock().ok().is_none_or(|g| g.is_none()) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                AudioError::Output("OHAudio failed to initialize audio stream".into())
+            }))
         }
 
         fn pause(&mut self) -> AudioResult<()> {
@@ -953,5 +1083,63 @@ pub fn default_audio_output() -> Box<dyn AudioOutput> {
     #[cfg(target_arch = "wasm32")]
     {
         Box::new(NullOutput::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ohos_candidate_configs_prioritize_native_then_fallback_to_48k_and_s16() {
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+            vec![
+                (44_100, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (44_100, 2, OhosPcmFormat::S16Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        // 48 kHz stereo deduplicates primary and fallback for each format.
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            vec![
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        // Exotic sample rates and surround channel counts normalize cleanly.
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 37_800,
+                channels: 6,
+            }),
+            vec![
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
+
+        assert_eq!(
+            ohos_candidate_configs(OutputConfig {
+                sample_rate: 0,
+                channels: 0,
+            }),
+            vec![
+                (48_000, 1, OhosPcmFormat::F32Le),
+                (48_000, 2, OhosPcmFormat::F32Le),
+                (48_000, 1, OhosPcmFormat::S16Le),
+                (48_000, 2, OhosPcmFormat::S16Le),
+            ]
+        );
     }
 }

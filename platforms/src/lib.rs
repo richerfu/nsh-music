@@ -429,6 +429,115 @@ pub(crate) const fn android_playback_actions(meta: &NowPlayingMetadata) -> i64 {
     actions
 }
 
+// ---------------------------------------------------------------------------
+// HarmonyOS AVSession artwork validation & scaling helpers
+// ---------------------------------------------------------------------------
+
+/// Maximum local artwork file size (16 MiB) decoded into an ArkTS `PixelMap`
+/// for HarmonyOS `AVSession` metadata.
+#[allow(dead_code)]
+pub(crate) const HARMONY_MAX_ARTWORK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum width/height (in pixels) for `AVSession` `mediaImage` `PixelMap`s
+/// so Binder IPC transactions never exceed system payload limits.
+#[allow(dead_code)]
+pub(crate) const HARMONY_MAX_ARTWORK_DIM: u32 = 512;
+
+/// Returns `true` when `bytes` begins with a recognized raster image signature
+/// safe for HarmonyOS `@ohos.multimedia.image` `ImageSource` decoding (JPEG,
+/// PNG, GIF, WebP, BMP, HEIF/HEIC, AVIF). Explicitly rejects SVG/XML payloads
+/// because `createPixelMapSync` on SVG files without explicit pixel dimensions
+/// or with unsupported gradient features can throw or crash `libimage_napi`.
+#[allow(dead_code)]
+pub(crate) fn is_raster_image_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    // JPEG
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return true;
+    }
+    // PNG
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    // GIF
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    // WebP
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    // BMP
+    if bytes.starts_with(b"BM") {
+        return true;
+    }
+    // HEIF / HEIC / AVIF (ISO BMFF `ftyp` box)
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves and validates a local raster artwork file path suitable for
+/// HarmonyOS `AVSession` `createImageSource` decoding.
+///
+/// Rejects HTTP(S) URLs, non-existent/empty/oversized files, `.svg`/`.svgz`
+/// vector files (such as `ArtworkLoader`'s `fallback-*.svg`), and files whose
+/// leading bytes do not match a known raster image format.
+#[allow(dead_code)]
+pub(crate) fn harmony_raster_artwork_path(artwork_url: &str) -> Option<PathBuf> {
+    let path = artwork_local_path(artwork_url)?;
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+    {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > HARMONY_MAX_ARTWORK_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut head = [0u8; 16];
+    let n = std::io::Read::read(&mut file, &mut head).ok()?;
+    if !is_raster_image_magic(&head[..n]) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Computes aspect-preserving target `(width, height)` capped to `max_dim` on
+/// both axes. Returns `None` if source dimensions are non-positive.
+#[allow(dead_code)]
+pub(crate) fn harmony_bounded_artwork_size(
+    raw_w: i32,
+    raw_h: i32,
+    max_dim: u32,
+) -> Option<(i32, i32)> {
+    if raw_w <= 0 || raw_h <= 0 || max_dim == 0 {
+        return None;
+    }
+    let max_i = max_dim.min(i32::MAX as u32) as i32;
+    if raw_w <= max_i && raw_h <= max_i {
+        return Some((raw_w, raw_h));
+    }
+    let w = f64::from(raw_w);
+    let h = f64::from(raw_h);
+    let scale = f64::from(max_i) / w.max(h);
+    let out_w = (w * scale).round().clamp(1.0, f64::from(max_i)) as i32;
+    let out_h = (h * scale).round().clamp(1.0, f64::from(max_i)) as i32;
+    Some((out_w, out_h))
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_music_audio::{
@@ -719,5 +828,95 @@ mod tests {
         assert_eq!(artwork_http_url("file:///tmp/cover.png"), None);
         assert_eq!(artwork_http_url("/var/cache/art.jpg"), None);
         assert_eq!(artwork_http_url(""), None);
+    }
+
+    #[test]
+    fn harmony_artwork_helpers_reject_svg_and_bound_pixelmap_dimensions() {
+        assert!(is_raster_image_magic(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(is_raster_image_magic(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A
+        ]));
+        assert!(is_raster_image_magic(b"RIFF\x24\x00\x00\x00WEBP"));
+        assert!(is_raster_image_magic(b"GIF89a\x01\x00"));
+        assert!(is_raster_image_magic(b"BM\x00\x00"));
+        assert!(is_raster_image_magic(b"\x00\x00\x00\x18ftypheic"));
+        assert!(is_raster_image_magic(b"\x00\x00\x00\x1cftypavif"));
+        assert!(!is_raster_image_magic(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(!is_raster_image_magic(b"<?xml version=\"1.0\"?><svg/>"));
+        assert!(!is_raster_image_magic(b""));
+        assert!(!is_raster_image_magic(b"not an image"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-platforms-harmony-art-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let svg_path = dir.join("fallback-abc.svg");
+        std::fs::write(
+            &svg_path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400"/>"#,
+        )
+        .expect("write svg");
+        let disguised_svg_path = dir.join("disguised.jpg");
+        std::fs::write(&disguised_svg_path, b"<svg viewBox=\"0 0 400 400\"/>").expect("write");
+        let empty_path = dir.join("empty.jpg");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        let jpg_path = dir.join("my cover.jpg");
+        std::fs::write(&jpg_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("write jpg");
+
+        assert_eq!(
+            harmony_raster_artwork_path(&svg_path.to_string_lossy()),
+            None
+        );
+        if let Ok(svg_uri) = url::Url::from_file_path(&svg_path) {
+            assert_eq!(harmony_raster_artwork_path(svg_uri.as_str()), None);
+        }
+        assert_eq!(
+            harmony_raster_artwork_path(&disguised_svg_path.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            harmony_raster_artwork_path(&empty_path.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            harmony_raster_artwork_path("https://cdn.example/cover.jpg"),
+            None
+        );
+        assert_eq!(
+            harmony_raster_artwork_path(&jpg_path.to_string_lossy()),
+            Some(jpg_path.clone())
+        );
+        if let Ok(jpg_uri) = url::Url::from_file_path(&jpg_path) {
+            assert_eq!(
+                harmony_raster_artwork_path(jpg_uri.as_str()),
+                Some(jpg_path.clone())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(harmony_bounded_artwork_size(0, 400, 512), None);
+        assert_eq!(harmony_bounded_artwork_size(400, -1, 512), None);
+        assert_eq!(
+            harmony_bounded_artwork_size(300, 200, 512),
+            Some((300, 200))
+        );
+        assert_eq!(
+            harmony_bounded_artwork_size(4000, 4000, 512),
+            Some((512, 512))
+        );
+        assert_eq!(
+            harmony_bounded_artwork_size(4000, 2000, 512),
+            Some((512, 256))
+        );
+        assert_eq!(
+            harmony_bounded_artwork_size(2000, 4000, 512),
+            Some((256, 512))
+        );
     }
 }
