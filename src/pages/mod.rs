@@ -173,6 +173,7 @@ fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
         ActiveModal::CreatePlaylist { .. } => store.t("dialog.create_playlist.title"),
         ActiveModal::RenamePlaylist { .. } => store.t("dialog.rename_playlist.title"),
         ActiveModal::SourceSwitcher => store.t("dialog.source_switcher.title"),
+        #[cfg(feature = "update")]
         ActiveModal::AppUpdate => store.t("update.modal.title"),
     }
 }
@@ -216,6 +217,7 @@ fn render_modal_body(store: AppStore, modal: ActiveModal) -> AnyElement {
             rename_playlist_modal(store, id, current_name).into_element()
         }
         ActiveModal::SourceSwitcher => source_switcher_modal(store).into_element(),
+        #[cfg(feature = "update")]
         ActiveModal::AppUpdate => settings::app_update_modal(store).into_element(),
     }
 }
