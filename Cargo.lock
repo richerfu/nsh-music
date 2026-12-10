@@ -4512,9 +4512,9 @@ checksum = "8de392280d7e0680131908f179a7dc32530f1d018744d8d5439f3e3471b91539"
 
 [[package]]
 name = "ohos-audio-binding"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "204321aee10efb375053c62d1467ef4b3fb3f912cc4c40768d26841c1be1d679"
+checksum = "45963e2004eb278c460f649d34899e457ace57a1f3fa6b7e9b1828dddfe10573"
 dependencies = [
  "ohos-audio-base-sys",
  "ohos-audio-sys",
