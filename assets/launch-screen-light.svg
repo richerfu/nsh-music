@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360" viewBox="0 0 360 360" fill="none">
+  <defs>
+    <!-- Soft brand blush ambient disc behind the emblem (transparent outer edge) -->
+    <radialGradient id="ambient-disc-light" cx="180" cy="180" r="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6961" stop-opacity="0.11"/>
+      <stop offset="68%" stop-color="#e53e38" stop-opacity="0.045"/>
+      <stop offset="100%" stop-color="#e53e38" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Signature NSH Music coral-to-crimson gradient aligned with theme.json light primary (#e53e38) -->
+    <linearGradient id="note-grad-light" x1="360" y1="288" x2="690" y2="710" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b62"/>
+      <stop offset="48%" stop-color="#e9403a"/>
+      <stop offset="100%" stop-color="#c9231c"/>
+    </linearGradient>
+
+    <!-- Soft warm-crimson ambient drop shadow (never clipped inside 360x360) -->
+    <filter id="note-shadow-light" x="200" y="180" width="640" height="660" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#d92c25" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+
+  <!-- Subtle audiophile vinyl halo on transparent canvas -->
+  <circle cx="180" cy="180" r="144" fill="url(#ambient-disc-light)"/>
+  <circle cx="180" cy="180" r="142" stroke="#e53e38" stroke-opacity="0.11" stroke-width="2"/>
+  <circle cx="180" cy="180" r="118" stroke="#e53e38" stroke-opacity="0.075" stroke-width="1.5"/>
+  <circle cx="180" cy="180" r="94" stroke="#e53e38" stroke-opacity="0.055" stroke-width="1.25"/>
+
+  <!-- Delicate diagonal vinyl light arcs -->
+  <path d="M 91.6 91.6 A 125 125 0 0 1 180 55" stroke="#e53e38" stroke-opacity="0.20" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M 268.4 268.4 A 125 125 0 0 1 180 305" stroke="#e53e38" stroke-opacity="0.14" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Signature beamed eighth-note mark (from app-icon.svg, scaled cleanly & optically centered) -->
+  <g filter="url(#note-shadow-light)" transform="translate(180 180) scale(0.455) translate(-512 -512) translate(-6, 14)">
+    <path
+      fill="url(#note-grad-light)"
+      d="M 436 364
+         C 436 346 449 330 467 326
+         L 653 288
+         C 674 284 694 300 694 322
+         L 694 606
+         C 694 618 684 628 672 628
+         L 654 628
+         C 642 628 632 618 632 606
+         L 632 406
+         L 498 434
+         L 498 650
+         C 498 662 488 672 476 672
+         L 458 672
+         C 446 672 436 662 436 650
+         Z"
+    />
+    <ellipse cx="421" cy="656" rx="80" ry="59" transform="rotate(-17 421 656)" fill="url(#note-grad-light)"/>
+    <ellipse cx="617" cy="614" rx="80" ry="59" transform="rotate(-17 617 614)" fill="url(#note-grad-light)"/>
+  </g>
+</svg>
