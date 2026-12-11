@@ -155,16 +155,12 @@ pub fn artist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                     .when(!is_phone, |t| t.self_start())
                     .gap(px(if is_phone { 2.0 } else { 4.0 }))
                     .p(px(if is_phone { 3.0 } else { 4.0 }))
-                    .rounded(px(if is_phone {
-                        radius::PILL
-                    } else {
-                        radius::CONTROL
-                    }))
+                    .rounded(px(radius::CONTROL))
                     .bg(theme::muted)
                     .indicator_style(move |s| {
                         s.top(px(if is_phone { 3.0 } else { 4.0 }))
                             .bottom(px(if is_phone { 3.0 } else { 4.0 }))
-                            .rounded(px(if is_phone { radius::PILL } else { radius::SM }))
+                            .rounded(px(radius::SM))
                             .bg(theme::card_elevated)
                             .elevation(Elevation::Subtle)
                     })

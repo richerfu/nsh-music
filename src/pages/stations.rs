@@ -486,7 +486,7 @@ fn tilted_radio_hero(
         view()
             .w_full()
             .p(px(if is_phone { 14.0 } else { 28.0 }))
-            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+            .rounded(px(radius::CARD))
             .overflow_hidden()
             .bg_linear_to_br()
             .gradient_from(theme::artwork_tint(accent))

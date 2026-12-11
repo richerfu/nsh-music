@@ -378,7 +378,7 @@ impl IntoElement for MediaCard {
                     px(8.0)
                 }
             })
-            .rounded(px(if is_phone { radius::CARD } else { radius::LG }))
+            .rounded(px(radius::CARD))
             .bg(colors::TRANSPARENT)
             .transition_all()
             .duration(move || motion::transition_ms(160.0))

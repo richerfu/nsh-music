@@ -85,7 +85,7 @@ pub fn device_shell(store: AppStore) -> View {
                     }
                     motion::animate_timing(&np_fade, 0.0, motion::timing_fast());
                     spawn(async move {
-                        timer(Duration::from_millis(210)).await;
+                        timer(Duration::from_millis(165)).await;
                         if close_gen.with(|g| *g == close_token)
                             && !store.now_playing_open.get_untracked()
                         {

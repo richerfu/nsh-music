@@ -10,11 +10,12 @@ pub mod theme;
 pub mod track_row;
 
 pub use controls::{
-    artwork_box, compat_badge, compat_badge_text, empty_state, empty_state_with_actions,
-    ghost_button, heart_button, icon_button, icon_button_sized, icon_button_tinted,
-    loading_spinner, pill_button, play_pause_button, play_pause_button_buffering, primary_button,
-    section_header, shimmer_block, shimmer_block_on_dark, skeleton_card, source_pill, styled_input,
-    styled_multiline_input, styled_select, styled_slider, styled_switch,
+    artwork_box, compat_badge, compat_badge_text, danger_button, empty_state,
+    empty_state_with_actions, ghost_button, heart_button, icon_button, icon_button_sized,
+    icon_button_tinted, loading_spinner, pill_button, play_pause_button,
+    play_pause_button_buffering, primary_button, section_header, shimmer_block,
+    shimmer_block_on_dark, skeleton_card, source_pill, styled_input, styled_multiline_input,
+    styled_select, styled_slider, styled_switch,
 };
 pub use icons::{Icon, icon, icon_reactive};
 pub use media_card::{MediaCard, media_card};

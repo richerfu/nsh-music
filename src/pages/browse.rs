@@ -285,7 +285,7 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
                                 .flex_row()
                                 .items_center()
                                 .gap_5()
-                                .rounded(px(radius::XL))
+                                .rounded(px(radius::CARD))
                                 .bg(theme::card)
                                 .border_1()
                                 .border_color(theme::border),
@@ -362,7 +362,7 @@ pub fn local_library_page(store: AppStore, form: DeviceForm) -> View {
         .w_full()
         .p(px(if is_phone { 14.0 } else { 24.0 }))
         .gap(px(if is_phone { 10.0 } else { 12.0 }))
-        .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+        .rounded(px(radius::CARD))
         .bg(theme::card)
         .border_1()
         .border_color(theme::border)

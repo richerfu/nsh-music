@@ -820,14 +820,23 @@ pub mod font_size {
     pub const MONO: &str = "monospace";
 }
 
-/// Corner radius scale in points.
+/// Corner radius scale in points (unified across Desktop, Pad, and Phone).
 pub mod radius {
+    /// Compact inner elements (segmented control active thumb, small thumbnails, inline chips).
     pub const SM: f32 = 6.0;
+    /// Interactive action buttons (primary, secondary/ghost, danger, busy), text inputs,
+    /// search fields, list rows, and segmented control tracks.
     pub const CONTROL: f32 = 10.0;
-    pub const CARD: f32 = 12.0;
+    /// Standard content cards, settings groups, hero banners, and media cards.
+    pub const CARD: f32 = 14.0;
+    /// Alias of [`CARD`] kept for semantic card callers.
     pub const LG: f32 = 14.0;
+    /// Floating elevated containers (mini-player dock, floating bars).
     pub const XL: f32 = 18.0;
+    /// Bottom sheets and centered modal dialogs.
     pub const SHEET: f32 = 20.0;
+    /// Full capsule — reserved for filter chips, status tags/badges, source pills,
+    /// switches, and circular icon-only buttons.
     pub const PILL: f32 = 999.0;
 }
 
