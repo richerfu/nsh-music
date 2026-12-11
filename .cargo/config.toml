@@ -1,0 +1,6 @@
+# Temporary workaround until https://github.com/cap-std/cap-std/pull/435 is
+# merged and released: HarmonyOS's app seccomp policy traps `openat2` (syscall
+# 437) with SIGSYS. Kept in `.cargo/config.toml` so nested generated workspaces
+# (`.nsh/rust`, `.nsh/harmonyos/runner`) automatically inherit the patch.
+[patch.crates-io]
+cap-primitives = { git = "https://github.com/richerfu/cap-std", branch = "fix/ohos-confined-open" }
