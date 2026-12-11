@@ -44,10 +44,10 @@ use crate::state::{
 use crate::state::{AppUpdateState, RelaunchStrategy};
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
-    DeviceForm, Elevated, Elevation, Icon, compat_badge_text, confirm_destructive, empty_state,
-    empty_state_with_actions, format_bytes, ghost_button, icon, icon_button_sized, icon_reactive,
-    loading_spinner, motion, pill_button, primary_button, styled_input, styled_multiline_input,
-    styled_select, styled_slider, styled_switch, theme,
+    DeviceForm, Elevated, Elevation, Icon, compat_badge_text, confirm_destructive, danger_button,
+    empty_state, empty_state_with_actions, format_bytes, ghost_button, icon, icon_button_sized,
+    icon_reactive, loading_spinner, motion, pill_button, primary_button, styled_input,
+    styled_multiline_input, styled_select, styled_slider, styled_switch, theme,
 };
 
 const WEB_SIGN_IN_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
@@ -703,7 +703,7 @@ fn phone_settings_row(
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .rounded(px(7.0))
+                            .rounded(px(radius::SM))
                             .bg(move || phone_section_badge_colors(section).0)
                             .child(icon(glyph, 14.5, phone_section_badge_colors(section).1)),
                     )
@@ -750,7 +750,7 @@ fn settings_search_field(store: AppStore, filter_query: Signal<String>, touch_si
         .h(px(field_h))
         .flex_row()
         .items_center()
-        .rounded(px(if touch_sized { radius::PILL } else { 8.0 }))
+        .rounded(px(radius::CONTROL))
         .bg(theme::secondary)
         .border_1()
         .border_color(move || {
@@ -870,7 +870,7 @@ fn settings_nav_item(
         .items_center()
         .justify_start()
         .gap_2p5()
-        .rounded(px(8.0))
+        .rounded(px(radius::CONTROL))
         .bg(move || {
             if is_selected.get() {
                 theme::selected()
@@ -1847,7 +1847,7 @@ fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option
             .disabled(move || matches!(store.app_update_state.get(), AppUpdateState::Checking))
             .min_h(px(form.min_touch_target()))
             .justify_center()
-            .rounded_full()
+            .rounded(px(radius::CONTROL))
             .bg(colors::TRANSPARENT)
             .transition_transform()
             .duration(move || motion::transition_ms(140.0))
@@ -1856,17 +1856,13 @@ fn build_about_section(store: AppStore, form: DeviceForm, query: &str) -> Option
             .disabled_style(|s| s.opacity(0.6))
             .child(
                 view()
-                    .h(px(if is_phone { 32.0 } else { 34.0 }))
-                    .px(px(if is_phone { 12.0 } else { 14.0 }))
+                    .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                    .px(px(14.0))
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .rounded(px(if is_phone {
-                        radius::PILL
-                    } else {
-                        radius::CONTROL
-                    }))
+                    .rounded(px(radius::CONTROL))
                     .bg(move || match store.app_update_state.get() {
                         AppUpdateState::Available(_) | AppUpdateState::ReadyToRestart { .. } => {
                             theme::primary_soft()
@@ -2177,7 +2173,7 @@ fn plugins_list_body(
         view()
             .w_full()
             .p(px(if is_phone { 14.0 } else { 18.0 }))
-            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+            .rounded(px(radius::CARD))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
@@ -2350,7 +2346,7 @@ fn import_toolbar(store: AppStore, form: DeviceForm, mobile_ui: bool) -> View {
             .items_center()
             .flex_wrap()
             .gap(px(if is_phone { 6.0 } else { 10.0 }))
-            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+            .rounded(px(radius::CARD))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
@@ -2435,6 +2431,7 @@ fn toolbar_action_button(
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let is_phone = form.is_phone();
+    let visual_h = if form.is_touch() { 36.0 } else { 34.0 };
     button()
         .group()
         .on_press(move || {
@@ -2443,7 +2440,7 @@ fn toolbar_action_button(
         })
         .min_h(px(form.min_touch_target()))
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
         .transition_transform()
         .duration(move || motion::transition_ms(140.0))
@@ -2452,17 +2449,13 @@ fn toolbar_action_button(
         .disabled_style(|s| s.opacity(0.45))
         .child(
             view()
-                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .h(px(visual_h))
                 .px(px(if is_phone { 12.0 } else { 14.0 }))
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .rounded(px(if is_phone {
-                    radius::PILL
-                } else {
-                    radius::CONTROL
-                }))
+                .rounded(px(radius::CONTROL))
                 .bg(theme::secondary)
                 .border_1()
                 .border_color(theme::border)
@@ -2477,7 +2470,7 @@ fn toolbar_action_button(
                 .child(
                     text(label)
                         .number_of_lines(1)
-                        .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                        .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg),
                 ),
@@ -2539,42 +2532,58 @@ fn local_music_folders_card(store: AppStore, form: DeviceForm) -> View {
     }));
 
     let rescan_btn = button()
-        .on_press(move || store.rescan_local_folders())
+        .group()
+        .on_press(move || {
+            motion::haptic_selection();
+            store.rescan_local_folders();
+        })
         .disabled(move || store.browse_loading.get())
         .min_h(px(form.min_touch_target()))
-        .min_w(px(88.0))
-        .px_3p5()
-        .py_1p5()
-        .flex_row()
-        .items_center()
+        .min_w(px(if form.is_phone() { 64.0 } else { 88.0 }))
         .justify_center()
-        .gap_2()
         .rounded(px(radius::CONTROL))
-        .bg(theme::secondary)
-        .border_1()
-        .border_color(theme::border)
-        .transition_all()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
         .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::accent))
         .active(|s| s.scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .disabled_style(|s| s.opacity(0.65))
-        .child(when(
-            move || store.browse_loading.get(),
-            || loading_spinner(14.0, colors::PRIMARY),
-        ))
         .child(
-            text(move || {
-                if store.browse_loading.get() {
-                    store.t("common.loading")
-                } else {
-                    store.t("library.rescan")
-                }
-            })
-            .number_of_lines(1)
-            .text_size(px(font_size::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::fg),
+            view()
+                .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(radius::CONTROL))
+                .bg(theme::secondary)
+                .border_1()
+                .border_color(theme::border)
+                .transition_colors()
+                .duration(move || motion::transition_ms(140.0))
+                .group_hover(|s| s.bg(theme::accent))
+                .child(when(
+                    move || store.browse_loading.get(),
+                    || loading_spinner(14.0, colors::PRIMARY),
+                ))
+                .child(
+                    text(move || {
+                        if store.browse_loading.get() {
+                            store.t("common.loading")
+                        } else {
+                            store.t("library.rescan")
+                        }
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(if form.is_phone() {
+                        13.5
+                    } else {
+                        font_size::BODY
+                    }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::fg),
+                ),
         );
 
     let actions = view()
@@ -2679,22 +2688,18 @@ fn plugin_active_source_badge(
         move || is_active_source.get(),
         move || {
             view()
-                .h(px(if is_phone { 32.0 } else { 34.0 }))
-                .px(px(if is_phone { 11.0 } else { 12.0 }))
+                .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                .px(px(if is_phone { 12.0 } else { 14.0 }))
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .rounded(px(if is_phone {
-                    radius::PILL
-                } else {
-                    radius::CONTROL
-                }))
+                .rounded(px(radius::CONTROL))
                 .bg(theme::primary_soft)
                 .child(icon(Icon::Check, 13.0, colors::PRIMARY))
                 .child(
                     text(move || store.t("common.enabled"))
                         .number_of_lines(1)
-                        .text_size(px(font_size::CAPTION))
+                        .text_size(px(if is_phone { 13.0 } else { font_size::CAPTION }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::primary),
                 )
@@ -2768,7 +2773,7 @@ fn plugin_sign_in_button(
             .min_h(min_h)
             .min_w(px(if is_phone { 64.0 } else { 84.0 }))
             .justify_center()
-            .rounded_full()
+            .rounded(px(radius::CONTROL))
             .bg(colors::TRANSPARENT)
             .transition_transform()
             .duration(move || motion::transition_ms(140.0))
@@ -2777,17 +2782,13 @@ fn plugin_sign_in_button(
             .disabled_style(|s| s.opacity(0.65))
             .child(
                 view()
-                    .h(px(if is_phone { 32.0 } else { 34.0 }))
-                    .px(px(if is_phone { 13.0 } else { 15.0 }))
+                    .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                    .px(px(if is_phone { 14.0 } else { 16.0 }))
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .rounded(px(if is_phone {
-                        radius::PILL
-                    } else {
-                        radius::CONTROL
-                    }))
+                    .rounded(px(radius::CONTROL))
                     .bg(theme::primary)
                     .group_hover(|s| s.bg(theme::primary_hover))
                     .child(when(
@@ -2803,7 +2804,7 @@ fn plugin_sign_in_button(
                             }
                         })
                         .number_of_lines(1)
-                        .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
+                        .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::primary_fg),
                     ),
@@ -2868,7 +2869,7 @@ fn plugin_update_button(
                 .disabled(move || is_updating.get() || store.plugin_busy.get())
                 .min_h(min_h)
                 .justify_center()
-                .rounded_full()
+                .rounded(px(radius::CONTROL))
                 .bg(colors::TRANSPARENT)
                 .transition_transform()
                 .duration(move || motion::transition_ms(140.0))
@@ -2877,17 +2878,13 @@ fn plugin_update_button(
                 .disabled_style(|s| s.opacity(0.65))
                 .child(
                     view()
-                        .h(px(if is_phone { 32.0 } else { 34.0 }))
-                        .px(px(if is_phone { 12.0 } else { 14.0 }))
+                        .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                        .px(px(if is_phone { 13.0 } else { 14.0 }))
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap_1p5()
-                        .rounded(px(if is_phone {
-                            radius::PILL
-                        } else {
-                            radius::CONTROL
-                        }))
+                        .rounded(px(radius::CONTROL))
                         .bg(theme::primary)
                         .group_hover(|s| s.bg(theme::primary_hover))
                         .child(
@@ -2908,7 +2905,7 @@ fn plugin_update_button(
                                 }
                             })
                             .number_of_lines(1)
-                            .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                            .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::primary_fg),
                         ),
@@ -3379,7 +3376,7 @@ fn plugin_card(
         .on_press(move || open_btn(pid_detail_btn.clone()))
         .min_h(px(form.min_touch_target()))
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
         .transition_transform()
         .duration(move || motion::transition_ms(140.0))
@@ -3387,16 +3384,12 @@ fn plugin_card(
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(
             view()
-                .h(px(if is_phone { 32.0 } else { 34.0 }))
-                .px(px(if is_phone { 11.0 } else { 12.0 }))
+                .h(px(if form.is_touch() { 36.0 } else { 34.0 }))
+                .px(px(12.0))
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .rounded(px(if is_phone {
-                    radius::PILL
-                } else {
-                    radius::CONTROL
-                }))
+                .rounded(px(radius::CONTROL))
                 .bg(if is_phone {
                     theme::secondary
                 } else {
@@ -3409,7 +3402,7 @@ fn plugin_card(
                 .child(
                     text(move || store.t("plugins.configure"))
                         .number_of_lines(1)
-                        .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
+                        .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg),
                 )
@@ -3584,7 +3577,7 @@ fn plugin_detail_view(
                     .w_full()
                     .p(px(if is_phone { 14.0 } else { 20.0 }))
                     .gap(px(if is_phone { 12.0 } else { 14.0 }))
-                    .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+                    .rounded(px(radius::CARD))
                     .bg(theme::card)
                     .border_1()
                     .border_color(theme::border),
@@ -4037,10 +4030,10 @@ fn plugin_detail_view(
                 .min_h(min_h),
             );
 
-            let remove_btn = button()
-                .group()
-                .on_press(move || {
-                    motion::haptic_light();
+            let remove_btn = danger_button(
+                Some(Icon::Trash),
+                move || store.t("plugins.uninstall"),
+                move || {
                     let title = store.t_fmt(
                         "plugins.confirm_remove.title",
                         &[("name", &plugin_name_for_remove)],
@@ -4055,46 +4048,16 @@ fn plugin_detail_view(
                             sel.set(None);
                         }
                     });
-                })
-                .min_h(min_h)
-                .justify_center()
-                .rounded_full()
-                .bg(colors::TRANSPARENT)
-                .transition_transform()
-                .duration(move || motion::transition_ms(140.0))
-                .active(|s| s.scale(motion::press_scale))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .child(
-                    view()
-                        .h(px(34.0))
-                        .px(px(12.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .rounded(px(if is_phone {
-                            radius::PILL
-                        } else {
-                            radius::CONTROL
-                        }))
-                        .bg(theme::danger_soft)
-                        .group_hover(|s| s.opacity(0.88))
-                        .child(icon(Icon::Trash, 14.0, colors::DANGER))
-                        .child(
-                            text(move || store.t("plugins.uninstall"))
-                                .number_of_lines(1)
-                                .text_size(px(if is_phone { 13.0 } else { font_size::BODY }))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::danger),
-                        ),
-                );
+                },
+            )
+            .min_h(min_h);
 
             Elevated::elevation(
                 view()
                     .w_full()
                     .p(px(if is_phone { 14.0 } else { 18.0 }))
                     .gap_2p5()
-                    .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+                    .rounded(px(radius::CARD))
                     .bg(theme::card)
                     .border_1()
                     .border_color(theme::border)
@@ -4522,7 +4485,7 @@ fn setting_option_group(
             .indicator_style(|s| {
                 s.top(px(3.0))
                     .bottom(px(3.0))
-                    .rounded(px(7.0))
+                    .rounded(px(radius::SM))
                     .bg(theme::card_elevated)
                     .elevation(Elevation::Subtle)
             });
@@ -4626,7 +4589,7 @@ fn settings_card_labeled(
             .w_full()
             .p(px(20.0))
             .gap(px(16.0))
-            .rounded(px(radius::XL))
+            .rounded(px(radius::CARD))
             .bg(theme::card)
             .border_1()
             .border_color(theme::border),
@@ -4687,8 +4650,10 @@ fn setting_row(
         .child(control)
 }
 
-/// Modal primary action button with guaranteed `>= 88x34pt` bounds and an
-/// inline animated `loading_spinner` while `busy` is true.
+/// Modal primary action button matching [`primary_button`]'s exact `10pt`
+/// (`radius::CONTROL`) geometry, visual height (`36pt` touch / `34pt` desktop),
+/// and touch hit-box (`>= 44pt`), with an inline animated `loading_spinner`
+/// while `busy` is true.
 fn busy_primary_button(
     test_id: &'static str,
     busy: Signal<bool>,
@@ -4697,36 +4662,67 @@ fn busy_primary_button(
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let disabled_rx = disabled.into_reactive();
+    let min_w = move || match theme::detect_device_form() {
+        DeviceForm::Phone => px(64.0),
+        DeviceForm::Pad { .. } | DeviceForm::Desktop => px(88.0),
+    };
     button()
         .test_id(test_id)
-        .on_press(on_press)
+        .group()
+        .on_press(move || {
+            motion::haptic_light();
+            on_press();
+        })
         .disabled(move || disabled_rx.get())
-        .min_w(px(88.0))
+        .min_w(min_w)
         .min_h(move || px(theme::detect_device_form().min_touch_target().max(34.0)))
-        .px_4()
-        .py_1p5()
-        .flex_row()
-        .items_center()
         .justify_center()
-        .gap_2()
         .rounded(px(radius::CONTROL))
-        .bg(theme::primary)
-        .transition_all()
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
         .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::primary_hover))
-        .active(|s| s.scale(motion::press_scale))
+        .active(|s| s.opacity(0.92).scale(motion::press_scale))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .disabled_style(|s| s.opacity(0.45))
-        .child(when(
-            move || busy.get(),
-            || loading_spinner(14.0, colors::PRIMARY_FOREGROUND),
-        ))
         .child(
-            text(label)
-                .number_of_lines(1)
-                .text_size(px(font_size::BODY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::primary_fg),
+            Elevated::elevation(
+                view()
+                    .h(move || match theme::detect_device_form() {
+                        DeviceForm::Phone | DeviceForm::Pad { .. } => px(36.0),
+                        DeviceForm::Desktop => px(34.0),
+                    })
+                    .px(move || match theme::detect_device_form() {
+                        DeviceForm::Phone => px(14.0),
+                        DeviceForm::Pad { .. } | DeviceForm::Desktop => px(16.0),
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(theme::primary),
+                Elevation::Subtle,
+            )
+            .transition_colors()
+            .duration(move || motion::transition_ms(140.0))
+            .group_hover(|s| s.bg(theme::primary_hover))
+            .child(when(
+                move || busy.get(),
+                || loading_spinner(14.0, colors::PRIMARY_FOREGROUND),
+            ))
+            .child(
+                text(label)
+                    .number_of_lines(1)
+                    .text_size(move || {
+                        if theme::detect_device_form().is_phone() {
+                            px(13.5)
+                        } else {
+                            px(font_size::BODY)
+                        }
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::primary_fg),
+            ),
         )
 }
 
@@ -6003,11 +5999,7 @@ fn render_plugin_proxy_section(
             16.0
         }))
         .gap_3()
-        .rounded(px(if elevated_card {
-            if is_phone { radius::LG } else { radius::XL }
-        } else {
-            radius::CARD
-        }))
+        .rounded(px(radius::CARD))
         .bg(if elevated_card {
             theme::card
         } else {

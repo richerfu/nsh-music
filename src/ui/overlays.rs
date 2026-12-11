@@ -49,6 +49,91 @@ where
     let content_fn: Rc<dyn Fn() -> AnyElement> = Rc::new(move || build_content().into_element());
 
     let form = computed(theme::detect_device_form);
+
+    // Persistent mount + smooth 150ms exit animation for Phone bottom sheets and Pad modals.
+    let mounted = signal(untracked(|| open_rx.get()));
+    let card_y = animated_value(0.0);
+    let card_scale = animated_value(1.0);
+    let fade = animated_value(if untracked(|| open_rx.get()) {
+        1.0
+    } else {
+        0.0
+    });
+    let close_gen = stored(0_u64);
+
+    {
+        let open_rx = open_rx.clone();
+        effect(move || {
+            let is_open = open_rx.get();
+            let token = close_gen.with(|g| {
+                *g += 1;
+                *g
+            });
+            let cur_form = untracked(|| form.get());
+            if is_open {
+                untracked(|| {
+                    mounted.set(true);
+                    if reduce_motion() {
+                        card_y.set(0.0);
+                        card_scale.set(1.0);
+                        fade.set(1.0);
+                    } else {
+                        match cur_form {
+                            DeviceForm::Phone => {
+                                motion::haptic_soft();
+                                card_y.set(44.0);
+                                card_scale.set(1.0);
+                                fade.set(0.0);
+                                motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
+                                motion::animate_timing(&fade, 1.0, motion::timing_fast());
+                            }
+                            DeviceForm::Pad { .. } | DeviceForm::Desktop => {
+                                card_y.set(8.0);
+                                card_scale.set(0.96);
+                                fade.set(0.0);
+                                motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
+                                motion::animate_spring(&card_scale, 1.0, motion::spring_snappy());
+                                motion::animate_timing(&fade, 1.0, motion::timing_fast());
+                            }
+                        }
+                    }
+                });
+            } else if mounted.get_untracked() {
+                untracked(|| {
+                    if reduce_motion() || cur_form.is_desktop() {
+                        mounted.set(false);
+                        card_y.set(0.0);
+                        card_scale.set(1.0);
+                        fade.set(0.0);
+                    } else {
+                        match cur_form {
+                            DeviceForm::Phone => {
+                                motion::animate_timing(&card_y, 44.0, motion::timing_fast());
+                                motion::animate_timing(&fade, 0.0, motion::timing_fast());
+                            }
+                            DeviceForm::Pad { .. } => {
+                                motion::animate_timing(&card_y, 8.0, motion::timing_fast());
+                                motion::animate_timing(&card_scale, 0.96, motion::timing_fast());
+                                motion::animate_timing(&fade, 0.0, motion::timing_fast());
+                            }
+                            DeviceForm::Desktop => {}
+                        }
+                        let open_check = open_rx.clone();
+                        spawn(async move {
+                            timer(Duration::from_millis(160)).await;
+                            if close_gen.with(|g| *g == token) && !untracked(|| open_check.get()) {
+                                mounted.set(false);
+                                card_y.set(0.0);
+                                card_scale.set(1.0);
+                                fade.set(0.0);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
     let open_rx_pe = open_rx.clone();
 
     view()
@@ -70,7 +155,7 @@ where
 
             match current_form {
                 DeviceForm::Phone => when(
-                    move || open_rx.get(),
+                    move || mounted.get(),
                     move || {
                         let close_bg = close.clone();
                         let close_btn = close.clone();
@@ -78,14 +163,6 @@ where
                         let title_hdr = title_rx.clone();
                         let title_a11y = title_rx.clone();
                         let body = make_content();
-
-                        motion::haptic_soft();
-                        let card_y = animated_value(if reduce_motion() { 0.0 } else { 56.0 });
-                        let fade = animated_value(if reduce_motion() { 1.0 } else { 0.0 });
-                        if !reduce_motion() {
-                            motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
-                            motion::animate_timing(&fade, 1.0, motion::timing_fast());
-                        }
 
                         let sheet_metrics = || {
                             let win_h = window().height.0;
@@ -187,7 +264,7 @@ where
                                         .pt_2()
                                         .pb(move || px(sheet_metrics().1))
                                         .gap_2p5()
-                                        .rounded_t(px(22.0))
+                                        .rounded_t(px(radius::SHEET))
                                         .bg(theme::card_elevated)
                                         .border_t_1()
                                         .border_color(theme::border)
@@ -208,22 +285,13 @@ where
                 )
                 .into_element(),
                 DeviceForm::Pad { .. } => when(
-                    move || open_rx.get(),
+                    move || mounted.get(),
                     move || {
                         let close_bg = close.clone();
                         let close_btn = close.clone();
                         let title_hdr = title_rx.clone();
                         let title_a11y = title_rx.clone();
                         let body = make_content();
-
-                        let card_scale = animated_value(if reduce_motion() { 1.0 } else { 0.96 });
-                        let card_y = animated_value(if reduce_motion() { 0.0 } else { 8.0 });
-                        let fade = animated_value(if reduce_motion() { 1.0 } else { 0.0 });
-                        if !reduce_motion() {
-                            motion::animate_spring(&card_scale, 1.0, motion::spring_snappy());
-                            motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
-                            motion::animate_timing(&fade, 1.0, motion::timing_fast());
-                        }
 
                         let pad_card_max_h = || {
                             let bottom = keyboard_height().0.max(safe_area().bottom.0);
@@ -260,7 +328,7 @@ where
                                         .max_h(move || px(pad_card_max_h()))
                                         .p_5()
                                         .gap_4()
-                                        .rounded(px(radius::XL))
+                                        .rounded(px(radius::SHEET))
                                         .bg(theme::card_elevated)
                                         .border_1()
                                         .border_color(theme::border)
@@ -298,13 +366,6 @@ where
                             let title_hdr = title_rx.clone();
                             let title_a11y = title_rx.clone();
                             let body = make_content();
-                            let card_scale =
-                                animated_value(if reduce_motion() { 1.0 } else { 0.96 });
-                            let card_y = animated_value(if reduce_motion() { 0.0 } else { 8.0 });
-                            if !reduce_motion() {
-                                motion::animate_spring(&card_scale, 1.0, motion::spring_snappy());
-                                motion::animate_spring(&card_y, 0.0, motion::spring_snappy());
-                            }
                             dialog()
                                 .animation(if reduce_motion() {
                                     ModalAnimation::None
@@ -345,7 +406,7 @@ where
                                                     })
                                                     .p_5()
                                                     .gap_4()
-                                                    .rounded(px(radius::XL))
+                                                    .rounded(px(radius::SHEET))
                                                     .bg(theme::card_elevated)
                                                     .border_1()
                                                     .border_color(theme::border)
@@ -1304,7 +1365,7 @@ fn phone_action_sheet(
         .backdrop_style(|s| s.bg(theme::scrim))
         .popup_style(|s| {
             s.w_full()
-                .rounded_t(px(22.0))
+                .rounded_t(px(radius::SHEET))
                 .bg(theme::card_elevated)
                 .border_t_1()
                 .border_color(theme::border)
@@ -1405,15 +1466,15 @@ fn menu_popup_style(s: StyleRefinement, desktop_min_w: f32) -> StyleRefinement {
         s.min_w(px(desktop_min_w))
             .max_w(move || px((window().width.0 - 24.0).clamp(200.0, 320.0)))
             .p_1p5()
-            .rounded(px(radius::LG))
+            .rounded(px(radius::CARD))
             .bg(theme::popover)
             .border_1()
             .border_color(theme::border)
             .elevation(Elevation::Popover)
             .transition_all()
-            .duration(move || motion::transition_ms(180.0))
+            .duration(move || motion::transition_ms(150.0))
     } else {
-        s.rounded_t(px(22.0))
+        s.rounded_t(px(radius::SHEET))
             .bg(theme::card_elevated)
             .border_t_1()
             .border_color(theme::border)

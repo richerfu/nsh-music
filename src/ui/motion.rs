@@ -7,54 +7,56 @@ use nsh_core::{
     prelude::*,
 };
 
-/// Snappy spring for buttons, interactive controls, and quick micro-interactions.
+/// Crisp near-critically-damped spring for page push/pop, bottom sheets, and
+/// interactive snaps (`stiffness: 900, damping: 57`, `settle_ms ≈ 242ms`).
 pub const SPRING_SNAPPY: Spring = Spring {
-    stiffness: 460.0,
-    damping: 34.0,
+    stiffness: 900.0,
+    damping: 57.0,
     mass: 1.0,
     velocity: None,
     frame_rate: None,
 };
 
-/// Gentle settle spring for Now Playing overlay slides, play/pause morphs, and
-/// sheet/panel transitions.
+/// Smooth high-response spring for full-screen Now Playing overlay slides and
+/// large panel settles (`stiffness: 700, damping: 50`, `settle_ms ≈ 276ms`).
 pub const SPRING_GENTLE: Spring = Spring {
-    stiffness: 280.0,
-    damping: 29.0,
+    stiffness: 700.0,
+    damping: 50.0,
     mass: 1.0,
     velocity: None,
     frame_rate: None,
 };
 
-/// Playful bounce spring for the Like Heart toggle (`stiffness: 220, damping: 11`).
+/// Playful bounce spring for the Like Heart toggle (`stiffness: 320, damping: 14`).
 pub const SPRING_POP: Spring = Spring {
-    stiffness: 220.0,
-    damping: 11.0,
-    mass: 1.0,
-    velocity: None,
-    frame_rate: None,
-};
-
-/// Critically-settled spring for indicator slides and Play/Pause glyph transitions.
-pub const SPRING_SETTLE: Spring = Spring {
     stiffness: 320.0,
-    damping: 30.0,
+    damping: 14.0,
     mass: 1.0,
     velocity: None,
     frame_rate: None,
 };
 
-/// Fast hover/color response (`120ms`).
-pub const TIMING_INSTANT: Timing = Timing::new(120.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
+/// Near-critically-damped spring for indicator slides and Play/Pause glyph
+/// morphs (`stiffness: 780, damping: 52`, `settle_ms ≈ 266ms`).
+pub const SPRING_SETTLE: Spring = Spring {
+    stiffness: 780.0,
+    damping: 52.0,
+    mass: 1.0,
+    velocity: None,
+    frame_rate: None,
+};
 
-/// Fast UI state transition (`180ms`, soft cubic settle).
-pub const TIMING_FAST: Timing = Timing::new(180.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
+/// Fast hover/color/tab response (`110ms`, Cubic Out).
+pub const TIMING_INSTANT: Timing = Timing::new(110.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
 
-/// Standard navigation / sidebar / popup transition (`240ms`, ease-in-out).
-pub const TIMING_BASE: Timing = Timing::new(240.0, Easing::Curve(Curve::Cubic, EaseMode::InOut));
+/// Crisp UI state / sheet / overlay fade transition (`150ms`, Cubic Out).
+pub const TIMING_FAST: Timing = Timing::new(150.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
 
-/// Slow ambient mood crossfade for artwork tint & backdrop transitions (`480ms`).
-pub const TIMING_AMBIENT: Timing = Timing::new(480.0, Easing::Curve(Curve::Cubic, EaseMode::InOut));
+/// Standard navigation / sidebar / popup transition (`200ms`, Cubic Out).
+pub const TIMING_BASE: Timing = Timing::new(200.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
+
+/// Slow ambient mood crossfade for artwork tint & backdrop transitions (`420ms`).
+pub const TIMING_AMBIENT: Timing = Timing::new(420.0, Easing::Curve(Curve::Cubic, EaseMode::Out));
 
 /// Snappy spring preset, returning `None` when the user enabled Reduce Motion.
 pub fn spring_snappy() -> Option<Spring> {
@@ -197,5 +199,29 @@ pub fn haptic_soft() {
 pub fn haptic_success() {
     if !os().is_desktop() {
         haptic(Haptic::Notification(HapticNotification::Success));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_springs_settle_promptly_without_sluggish_tail() {
+        let snappy_ms = SPRING_SNAPPY.settle_ms();
+        let gentle_ms = SPRING_GENTLE.settle_ms();
+        let settle_ms = SPRING_SETTLE.settle_ms();
+        assert!(
+            snappy_ms < 260.0,
+            "SPRING_SNAPPY settle_ms={snappy_ms}ms should stay snappy (< 260ms)"
+        );
+        assert!(
+            gentle_ms < 290.0,
+            "SPRING_GENTLE settle_ms={gentle_ms}ms should stay responsive (< 290ms)"
+        );
+        assert!(
+            settle_ms < 280.0,
+            "SPRING_SETTLE settle_ms={settle_ms}ms should stay responsive (< 280ms)"
+        );
     }
 }

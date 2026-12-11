@@ -133,7 +133,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                         },
                     )
                     .min_h(min_h)
-                    .when(is_phone, |b| b.rounded_full())
                 }))
                 .child(
                     ghost_button(
@@ -145,7 +144,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                         },
                     )
                     .min_h(min_h)
-                    .when(is_phone, |b| b.rounded_full())
                     .disabled(pl.tracks.is_empty()),
                 )
                 .children(
@@ -161,7 +159,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                             move || edit_order.update(|e| *e = !*e),
                         )
                         .min_h(min_h)
-                        .when(is_phone, |b| b.rounded_full())
                     }),
                 )
                 .children(can_rename.then(move || {
@@ -175,7 +172,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                         },
                     )
                     .min_h(min_h)
-                    .when(is_phone, |b| b.rounded_full())
                 }))
                 .children(can_delete.then(move || {
                     ghost_button(
@@ -193,7 +189,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                         },
                     )
                     .min_h(min_h)
-                    .when(is_phone, |b| b.rounded_full())
                 }));
 
             let actions = if form.is_phone() {

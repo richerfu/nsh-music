@@ -997,6 +997,14 @@ fn pad_landscape_and_portrait_adaptive_flows() {
     app.wait_for("新建歌单").unwrap();
     app.press("id:pad-forward-btn").unwrap();
     app.wait_for("id:pad-settings-split").unwrap();
+    assert!(
+        !app.screen().matches("id:pad-player-dock").unwrap(),
+        "`pad-player-dock` must hide on Settings routes"
+    );
+
+    // Return to Library music route -> floating player dock reappears cleanly.
+    app.press("id:pad-nav-library").unwrap();
+    app.wait_for("id:pad-player-dock").unwrap();
 
     // Open & close Now Playing overlay on Pad Landscape.
     app.press("id:pad-now-playing-trigger").unwrap();
@@ -1170,7 +1178,23 @@ fn phone_flows_back_press_sheet_dismiss_and_touch_targets() {
         &["phone-mini-player", "phone-next-btn"],
     ));
 
-    // 6. Open Now Playing sheet from mini-player, verify capability gating & modes, dismiss via back().
+    // 6. Verify mobile mini-player hides on Settings / Plugins routes and returns on music tabs.
+    app.press("id:tab-settings").unwrap();
+    app.wait_for("id:phone-settings-list").unwrap();
+    app.wait_for_gone("id:phone-mini-player-dock", GONE_TIMEOUT)
+        .unwrap();
+    app.press("id:phone-settings-plugins").unwrap();
+    app.wait_for("id:phone-settings-detail").unwrap();
+    assert!(
+        !app.screen().matches("id:phone-mini-player-dock").unwrap(),
+        "`phone-mini-player-dock` must remain hidden on SettingsDetail(Plugins)"
+    );
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:phone-settings-list").unwrap();
+    app.press("id:tab-home").unwrap();
+    app.wait_for("id:phone-mini-player-dock").unwrap();
+
+    // 7. Open Now Playing sheet from mini-player, verify capability gating & modes, dismiss via back().
     app.press("id:phone-mini-player").unwrap();
     app.wait_for("id:now-playing-overlay").unwrap();
     assert!(
@@ -2515,7 +2539,13 @@ fn form_factor_parity_source_switcher_virtual_compat_and_now_playing() {
             &app,
             &["plugins-mobile-virtual-compat-switch"],
         ));
+        assert!(
+            !app.screen().matches("id:pad-player-dock").unwrap(),
+            "`pad-player-dock` must hide on Pad Portrait Settings routes"
+        );
 
+        app.press("id:pad-back-btn").unwrap();
+        app.wait_for("id:pad-now-playing-trigger").unwrap();
         app.press("id:pad-now-playing-trigger").unwrap();
         app.wait_for("id:now-playing-overlay").unwrap();
         touch_violations.extend(check_min_touch_targets(
@@ -2758,6 +2788,14 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
         app.wait_for("id:phone-mini-player-dock").unwrap();
 
         for deep_link in [&hierarchical_url, &opaque_url] {
+            if !app.screen().matches("id:phone-mini-player").unwrap() {
+                if app.screen().matches("id:phone-back-btn").unwrap() {
+                    app.press("id:phone-back-btn").unwrap();
+                    app.wait_for("id:tab-home").unwrap();
+                }
+                app.press("id:tab-home").unwrap();
+                app.wait_for("id:phone-mini-player").unwrap();
+            }
             app.press("id:phone-mini-player").unwrap();
             app.wait_for("id:now-playing-overlay").unwrap();
 
@@ -2770,6 +2808,10 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
             assert!(
                 !app.screen().matches("id:phone-tab-bar").unwrap(),
                 "Phone deep link must navigate to Level-2 SettingsDetail(Plugins) with tab bar hidden"
+            );
+            assert!(
+                !app.screen().matches("id:phone-mini-player-dock").unwrap(),
+                "Phone mini-player dock must hide on SettingsDetail(Plugins)"
             );
             app.wait_for("id:confirm-plugin-install-btn").unwrap();
             app.wait_for("Fixture Wave Music").unwrap();

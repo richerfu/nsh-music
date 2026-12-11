@@ -236,28 +236,26 @@ fn modal_visible_in(store: AppStore, window: AppWindow) -> bool {
 
 fn render_window_modal(store: AppStore, window: AppWindow) -> View {
     let is_open = computed(move || modal_visible_in(store, window));
-    let modal_title = computed(move || {
-        if !is_open.get() {
-            return SharedString::default();
+    let retained_modal = signal(ActiveModal::None);
+    let retained_title = signal(SharedString::default());
+    effect(move || {
+        let visible = modal_visible_in(store, window);
+        let modal = store.active_modal.get();
+        if visible {
+            let title = modal_title_for(store, &modal);
+            retained_modal.set(modal);
+            retained_title.set(title);
         }
-        store.active_modal.with(|m| modal_title_for(store, m))
     });
 
     adaptive_modal(
         is_open,
-        modal_title,
+        retained_title,
         move || store.close_modal_in(window),
         move || {
             view().w_full().child(dynamic(move || {
-                let visible = modal_visible_in(store, window);
-                let modal = store.active_modal.get();
-                untracked(move || {
-                    if visible {
-                        render_modal_body(store, modal)
-                    } else {
-                        view().into_element()
-                    }
-                })
+                let modal = retained_modal.get();
+                untracked(move || render_modal_body(store, modal))
             }))
         },
     )
@@ -752,7 +750,7 @@ pub(crate) fn shimmer_detail_hero(form: DeviceForm, circular: bool) -> View {
     view()
         .w_full()
         .p(px(if form.is_phone() { 18.0 } else { 24.0 }))
-        .rounded(px(radius::XL))
+        .rounded(px(radius::CARD))
         .bg(theme::card)
         .border_1()
         .border_color(theme::border)
@@ -1922,8 +1920,8 @@ pub(crate) fn detail_hero(
 }
 
 /// Renders the primary Play / Shuffle action row on detail heroes:
-/// - **Phone**: balanced side-by-side equal-width rounded-pill buttons (`38pt` tall
-///   with `hit_slop` expanding to `44pt` touch area) with leading Play / Shuffle glyphs.
+/// - **Phone**: balanced side-by-side equal-width action buttons (`36pt` tall
+///   with `radius::CONTROL` and `hit_slop` expanding to `44pt` touch area) with leading Play / Shuffle glyphs.
 /// - **Desktop / Pad**: crisp inline primary + ghost buttons.
 pub(crate) fn hero_play_shuffle_buttons(
     store: AppStore,
@@ -1933,21 +1931,21 @@ pub(crate) fn hero_play_shuffle_buttons(
     on_shuffle: Option<Rc<dyn Fn()>>,
 ) -> View {
     if form.is_phone() {
-        let play_pill = button()
+        let play_btn = button()
             .on_press(move || {
                 motion::haptic_light();
                 on_play();
             })
             .disabled(disabled)
-            .hit_slop(theme::hit_slop_y(3.0))
+            .hit_slop(theme::hit_slop_y(4.0))
             .flex_1()
-            .h(px(38.0))
+            .h(px(36.0))
             .px_3p5()
             .flex_row()
             .items_center()
             .justify_center()
             .gap_1p5()
-            .rounded_full()
+            .rounded(px(radius::CONTROL))
             .bg(theme::primary)
             .transition_all()
             .duration(move || motion::transition_ms(140.0))
@@ -1969,7 +1967,7 @@ pub(crate) fn hero_play_shuffle_buttons(
             .flex_row()
             .items_center()
             .gap_2()
-            .child(play_pill)
+            .child(play_btn)
             .children(on_shuffle.map(|shuf| {
                 button()
                     .on_press(move || {
@@ -1977,15 +1975,15 @@ pub(crate) fn hero_play_shuffle_buttons(
                         shuf();
                     })
                     .disabled(disabled)
-                    .hit_slop(theme::hit_slop_y(3.0))
+                    .hit_slop(theme::hit_slop_y(4.0))
                     .flex_1()
-                    .h(px(38.0))
+                    .h(px(36.0))
                     .px_3p5()
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .rounded_full()
+                    .rounded(px(radius::CONTROL))
                     .bg(theme::secondary)
                     .border_1()
                     .border_color(theme::border)
@@ -2041,10 +2039,8 @@ pub(crate) fn detail_hero_custom_subtitle(
     };
     let art_radius = if circular_art {
         radius::PILL
-    } else if form.is_phone() {
-        radius::LG
     } else {
-        radius::XL
+        radius::CARD
     };
     let effective_art_radius = art_radius.min(art_size * 0.5);
     let hero_uri = sized_artwork_url(&image_url, ARTWORK_SIZE_HERO);
@@ -2174,7 +2170,7 @@ pub(crate) fn detail_hero_custom_subtitle(
             .w_full()
             .p(px(if is_phone { 14.0 } else { 24.0 }))
             .gap(px(if is_phone { 10.0 } else { 16.0 }))
-            .rounded(px(if is_phone { radius::LG } else { radius::XL }))
+            .rounded(px(radius::CARD))
             .overflow_hidden()
             .bg_linear_to_br()
             .gradient_from(theme::artwork_tint(accent))
@@ -2554,6 +2550,7 @@ pub(crate) fn refresh_pill_button(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let is_phone = form.is_phone();
+    let visual_h = if form.is_touch() { 36.0 } else { 34.0 };
     button()
         .group()
         .on_press(move || {
@@ -2563,7 +2560,7 @@ pub(crate) fn refresh_pill_button(
         .disabled(move || loading.get())
         .min_h(px(form.min_touch_target()))
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
         .transition_transform()
         .duration(move || motion::transition_ms(140.0))
@@ -2572,17 +2569,13 @@ pub(crate) fn refresh_pill_button(
         .disabled_style(|s| s.opacity(0.65))
         .child(
             view()
-                .h(px(if is_phone { 32.0 } else { 34.0 }))
+                .h(px(visual_h))
                 .px(px(if is_phone { 12.0 } else { 14.0 }))
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .rounded(px(if is_phone {
-                    radius::PILL
-                } else {
-                    radius::CONTROL
-                }))
+                .rounded(px(radius::CONTROL))
                 .bg(theme::secondary)
                 .border_1()
                 .border_color(theme::border)
@@ -2605,7 +2598,7 @@ pub(crate) fn refresh_pill_button(
                         }
                     })
                     .number_of_lines(1)
-                    .text_size(px(if is_phone { 12.5 } else { font_size::BODY }))
+                    .text_size(px(if is_phone { 13.5 } else { font_size::BODY }))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::fg),
                 ),
@@ -2625,7 +2618,6 @@ pub(crate) fn pagination_footer(
 ) -> View {
     let on_press = Rc::new(on_press);
     let min_h = px(form.min_touch_target());
-    let is_phone = form.is_phone();
 
     view().w_full().child(when(
         move || has_more() || loading_more(),
@@ -2652,8 +2644,7 @@ pub(crate) fn pagination_footer(
                     .test_id(test_id)
                     .min_w(min_h)
                     .min_h(min_h)
-                    .disabled(loading_more)
-                    .when(is_phone, |b| b.rounded_full()),
+                    .disabled(loading_more),
                 )
         },
     ))

@@ -83,7 +83,7 @@ fn pad_landscape_body(store: AppStore, form: DeviceForm, kb_open: Memo<bool>) ->
                 .child(pad_top_bar(store, false))
                 .child(pad_main_viewport(store, form))
                 .child(when(
-                    move || !kb_open.get(),
+                    move || !kb_open.get() && store.route.with(AppStore::shows_mobile_mini_player),
                     move || pad_floating_player_dock(store, true),
                 )),
         )
@@ -97,7 +97,7 @@ fn pad_portrait_body(store: AppStore, form: DeviceForm, kb_open: Memo<bool>) -> 
         .child(pad_top_bar(store, true))
         .child(pad_main_viewport(store, form))
         .child(when(
-            move || !kb_open.get(),
+            move || !kb_open.get() && store.route.with(AppStore::shows_mobile_mini_player),
             move || pad_floating_player_dock(store, false),
         ))
 }

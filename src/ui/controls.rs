@@ -433,8 +433,9 @@ pub fn pill_button(
 }
 
 /// Primary Coral Rose action button.
-/// On touch devices, wraps a sleek `36pt` rounded pill inside a transparent
-/// `>= 44pt` touch hit-box so actions stay crisp without looking bulky.
+/// Uses the unified [`radius::CONTROL`] (`10pt`) corner radius across Desktop,
+/// Pad, and Phone; on touch devices wraps a sleek `36pt` visual surface inside
+/// a transparent `>= 44pt` touch hit-box.
 pub fn primary_button(
     label: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
@@ -456,7 +457,7 @@ pub fn primary_button(
         .min_w(min_w)
         .min_h(min_h)
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
         .transition_transform()
         .duration(move || motion::transition_ms(140.0))
@@ -467,27 +468,23 @@ pub fn primary_button(
             Elevated::elevation(
                 view()
                     .h(move || match theme::detect_device_form() {
-                        DeviceForm::Phone => px(36.0),
-                        DeviceForm::Pad { .. } => px(38.0),
+                        DeviceForm::Phone | DeviceForm::Pad { .. } => px(36.0),
                         DeviceForm::Desktop => px(34.0),
                     })
                     .px(move || match theme::detect_device_form() {
-                        DeviceForm::Phone => px(15.0),
+                        DeviceForm::Phone => px(14.0),
                         DeviceForm::Pad { .. } | DeviceForm::Desktop => px(16.0),
                     })
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .rounded(move || match theme::detect_device_form() {
-                        DeviceForm::Phone => px(radius::PILL),
-                        DeviceForm::Pad { .. } | DeviceForm::Desktop => px(radius::CONTROL),
-                    })
+                    .rounded(px(radius::CONTROL))
                     .bg(theme::primary),
                 Elevation::Subtle,
             )
             .transition_colors()
-            .duration(move || motion::transition_ms(160.0))
+            .duration(move || motion::transition_ms(140.0))
             .group_hover(|s| s.bg(theme::primary_hover))
             .child(
                 text(label)
@@ -505,9 +502,8 @@ pub fn primary_button(
         )
 }
 
-/// Quiet secondary action button.
-/// On Phone, renders a sleek `34pt` tinted pill inside a transparent `>= 44pt`
-/// touch target; on Desktop, keeps a quiet transparent ghost wash.
+/// Secondary action button matching [`primary_button`]'s exact `10pt`
+/// (`radius::CONTROL`) geometry and height across Desktop, Pad, and Phone.
 pub fn ghost_button(
     label: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
@@ -517,7 +513,7 @@ pub fn ghost_button(
         DeviceForm::Pad { .. } | DeviceForm::Phone => px(44.0),
     };
     let min_w = move || match theme::detect_device_form() {
-        DeviceForm::Phone => px(60.0),
+        DeviceForm::Phone => px(64.0),
         DeviceForm::Pad { .. } | DeviceForm::Desktop => px(88.0),
     };
     button()
@@ -529,7 +525,7 @@ pub fn ghost_button(
         .min_w(min_w)
         .min_h(min_h)
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .bg(colors::TRANSPARENT)
         .transition_transform()
         .duration(move || motion::transition_ms(140.0))
@@ -539,52 +535,98 @@ pub fn ghost_button(
         .child(
             view()
                 .h(move || match theme::detect_device_form() {
-                    DeviceForm::Phone => px(34.0),
-                    DeviceForm::Pad { .. } => px(36.0),
+                    DeviceForm::Phone | DeviceForm::Pad { .. } => px(36.0),
                     DeviceForm::Desktop => px(34.0),
                 })
                 .px(move || match theme::detect_device_form() {
-                    DeviceForm::Phone => px(13.0),
-                    DeviceForm::Pad { .. } | DeviceForm::Desktop => px(12.0),
+                    DeviceForm::Phone => px(14.0),
+                    DeviceForm::Pad { .. } | DeviceForm::Desktop => px(14.0),
                 })
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .rounded(move || match theme::detect_device_form() {
-                    DeviceForm::Phone => px(radius::PILL),
-                    DeviceForm::Pad { .. } | DeviceForm::Desktop => px(radius::CONTROL),
-                })
-                .bg(move || {
-                    if theme::detect_device_form().is_phone() {
-                        theme::secondary()
-                    } else {
-                        colors::TRANSPARENT
-                    }
-                })
+                .rounded(px(radius::CONTROL))
+                .bg(theme::secondary)
                 .border_1()
-                .border_color(move || {
-                    if theme::detect_device_form().is_phone() {
-                        theme::border()
-                    } else {
-                        colors::TRANSPARENT
-                    }
-                })
+                .border_color(theme::border)
                 .transition_colors()
                 .duration(move || motion::transition_ms(140.0))
-                .group_hover(|s| s.bg(theme::hover))
+                .group_hover(|s| s.bg(theme::accent))
                 .child(
                     text(label)
                         .number_of_lines(1)
                         .text_size(move || {
                             if theme::detect_device_form().is_phone() {
-                                px(13.0)
+                                px(13.5)
                             } else {
                                 px(font_size::BODY)
                             }
                         })
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg),
+                ),
+        )
+}
+
+/// Soft destructive action button with optional leading glyph, matching the
+/// exact [`radius::CONTROL`] (`10pt`) geometry and height of [`primary_button`]
+/// and [`ghost_button`].
+pub fn danger_button(
+    glyph: Option<Icon>,
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let min_h = move || match theme::detect_device_form() {
+        DeviceForm::Desktop => px(34.0),
+        DeviceForm::Pad { .. } | DeviceForm::Phone => px(44.0),
+    };
+    button()
+        .group()
+        .on_press(move || {
+            motion::haptic_light();
+            on_press();
+        })
+        .min_h(min_h)
+        .justify_center()
+        .rounded(px(radius::CONTROL))
+        .bg(colors::TRANSPARENT)
+        .transition_transform()
+        .duration(move || motion::transition_ms(140.0))
+        .active(|s| s.opacity(0.86).scale(motion::press_scale))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+        .disabled_style(|s| s.opacity(0.45))
+        .child(
+            view()
+                .h(move || match theme::detect_device_form() {
+                    DeviceForm::Phone | DeviceForm::Pad { .. } => px(36.0),
+                    DeviceForm::Desktop => px(34.0),
+                })
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(radius::CONTROL))
+                .bg(theme::danger_soft)
+                .border_1()
+                .border_color(move || theme::danger().opacity(0.18))
+                .transition_colors()
+                .duration(move || motion::transition_ms(140.0))
+                .group_hover(|s| s.opacity(0.88))
+                .children(glyph.map(|g| icon(g, 14.0, colors::DANGER)))
+                .child(
+                    text(label)
+                        .number_of_lines(1)
+                        .text_size(move || {
+                            if theme::detect_device_form().is_phone() {
+                                px(13.5)
+                            } else {
+                                px(font_size::BODY)
+                            }
+                        })
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::danger),
                 ),
         )
 }
@@ -920,7 +962,7 @@ pub fn styled_select(
                     .backdrop_style(|s| s.bg(theme::scrim))
                     .popup_style(|s| {
                         s.w_full()
-                            .rounded_t(px(22.0))
+                            .rounded_t(px(radius::SHEET))
                             .bg(theme::card_elevated)
                             .border_t_1()
                             .border_color(theme::border)
@@ -1065,13 +1107,13 @@ pub fn styled_select(
             if os().is_desktop() {
                 s.max_w(move || px((window().width.0 - 24.0).clamp(200.0, 340.0)))
                     .p_1p5()
-                    .rounded(px(radius::LG))
+                    .rounded(px(radius::CARD))
                     .border_1()
                     .border_color(theme::border)
                     .bg(theme::popover)
                     .elevation(Elevation::Popover)
             } else {
-                s.rounded_t(px(22.0))
+                s.rounded_t(px(radius::SHEET))
                     .bg(theme::card_elevated)
                     .border_t_1()
                     .border_color(theme::border)

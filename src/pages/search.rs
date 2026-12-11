@@ -105,11 +105,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
             .h(px(field_h))
             .flex_row()
             .items_center()
-            .rounded(px(if is_phone {
-                radius::PILL
-            } else {
-                radius::CONTROL
-            }))
+            .rounded(px(radius::CONTROL))
             .bg(if is_phone {
                 theme::secondary()
             } else {
@@ -375,16 +371,12 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                         .self_start()
                         .gap(px(if is_phone { 2.0 } else { 4.0 }))
                         .p(px(if is_phone { 3.0 } else { 4.0 }))
-                        .rounded(px(if is_phone {
-                            radius::PILL
-                        } else {
-                            radius::CONTROL
-                        }))
+                        .rounded(px(radius::CONTROL))
                         .bg(theme::muted)
                         .indicator_style(move |s| {
                             s.top(px(if is_phone { 3.0 } else { 4.0 }))
                                 .bottom(px(if is_phone { 3.0 } else { 4.0 }))
-                                .rounded(px(if is_phone { radius::PILL } else { radius::SM }))
+                                .rounded(px(radius::SM))
                                 .bg(theme::card_elevated)
                                 .elevation(Elevation::Subtle)
                         })

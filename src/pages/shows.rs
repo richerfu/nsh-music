@@ -250,7 +250,6 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                     },
                 )
                 .min_h(min_h)
-                .when(form.is_phone(), |b| b.rounded_full())
             });
 
             let actions = if form.is_phone() {

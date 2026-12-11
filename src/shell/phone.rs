@@ -326,24 +326,24 @@ fn phone_main_viewport(store: AppStore) -> View {
             fade.set(1.0);
             return;
         }
-        let prev_l2 = AppStore::is_phone_secondary_route(&prev);
-        let next_l2 = AppStore::is_phone_secondary_route(&next);
-        if next_l2 && !prev_l2 {
-            // Pushing into a Level-2 page: subtle mobile slide-in from right.
-            slide_x.set(24.0);
-            fade.set(0.75);
+        let prev_depth = AppStore::phone_route_depth(&prev);
+        let next_depth = AppStore::phone_route_depth(&next);
+        if next_depth > prev_depth {
+            // Pushing deeper (L1 -> L2 or L2 -> L3): crisp mobile slide-in from right.
+            slide_x.set(28.0);
+            fade.set(0.72);
             motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
-            motion::animate_timing(&fade, 1.0, motion::timing_instant());
-        } else if !next_l2 && prev_l2 {
-            // Returning to a root tab: gentle settle from left.
-            slide_x.set(-14.0);
-            fade.set(0.84);
+            motion::animate_timing(&fade, 1.0, motion::timing_fast());
+        } else if next_depth < prev_depth {
+            // Popping back (L3 -> L2 or L2 -> L1): crisp settle from left.
+            slide_x.set(-20.0);
+            fade.set(0.80);
             motion::animate_spring(&slide_x, 0.0, motion::spring_snappy());
-            motion::animate_timing(&fade, 1.0, motion::timing_instant());
+            motion::animate_timing(&fade, 1.0, motion::timing_fast());
         } else {
-            // Switching root tabs or Level-2 -> Level-2: crisp cross-fade.
+            // Switching peer tabs / sibling routes: near-instant subtle cross-fade.
             slide_x.set(0.0);
-            fade.set(0.88);
+            fade.set(0.92);
             motion::animate_timing(&fade, 1.0, motion::timing_instant());
         }
     });
@@ -395,7 +395,11 @@ fn phone_main_viewport(store: AppStore) -> View {
 }
 
 fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
-    let show_mini = computed(move || !kb_open.get() && store.current_track.with(Option::is_some));
+    let show_mini = computed(move || {
+        !kb_open.get()
+            && store.current_track.with(Option::is_some)
+            && store.route.with(AppStore::shows_mobile_mini_player)
+    });
 
     when(show_mini, move || {
         let track_seed = computed(move || {
@@ -464,7 +468,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                         .test_id("phone-mini-player-dock")
                         .w_full()
                         .h(px(MINI_PLAYER_HEIGHT))
-                        .rounded(px(16.0))
+                        .rounded(px(radius::XL))
                         .overflow_hidden()
                         .bg(move || theme::mini_player_surface(store.current_accent.get()))
                         .style_when(
@@ -548,7 +552,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                     Elevated::elevation(
                                         view()
                                             .size(px(38.0))
-                                            .rounded(px(8.0))
+                                            .rounded(px(radius::CONTROL))
                                             .overflow_hidden()
                                             .flex_shrink_0(),
                                         Elevation::Subtle,
@@ -560,7 +564,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                                 store.current_artwork_uri,
                                                 seed,
                                                 38.0,
-                                                8.0,
+                                                radius::CONTROL,
                                             )
                                         })
                                     }))
@@ -568,7 +572,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                                         view()
                                             .absolute()
                                             .inset_0()
-                                            .rounded(px(8.0))
+                                            .rounded(px(radius::CONTROL))
                                             .border_1()
                                             .border_color(theme::glass_rim)
                                             .pointer_events(PointerEvents::None),
@@ -911,9 +915,9 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
 
 fn phone_bottom_safe_inset(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
     let needs_spacer = computed(move || {
-        !kb_open.get()
-            && store.route.with(AppStore::is_phone_secondary_route)
-            && store.current_track.with(Option::is_none)
+        let showing_mini = store.current_track.with(Option::is_some)
+            && store.route.with(AppStore::shows_mobile_mini_player);
+        !kb_open.get() && store.route.with(AppStore::is_phone_secondary_route) && !showing_mini
     });
 
     when(needs_spacer, move || {

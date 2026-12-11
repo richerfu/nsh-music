@@ -1116,7 +1116,7 @@ fn sidebar_search_area(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .rounded(px(9.0))
+                .rounded(px(radius::CONTROL))
                 .bg(theme::card)
                 .border_1()
                 .border_color(theme::input_border)

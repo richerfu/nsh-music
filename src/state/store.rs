@@ -1462,11 +1462,38 @@ impl AppStore {
 
     /// Returns whether `route` is a pushed secondary screen on Phone (shows `<` back bar).
     pub fn is_phone_secondary_route(route: &Route) -> bool {
+        Self::phone_route_depth(route) > 0
+    }
+
+    /// Navigation hierarchy depth for Phone push/pop transitions:
+    /// - `0`: root tabs (`Home`, root `Browse`, `Library`, `Settings`)
+    /// - `1`: Level-2 pushed screens (`SettingsDetail`, `Search`, detail pages, etc.)
+    /// - `2`: Level-3 deep detail screens (`PluginDetail`)
+    pub fn phone_route_depth(route: &Route) -> u8 {
         match route {
-            Route::Home | Route::Library | Route::Settings => false,
-            Route::Browse { page, .. } => !page.is_empty(),
-            _ => true,
+            Route::Home | Route::Library | Route::Settings => 0,
+            Route::Browse { page, .. } => u8::from(!page.is_empty()),
+            Route::PluginDetail { .. } => 2,
+            _ => 1,
         }
+    }
+
+    /// Returns whether `route` is a Settings / Plugin configuration screen.
+    pub fn is_settings_route(route: &Route) -> bool {
+        matches!(
+            route,
+            Route::Settings
+                | Route::SettingsDetail(_)
+                | Route::Plugins
+                | Route::PluginDetail { .. }
+        )
+    }
+
+    /// Returns whether the mobile floating mini-player / player dock should be
+    /// visible on `route`: shown on music discovery, browsing, library, search,
+    /// and detail screens, and hidden on Settings & Plugin management routes.
+    pub fn shows_mobile_mini_player(route: &Route) -> bool {
+        !Self::is_settings_route(route)
     }
 
     /// Returns whether this binary was compiled for a mobile sandbox target (iOS, Android, HarmonyOS).
@@ -9406,5 +9433,59 @@ mod tests {
         let mut app =
             nsh_testing::Headless::start(config).expect("start plugin update lifecycle test");
         app.wait_for("id:plugin-update-lifecycle-ok").unwrap();
+    }
+
+    #[test]
+    fn mobile_mini_player_hides_on_settings_routes_and_route_depths_match_hierarchy() {
+        for music_route in [
+            Route::Home,
+            Route::Browse {
+                page: String::new(),
+                title: String::new(),
+            },
+            Route::Browse {
+                page: "charts".into(),
+                title: "Charts".into(),
+            },
+            Route::Library,
+            Route::Liked,
+            Route::Search,
+            Route::PlaylistDetail { id: "pl1".into() },
+            Route::AlbumDetail { id: "al1".into() },
+            Route::ArtistDetail { id: "ar1".into() },
+        ] {
+            assert!(
+                AppStore::shows_mobile_mini_player(&music_route),
+                "expected mini-player visible on {music_route:?}"
+            );
+        }
+
+        for settings_route in [
+            Route::Settings,
+            Route::SettingsDetail(SettingsSection::Plugins),
+            Route::SettingsDetail(SettingsSection::General),
+            Route::Plugins,
+            Route::PluginDetail {
+                id: "bilibili".into(),
+            },
+        ] {
+            assert!(
+                !AppStore::shows_mobile_mini_player(&settings_route),
+                "expected mini-player hidden on {settings_route:?}"
+            );
+        }
+
+        assert_eq!(AppStore::phone_route_depth(&Route::Home), 0);
+        assert_eq!(AppStore::phone_route_depth(&Route::Settings), 0);
+        assert_eq!(
+            AppStore::phone_route_depth(&Route::SettingsDetail(SettingsSection::Plugins)),
+            1
+        );
+        assert_eq!(
+            AppStore::phone_route_depth(&Route::PluginDetail {
+                id: "bilibili".into()
+            }),
+            2
+        );
     }
 }
