@@ -3,6 +3,7 @@
 pub mod album;
 pub mod artist;
 pub mod browse;
+mod community;
 pub mod home;
 pub mod liked;
 pub mod now_playing;
@@ -154,6 +155,8 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
 fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
     match modal {
         ActiveModal::None => SharedString::default(),
+        ActiveModal::Community => store.t("plugins.community"),
+        ActiveModal::PlaybackDevices => store.t("player.devices"),
         ActiveModal::InstallPlugin => store.t("dialog.install_plugin.title"),
         ActiveModal::ConfirmPluginInstall { pending } => {
             if pending.is_update {
@@ -162,6 +165,11 @@ fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
                 store.t("plugins.confirm_install.title")
             }
         }
+        ActiveModal::SourceHelp { sign_in, .. } => store.t(if *sign_in {
+            "dialog.sign_in_required.title"
+        } else {
+            "dialog.setup_required.title"
+        }),
         ActiveModal::PluginConfig { .. } => store.t("dialog.plugin_config.title"),
         ActiveModal::QrSignIn { .. } => store.t("dialog.qr_sign_in.title"),
         ActiveModal::WebSignIn { title, .. } => {
@@ -182,10 +190,17 @@ fn modal_title_for(store: AppStore, modal: &ActiveModal) -> SharedString {
 fn render_modal_body(store: AppStore, modal: ActiveModal) -> AnyElement {
     match modal {
         ActiveModal::None => view().into_element(),
+        ActiveModal::Community => community::modal(store).into_element(),
+        ActiveModal::PlaybackDevices => playback_devices(store).into_element(),
         ActiveModal::InstallPlugin => settings::install_plugin_modal(store).into_element(),
         ActiveModal::ConfirmPluginInstall { pending } => {
             settings::confirm_plugin_install_modal(store, pending).into_element()
         }
+        ActiveModal::SourceHelp {
+            source_id,
+            sign_in,
+            reason,
+        } => settings::source_help_modal(store, source_id, sign_in, reason).into_element(),
         ActiveModal::PluginConfig { plugin_id } => {
             settings::plugin_config_modal(store, plugin_id).into_element()
         }
@@ -272,6 +287,47 @@ pub fn render_active_modal(store: AppStore) -> View {
 /// (`AppWindow::Settings`, `src/shell/desktop.rs`).
 pub fn render_settings_modal(store: AppStore) -> View {
     render_window_modal(store, AppWindow::Settings)
+}
+
+fn playback_devices(store: AppStore) -> View {
+    let min_h = px(theme::detect_device_form().min_touch_target());
+    view()
+        .w_full()
+        .gap_2()
+        .child(dynamic(move || {
+            let devices = store.remote_devices.get();
+            let active = store.active_remote_device.get();
+            let mut rows = view().w_full().gap_2();
+            if devices.is_empty() {
+                rows = rows.child(text(store.t("common.empty")).text_color(theme::muted_fg));
+            }
+            for device in devices {
+                let selected = active.as_ref() == Some(&device.id);
+                rows = rows.child(
+                    button()
+                        .w_full()
+                        .min_h(min_h)
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .on_press(move || store.select_remote_device(device.id.clone()))
+                        .child(icon(
+                            if selected { Icon::Check } else { Icon::Cast },
+                            18.,
+                            colors::PRIMARY,
+                        ))
+                        .child(text(device.name).number_of_lines(1)),
+                );
+            }
+            rows
+        }))
+        .child(
+            ghost_button(
+                move || store.t("common.refresh"),
+                move || store.refresh_remote_devices(),
+            )
+            .min_h(min_h),
+        )
 }
 
 fn create_playlist_modal(store: AppStore, initial_track_id: Option<String>) -> View {

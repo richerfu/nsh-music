@@ -132,8 +132,8 @@ pub fn desktop_shell(store: AppStore) -> View {
     // Refresh remote devices whenever the active source supports remote control.
     effect(move || {
         let _source = store.active_source_id.get();
-        if store.active_can("remoteDevices") {
-            untracked(|| store.refresh_remote_devices());
+        if store.can_select_device() {
+            untracked(|| store.load_remote_devices(false));
         }
     });
 
@@ -1865,7 +1865,13 @@ fn sidebar_playlist_row(
 }
 
 fn desktop_sidebar_footer(store: AppStore, collapsed: Signal<bool>) -> View {
-    let can_account = computed(move || store.active_can("signIn") || store.active_can("account"));
+    let can_account = computed(move || {
+        store.active_can("signIn")
+            || store.active_can("qrSignIn")
+            || store
+                .active_source_entry()
+                .is_some_and(|e| e.account.is_some())
+    });
     let settings_active = computed(move || {
         store.settings_window_open.get()
             || matches!(
@@ -2512,7 +2518,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                     .test_id("desktop-queue-btn"),
                 )
                 .child(when(
-                    move || store.active_can("remoteDevices"),
+                    move || store.can_select_device(),
                     move || remote_devices_menu(store),
                 ))
                 .child(
@@ -2651,20 +2657,11 @@ fn remote_devices_menu(store: AppStore) -> View {
 
         untracked(move || {
             let mut actions = Vec::with_capacity(devices.len() + 2);
-            let local_act = ContextMenuAction::new(store.t("player.local_device"), move || {
-                store.select_remote_device(None);
-            });
-            actions.push(if active_id.is_none() {
-                local_act.icon(Icon::Check)
-            } else {
-                local_act.icon(Icon::Volume)
-            });
-
             for dev in devices {
-                let is_active = active_id.as_deref() == Some(dev.id.as_str()) || dev.active;
+                let is_active = active_id.as_deref() == Some(dev.id.as_str());
                 let dev_id = dev.id.clone();
                 let act = ContextMenuAction::new(SharedString::from(dev.name), move || {
-                    store.select_remote_device(Some(dev_id.clone()));
+                    store.select_remote_device(dev_id.clone());
                 });
                 actions.push(if is_active {
                     act.icon(Icon::Check)

@@ -4173,6 +4173,115 @@ fn seed_capability_source(guard: &IsolatedStateGuard, code: &str) {
 }
 
 #[test]
+fn shared_plugin_source_help_requires_user_choice_and_keeps_failed_like_unset() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let attempt=0;
+        export function search(){return {tracks:[{id:"one",name:"Track One"}]}}
+        export function like(){
+            if (++attempt===1) throw {code:"signIn",message:"Connect the source"};
+            throw {code:"setup",message:"Configure the source"};
+        }
+        export function signIn(){ throw new Error("unexpected sign in"); }
+    "#,
+    );
+    for (w, h, os, idiom, entry) in [
+        (
+            1280.,
+            800.,
+            Os::MacOs,
+            Idiom::Desktop,
+            "desktop-search-input",
+        ),
+        (1024., 768., Os::Ios, Idiom::Pad, "pad-nav-search"),
+        (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
+    ] {
+        let mut app = start_viewport(w, h, os, idiom);
+        app.press(&format!("id:{entry}")).unwrap();
+        app.press("text:one").unwrap();
+        app.wait_for("id:track-row-like").unwrap();
+        app.press("id:track-row-like").unwrap();
+        app.wait_for("id:source-help-cancel").unwrap();
+        app.wait_for("text:Connect the source").unwrap();
+        assert!(!app.screen().matches("text:/unexpected sign in/").unwrap());
+        app.press("id:source-help-cancel").unwrap();
+        app.wait_for_gone("id:source-help-cancel", GONE_TIMEOUT)
+            .unwrap();
+        assert!(!app.screen().selected("id:track-row-like").unwrap());
+        app.press("id:track-row-like").unwrap();
+        app.wait_for("text:Configure the source").unwrap();
+        app.wait_for("id:source-open-config").unwrap();
+    }
+}
+
+#[test]
+fn shared_plugin_remote_manifest_routes_queue_to_the_source_and_follows_track_changes() {
+    let guard = IsolatedStateGuard::acquire();
+    let dir = guard.plugins_dir.path.join("test-remote");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plugin.json"),r#"{"id":"test-remote","name":"Speaker","main":"index.js","version":"1.0.0","playback":"remote","permissions":{}}"#).unwrap();
+    fs::write(dir.join("index.js"),r#"
+        let started=false;
+        export function search(){return {tracks:[{id:"a",name:"Remote A",duration:150000},{id:"b",name:"Remote B",duration:120000}]}}
+        export function stream(){throw new Error("called stream");}
+        export function remotePlay({ids,start,position}){
+            if(ids.join("|")!=="a|b"||start!==0||position!==0)throw new Error("bad arguments");
+            started=true;
+        }
+        export function remoteState(){return {playing:true,trackId:started?"b":"a",position:5000,duration:120000};}
+        export function remotePause(){}
+        export function remoteResume(){}
+    "#).unwrap();
+    PlaybackSession {
+        active_source_id: "test-remote".into(),
+        recent_searches: vec!["one".into()],
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+    let mut app = start_viewport(390., 844., Os::Android, Idiom::Phone);
+    app.press("id:phone-search-btn").unwrap();
+    app.press("text:one").unwrap();
+    app.wait_for("text:Remote A").unwrap();
+    app.press("text:Remote A").unwrap();
+    app.wait_for("id:phone-mini-player >> text:Remote A")
+        .unwrap();
+    app.wait_until("followed device", Duration::from_secs(8), |s| {
+        s.matches("id:phone-mini-player >> text:Remote B")
+            .unwrap_or(false)
+    })
+    .unwrap();
+}
+
+#[test]
+fn shared_plugin_qr_only_source_signs_in_after_polling_without_a_direct_export() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let user = null;
+        export function account(){return user;}
+        export function getQrSignIn(){return {token:"session-one",qrUrl:"https://example.org",message:"Scan to continue",expiresIn:20};}
+        export function pollQrSignIn(token){
+            if (token !== "session-one") throw new Error("wrong token");
+            user={id:"u",name:"Verified user"};
+            return {status:"confirmed",account:user};
+        }
+    "#,
+    );
+    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-account-row").unwrap();
+    app.press("id:desktop-account-row").unwrap();
+    app.wait_for("text:Scan to continue").unwrap();
+    app.wait_for("id:desktop-account-row >> text:Verified user")
+        .unwrap();
+    app.wait_for_gone("text:Scan to continue", GONE_TIMEOUT)
+        .unwrap();
+}
+
+#[test]
 fn shared_plugin_search_capability_gates_every_entry_point() {
     let guard = IsolatedStateGuard::acquire();
     seed_capability_source(

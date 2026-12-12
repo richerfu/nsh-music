@@ -1895,6 +1895,16 @@ fn build_song_more_actions(store: AppStore) -> Vec<ContextMenuAction> {
         .icon(Icon::Plus),
     ];
 
+    if store.can_select_device() {
+        actions.push(
+            ContextMenuAction::new(store.t("player.devices"), move || {
+                store.open_modal(crate::state::ActiveModal::PlaybackDevices);
+                store.refresh_remote_devices();
+            })
+            .icon(Icon::Cast),
+        );
+    }
+
     // Navigation links (close Now Playing cleanly before navigating)
     let mut first_nav = true;
     if !tr.show_id.is_empty() && store.active_can("show") {

@@ -53,6 +53,7 @@ use crate::ui::{
     theme,
 };
 
+mod community;
 mod likes;
 use likes::LikeRequests;
 
@@ -218,6 +219,11 @@ const CAPABILITY_KEYS: &[&str] = &[
     "remoteDevices",
     "remoteUse",
     "remotePlay",
+    "remotePause",
+    "remoteResume",
+    "remoteSeek",
+    "remoteVolume",
+    "remoteState",
 ];
 
 /// Sections inside the Settings window (Desktop), Settings split view (Pad),
@@ -511,8 +517,15 @@ pub enum ActiveModal {
     #[default]
     None,
     InstallPlugin,
+    Community,
+    PlaybackDevices,
     ConfirmPluginInstall {
         pending: PendingPluginInstall,
+    },
+    SourceHelp {
+        source_id: String,
+        sign_in: bool,
+        reason: String,
     },
     PluginConfig {
         plugin_id: String,
@@ -577,12 +590,14 @@ pub struct AppStore {
     pub source_gen: Signal<u64>,
     pub sources: Signal<Vec<SourceEntry>>,
     pub plugins: Signal<Vec<PluginSummary>>,
+    pub community: Signal<community::Catalog>,
     pub plugin_busy: Signal<bool>,
     pub plugin_error: Signal<Option<String>>,
     pub plugin_updates: Signal<BTreeMap<String, String>>,
     pub plugin_check_states: Signal<BTreeMap<String, PluginUpdateCheckState>>,
     pub plugin_updating: Signal<HashSet<String>>,
     pub plugin_update_errors: Signal<BTreeMap<String, String>>,
+    qr_generation: Stored<u64>,
     pub signing_in_source: Signal<Option<String>>,
     pub backend_caps: Signal<AudioBackendCapabilities>,
 
@@ -948,6 +963,12 @@ impl AppStore {
             .expect("initialize audio engine");
 
         {
+            let remote_plugins = Arc::clone(&plugin_mgr);
+            audio.set_external_resolver(Arc::new(move |id| {
+                let src = remote_plugins.get(id)?;
+                (src.info().playback == nsh_music_core::PlaybackMode::Remote)
+                    .then_some(src as Arc<dyn MusicSource>)
+            }));
             let local_ref = Arc::clone(&local);
             let mgr_ref = Arc::clone(&plugin_mgr);
             audio.set_stream_resolver(Some(Arc::new(move |track, quality| {
@@ -1051,12 +1072,14 @@ impl AppStore {
             source_gen: signal(0),
             sources: signal(Vec::new()),
             plugins: signal(Vec::new()),
+            community: signal(community::Catalog::default()),
             plugin_busy: signal(false),
             plugin_error: signal(None),
             plugin_updates: signal(initial_plugin_updates),
             plugin_check_states: signal(BTreeMap::new()),
             plugin_updating: signal(HashSet::new()),
             plugin_update_errors: signal(BTreeMap::new()),
+            qr_generation: stored(0),
             signing_in_source: signal(None),
             backend_caps: signal(audio_backend_capabilities()),
 
@@ -1945,6 +1968,11 @@ impl AppStore {
             self.cancel_web_sign_in();
         }
 
+        if self.signing_in_source_id.with(|id| id.is_none()) {
+            self.qr_generation.with(|n| *n = n.wrapping_add(1));
+            self.signing_in_source.set(None);
+        }
+
         // Invalidate all in-flight source, hydration, browse, and search tasks.
         self.hydrate_gen.with(|g| *g = g.wrapping_add(1));
         self.invalidate_browse_cache();
@@ -1988,6 +2016,8 @@ impl AppStore {
                 | ActiveModal::RenamePlaylist { .. }
                 | ActiveModal::QrSignIn { .. }
                 | ActiveModal::WebSignIn { .. }
+                | ActiveModal::PlaybackDevices
+                | ActiveModal::SourceHelp { .. }
                 | ActiveModal::PluginConfig { .. }
         );
 
@@ -2326,7 +2356,14 @@ impl AppStore {
             self.stage_zip_plugin(path.to_path_buf());
             return;
         }
+        self.stage_repository(trimmed);
+    }
 
+    // The community directory supplies repository names, never local paths.
+    pub fn stage_repository(&self, trimmed: String) {
+        if self.plugin_busy.get_untracked() {
+            return;
+        }
         batch(|| {
             self.plugin_busy.set(true);
             self.plugin_error.set(None);
@@ -3131,6 +3168,159 @@ impl AppStore {
     }
 
     pub fn sign_in_source(&self, source_id: &str) {
+        if self.signing_in_source.with_untracked(Option::is_some) {
+            return;
+        }
+        if let Some(plugin) = self.plugin_manager().get(source_id)
+            && plugin.can("qrSignIn")
+        {
+            let id = source_id.to_owned();
+            let origin = self.resolve_popup_window();
+            let generation = self.qr_generation.with(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            });
+            let store = *self;
+            self.signing_in_source.set(Some(id.clone()));
+            self.spawn_app_in(origin, store.run_qr_sign_in(id, plugin, origin, generation));
+        } else {
+            self.sign_in_direct(source_id);
+        }
+    }
+
+    async fn run_qr_sign_in(
+        self,
+        id: String,
+        plugin: Arc<nsh_music_plugin::PluginSource>,
+        origin: AppWindow,
+        generation: u64,
+    ) {
+        let store = self;
+        let src = plugin.clone();
+        let result = blocking(move || src.get_qr_sign_in()).await;
+        if store.qr_generation.get() != generation {
+            return;
+        }
+        store.signing_in_source.set(None);
+        if !store
+            .plugin_manager()
+            .get(&id)
+            .is_some_and(|p| Arc::ptr_eq(&p, &plugin))
+        {
+            return;
+        }
+        if !matches!(result, Ok(Ok(_))) && plugin.can("signIn") {
+            store.sign_in_direct(&id);
+            return;
+        }
+        let Some(session) = store.action_result(&id, result) else {
+            return;
+        };
+        let mut prompt = SignInPrompt {
+            qr: session.qr_url,
+            text: session.message,
+        };
+        store.open_modal_in(
+            origin,
+            ActiveModal::QrSignIn {
+                source_id: id.clone(),
+                prompt: prompt.clone(),
+            },
+        );
+        if session.token.is_empty() || !plugin.can("pollQrSignIn") {
+            return;
+        }
+        let valid = || {
+            store.qr_generation.get() == generation
+                && matches!(store.active_modal.get_untracked(),ActiveModal::QrSignIn{source_id,..} if source_id==id)
+                && store
+                    .plugin_manager()
+                    .get(&id)
+                    .is_some_and(|p| Arc::ptr_eq(&p, &plugin))
+        };
+        let start = Instant::now();
+        let expiry = Duration::from_secs(if session.expires_in == 0 {
+            180
+        } else {
+            session.expires_in
+        });
+        loop {
+            timer(Duration::from_secs(1)).await;
+            if !valid() {
+                return;
+            }
+            if start.elapsed() >= expiry {
+                store.toasts.error(store.t("dialog.qr_sign_in.expired"));
+                return;
+            }
+            let src = plugin.clone();
+            let token = session.token.clone();
+            let reply = blocking(move || {
+                let mut reply = src.poll_qr_sign_in(&token)?;
+                if reply.status == "confirmed" && reply.account.is_none() && src.can("account") {
+                    reply.account = src.account()?;
+                }
+                Ok(reply)
+            })
+            .await;
+            if !valid() {
+                return;
+            }
+            let Some(status) = store.action_result(&id, reply) else {
+                return;
+            };
+            match status.status.as_str() {
+                "pending" | "scanned" => {
+                    if !status.message.is_empty() && prompt.text != status.message {
+                        prompt.text = status.message;
+                        store.open_modal_in(
+                            origin,
+                            ActiveModal::QrSignIn {
+                                source_id: id.clone(),
+                                prompt: prompt.clone(),
+                            },
+                        );
+                    }
+                }
+                "confirmed" => {
+                    if let Some(account) = status.account {
+                        store.finish_sign_in(&id, account);
+                    } else {
+                        store.toasts.error(store.t("plugins.not_signed_in"));
+                    }
+                    return;
+                }
+                _ => {
+                    store.toasts.error(if !status.message.is_empty() {
+                        SharedString::from(status.message)
+                    } else if status.status == "expired" {
+                        store.t("dialog.qr_sign_in.expired")
+                    } else {
+                        store.t("common.error")
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish_sign_in(&self, id: &str, account: Account) {
+        self.apply_signed_in_account(id, account.clone());
+        self.refresh_sources();
+        if self.active_source_id.get_untracked() == id {
+            self.hydrate_active_source_async();
+            if let Route::Browse { page, title } = self.route.get_untracked()
+                && !page.is_empty()
+            {
+                self.refresh_browse(&page, &title);
+            }
+        }
+        self.close_modal();
+        self.toasts
+            .success(self.t_fmt("plugins.signed_in_as", &[("name", &account.name)]));
+    }
+
+    fn sign_in_direct(&self, source_id: &str) {
         let src = self.source_by_id(source_id);
         let id = source_id.to_owned();
         let store = *self;
@@ -3159,22 +3349,7 @@ impl AppStore {
                 }
             });
             match res {
-                Ok(Ok(account)) => {
-                    store.apply_signed_in_account(&id, account.clone());
-                    store.refresh_sources();
-                    if store.active_source_id.get_untracked() == id {
-                        store.hydrate_active_source_async();
-                        if let Route::Browse { page, title } = store.route.get_untracked()
-                            && !page.is_empty()
-                        {
-                            store.refresh_browse(&page, &title);
-                        }
-                    }
-                    store.close_modal();
-                    store
-                        .toasts
-                        .success(store.t_fmt("plugins.signed_in_as", &[("name", &account.name)]));
-                }
+                Ok(Ok(account)) => store.finish_sign_in(&id, account),
                 Ok(Err(err)) => {
                     if matches!(
                         store.active_modal.get_untracked(),
@@ -3203,7 +3378,7 @@ impl AppStore {
         let store = *self;
         self.spawn_app(async move {
             if store
-                .action_result(blocking(move || src.sign_out()).await)
+                .action_result(&id, blocking(move || src.sign_out()).await)
                 .is_none()
             {
                 return;
@@ -3735,8 +3910,16 @@ impl AppStore {
         self.persist_session();
     }
 
+    pub fn can_select_device(&self) -> bool {
+        self.active_can("remoteDevices") && self.active_can("remoteUse")
+    }
+
     /// Refreshes available remote playback devices from the active source.
     pub fn refresh_remote_devices(&self) {
+        self.load_remote_devices(true);
+    }
+
+    pub fn load_remote_devices(&self, interactive: bool) {
         if !self.active_can("remoteDevices") {
             return;
         }
@@ -3751,7 +3934,12 @@ impl AppStore {
             {
                 return;
             }
-            if let Some(devices) = store.action_result(res) {
+            let devices = if interactive {
+                store.action_result(&source_id, res)
+            } else {
+                res.ok().and_then(Result::ok)
+            };
+            if let Some(devices) = devices {
                 let active_id = devices.iter().find(|d| d.active).map(|d| d.id.clone());
                 batch(|| {
                     store.remote_devices.set(devices);
@@ -3761,11 +3949,7 @@ impl AppStore {
         });
     }
 
-    pub fn select_remote_device(&self, device_id: Option<String>) {
-        let Some(id) = device_id else {
-            self.active_remote_device.set(None);
-            return;
-        };
+    pub fn select_remote_device(&self, id: String) {
         self.source_action(
             "remoteUse",
             move |src| {
@@ -3774,7 +3958,13 @@ impl AppStore {
             },
             move |store, id| {
                 store.active_remote_device.set(Some(id));
-                store.refresh_remote_devices();
+                if matches!(
+                    store.active_modal.get_untracked(),
+                    ActiveModal::PlaybackDevices
+                ) {
+                    store.close_modal();
+                }
+                store.load_remote_devices(false);
             },
         );
     }
@@ -3783,13 +3973,46 @@ impl AppStore {
     // Likes, Playlists, Comments & Local Library
     // -------------------------------------------------------------------------
 
+    // Only explicit user actions may open recovery UI. Background hydration,
+    // suggestions and polls must not steal focus from another modal or source.
+    fn offer_source_help(&self, source_id: &str, error: &SourceError) -> bool {
+        let sign_in = match error {
+            SourceError::SignIn(_) => true,
+            SourceError::Setup(_) => false,
+            _ => return false,
+        };
+        if self.active_source_id.get_untracked() != source_id
+            || source_id == LocalMusicSource::SOURCE_ID
+            || self.signing_in_source.with_untracked(Option::is_some)
+            || !matches!(self.active_modal.get_untracked(), ActiveModal::None)
+            || !self.sources.with_untracked(|sources| {
+                sources.iter().any(|entry| {
+                    entry.info.id == source_id
+                        && (!sign_in
+                            || entry.capabilities.contains("signIn")
+                            || entry.capabilities.contains("qrSignIn"))
+                })
+            })
+        {
+            return false;
+        }
+        self.open_modal(ActiveModal::SourceHelp {
+            source_id: source_id.to_owned(),
+            sign_in,
+            reason: error.reason().to_owned(),
+        });
+        true
+    }
+
     /// Surface source rejections and worker failures consistently across shells.
     fn action_result<T>(
         &self,
+        source_id: &str,
         result: Result<Result<T, SourceError>, impl std::fmt::Display>,
     ) -> Option<T> {
         let message = match result {
             Ok(Ok(value)) => return Some(value),
+            Ok(Err(error)) if self.offer_source_help(source_id, &error) => return None,
             Ok(Err(error)) => error.to_string(),
             Err(error) => error.to_string(),
         };
@@ -3812,6 +4035,7 @@ impl AppStore {
         }
         let generation = self.source_gen.get_untracked();
         let store = *self;
+        let action_source = source_id.clone();
         let listener = move || {
             store.sources.with_untracked(|entries| {
                 entries
@@ -3825,7 +4049,7 @@ impl AppStore {
             let res = blocking(move || action(src)).await;
             if store.source_gen.get_untracked() == generation
                 && listener() == account
-                && let Some(value) = store.action_result(res)
+                && let Some(value) = store.action_result(&action_source, res)
             {
                 apply(store, value);
             }
@@ -4129,7 +4353,7 @@ impl AppStore {
             {
                 return;
             }
-            if let Some(comment) = store.action_result(res) {
+            if let Some(comment) = store.action_result(&track.source, res) {
                 store
                     .comments_cache
                     .with(|c| c.remove(&(track.source, track_id_check)));
@@ -4165,7 +4389,7 @@ impl AppStore {
             {
                 return;
             }
-            if store.action_result(result).is_some() {
+            if store.action_result(&track.source, result).is_some() {
                 store
                     .comments_cache
                     .with(|c| c.remove(&(track.source, tid)));
@@ -4569,7 +4793,16 @@ impl AppStore {
             let source_id = store.active_source_id.get_untracked();
             let result = match res {
                 Ok(Ok(page)) => Ok(page),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(Err(err)) => {
+                    if matches!(
+                        request,
+                        SearchRequest::Submit | SearchRequest::Reload | SearchRequest::More(_)
+                    ) && store.route.get_untracked() == Route::Search
+                    {
+                        store.offer_source_help(&source_id, &err);
+                    }
+                    Err(err.to_string())
+                }
                 Err(err) => Err(err.to_string()),
             };
             if source_id != LocalMusicSource::SOURCE_ID
@@ -5060,9 +5293,11 @@ impl AppStore {
             track.source.clone()
         };
         self.sources.with(|list| {
-            list.iter()
-                .find(|s| s.info.id == sid)
-                .is_some_and(|e| !e.is_local && e.capabilities.contains("stream"))
+            list.iter().find(|s| s.info.id == sid).is_some_and(|e| {
+                !e.is_local
+                    && e.info.playback != nsh_music_core::PlaybackMode::Remote
+                    && e.capabilities.contains("stream")
+            })
         })
     }
 
@@ -5381,6 +5616,15 @@ impl AppStore {
     }
 
     pub fn close_modal(&self) {
+        if matches!(
+            self.active_modal.get_untracked(),
+            ActiveModal::SourceHelp { .. } | ActiveModal::QrSignIn { .. }
+        ) {
+            self.qr_generation.with(|n| *n = n.wrapping_add(1));
+            if self.signing_in_source_id.with(|id| id.is_none()) {
+                self.signing_in_source.set(None);
+            }
+        }
         #[cfg(feature = "update")]
         if matches!(self.active_modal.get_untracked(), ActiveModal::AppUpdate)
             && self
@@ -6874,6 +7118,18 @@ impl AppStore {
                 .last_snapshot
                 .with(|prev| prev.as_ref().is_none_or(|p| p.status != snap.status));
 
+        let control_error = snapshot_changed
+            && !matches!(snap.status, PlaybackStatus::Error(_))
+            && snap.source_error.is_some()
+            && self.last_snapshot.with(|prev| {
+                prev.as_ref()
+                    .is_none_or(|p| p.source_error != snap.source_error)
+            });
+        if control_error {
+            self.pending_seek.replace(None);
+            self.pending_play_intent.replace(None);
+        }
+
         let suppress_optimistic = if epoch_fresh {
             if let Some((desired_playing, at)) = self.pending_play_intent.with(|p| *p) {
                 if snap.status.is_playing() == desired_playing
@@ -6919,7 +7175,11 @@ impl AppStore {
             self.last_snapshot.replace(Some(snap.clone()));
 
             let mut pos_updated = false;
-            let mut playback_error_toast: Option<String> = None;
+            let mut playback_error_toast = if control_error {
+                snap.source_error.as_ref().map(ToString::to_string)
+            } else {
+                None
+            };
             let mut loop_mode_changed = false;
             batch(|| {
                 if engine_has_track || snap.status != PlaybackStatus::Stopped {
@@ -7036,7 +7296,13 @@ impl AppStore {
                 }
             });
 
-            if let Some(msg) = playback_error_toast {
+            if let Some(msg) = playback_error_toast
+                && !snap
+                    .source_error
+                    .as_ref()
+                    .zip(snap.current_track.as_ref())
+                    .is_some_and(|(err, track)| self.offer_source_help(&track.source, err))
+            {
                 self.toasts.error_in(MAIN_WINDOW_ID, msg);
             }
             if status_changed
@@ -7739,12 +8005,14 @@ impl AppStore {
             source_gen: signal(0),
             sources: signal(Vec::new()),
             plugins: signal(Vec::new()),
+            community: signal(community::Catalog::default()),
             plugin_busy: signal(false),
             plugin_error: signal(None),
             plugin_updates: signal(BTreeMap::new()),
             plugin_check_states: signal(BTreeMap::new()),
             plugin_updating: signal(HashSet::new()),
             plugin_update_errors: signal(BTreeMap::new()),
+            qr_generation: stored(0),
             signing_in_source: signal(None),
             backend_caps: signal(audio_backend_capabilities()),
 

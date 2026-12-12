@@ -219,7 +219,7 @@ impl AppStore {
             {
                 return;
             }
-            let success = store.action_result(result).is_some();
+            let success = store.action_result(&source, result).is_some();
             store.like_requests.with(|state| {
                 state
                     .states
