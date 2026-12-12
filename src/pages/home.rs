@@ -20,6 +20,7 @@ use crate::ui::{
 };
 
 pub fn home_page(store: AppStore, form: DeviceForm) -> View {
+    let viewport_height = signal(0.0_f32);
     let show_skeleton = computed(move || {
         store.browse_loading.get() && store.home_data.with(|h| h.sections.is_empty())
     });
@@ -144,13 +145,34 @@ pub fn home_page(store: AppStore, form: DeviceForm) -> View {
                             .min_h(min_h),
                         );
 
-                    return empty_state_with_actions(
-                        Icon::Disc,
-                        move || store.t("home.empty_title"),
-                        move || store.t("home.empty_subtitle"),
-                        actions,
-                    )
-                    .into_element();
+                    return view()
+                        .test_id("empty-library")
+                        .w_full()
+                        .min_h(move || {
+                            px(viewport_height.get() * if form.is_phone() { 0.82 } else { 0.66 })
+                        })
+                        .items_center()
+                        .justify_center()
+                        .py_4()
+                        .gap_3()
+                        .child(crate::ui::controls::record_sleeve())
+                        .child(
+                            text(move || store.t("home.empty_title"))
+                                .role(AccessibilityRole::Header)
+                                .text_center()
+                                .text_size(px(font_size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::fg),
+                        )
+                        .child(
+                            text(move || store.t("home.empty_subtitle"))
+                                .max_w(px(340.0))
+                                .text_center()
+                                .text_size(px(font_size::BODY))
+                                .text_color(theme::muted_fg),
+                        )
+                        .child(actions.w_full().pt_2())
+                        .into_element();
                 }
 
                 let mut stack = view()
@@ -177,6 +199,12 @@ pub fn home_page(store: AppStore, form: DeviceForm) -> View {
 
     page_scroll_refreshable(form, body, store.browse_loading, move || {
         store.refresh_home();
+    })
+    .on_layout(move |bounds: &Bounds<Points>| {
+        let height = bounds.size.height.0;
+        if viewport_height.get_untracked() != height {
+            viewport_height.set(height);
+        }
     })
 }
 

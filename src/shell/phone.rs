@@ -4,7 +4,7 @@
 //!   - Root tabs (`Home`, `Browse`, `Library`): bold tab title + single compact source capsule + contextual Refresh (`Home`/`Browse`) + Search (zero back/duplicate settings buttons)
 //!   - Root `Settings` tab: clean header title only
 //!   - Level-2 pushed screens: `<` Back button + centered dynamic route title + contextual `+` Install (`Plugins`) or Refresh (`Browse`/`Radio`/`Podcasts`)
-//! - Floating `64pt` artwork-tinted frosted mini-player dock expanding full-screen Now Playing on tap (respects `safe_area().bottom` when tabs are hidden)
+//! - Floating `58pt` artwork-tinted frosted mini-player dock expanding full-screen Now Playing on tap (respects `safe_area().bottom` when tabs are hidden)
 //! - Bottom 4-tab bar (`Home`, `Browse`, `Library`, `Settings`) visible only on root tabs, switching via `store.switch_tab(...)`
 //! - `on_back_press` closing modal -> Now Playing -> drawer -> `store.go_back()`
 
@@ -16,14 +16,14 @@ use crate::{
     pages,
     state::{ActiveModal, AppStore, Route, SettingsSection},
     ui::{
-        controls::{artwork_box, icon_button, icon_button_tinted, source_pill},
+        controls::{artwork_box, icon_button, icon_button_tinted},
         icons::{Icon, icon_reactive},
         loading_spinner, motion,
         theme::{self, DeviceForm, Elevated, Elevation, colors, radius},
     },
 };
 
-const MINI_PLAYER_HEIGHT: f32 = 54.0;
+use theme::{font_size, layout::PHONE_PLAYER};
 
 /// Renders the compact mobile Phone shell (`w < 600pt`, including `390×844` tests).
 pub fn phone_shell(store: AppStore) -> View {
@@ -245,8 +245,9 @@ fn phone_top_header(store: AppStore) -> View {
                         .pl_0p5()
                         .child(
                             text(move || store.t("settings.title"))
+                                .role(AccessibilityRole::Header)
                                 .number_of_lines(1)
-                                .text_size(px(21.0))
+                                .text_size(px(font_size::TITLE_LG))
                                 .font_weight(FontWeight::BOLD)
                                 .letter_spacing(px(-0.3))
                                 .text_color(theme::fg),
@@ -262,9 +263,11 @@ fn phone_top_header(store: AppStore) -> View {
                         .gap_1p5()
                         .child(
                             text(move || route_title.get())
-                                .flex_shrink_0()
+                                .role(AccessibilityRole::Header)
+                                .max_w(relative(0.40))
+                                .min_w(px(0.0))
                                 .number_of_lines(1)
-                                .text_size(px(20.0))
+                                .text_size(px(font_size::TITLE_LG))
                                 .font_weight(FontWeight::BOLD)
                                 .letter_spacing(px(-0.3))
                                 .text_color(theme::fg),
@@ -277,17 +280,11 @@ fn phone_top_header(store: AppStore) -> View {
                                 .items_center()
                                 .justify_end()
                                 .child(
-                                    source_pill(
-                                        move || store.active_source_name(),
-                                        true,
-                                        move || {
-                                            store.open_modal(ActiveModal::SourceSwitcher);
-                                        },
-                                    )
-                                    .max_w(px(128.0))
-                                    .min_w(px(44.0))
-                                    .min_h(px(44.0))
-                                    .test_id("phone-source-switcher"),
+                                    super::source_switcher(store)
+                                        .max_w(px(128.0))
+                                        .min_w(px(44.0))
+                                        .min_h(px(44.0))
+                                        .test_id("phone-source-switcher"),
                                 )
                                 .child(when(show_root_refresh, move || phone_refresh_button(store)))
                                 .child(
@@ -467,7 +464,7 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                     view()
                         .test_id("phone-mini-player-dock")
                         .w_full()
-                        .h(px(MINI_PLAYER_HEIGHT))
+                        .h(px(PHONE_PLAYER))
                         .rounded(px(radius::XL))
                         .overflow_hidden()
                         .bg(move || theme::mini_player_surface(store.current_accent.get()))
@@ -976,7 +973,7 @@ fn phone_tab_item(
                 .justify_center()
                 .bg(move || {
                     if active.get() {
-                        theme::primary_soft()
+                        theme::selected()
                     } else {
                         colors::TRANSPARENT
                     }
@@ -984,9 +981,9 @@ fn phone_tab_item(
                 .transition_colors()
                 .duration(move || motion::transition_ms(160.0))
                 .bind_scale(&icon_scale)
-                .child(icon_reactive(glyph, 18.5, move || {
+                .child(icon_reactive(glyph, 20.0, move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::muted_fg()
                     }
@@ -995,12 +992,12 @@ fn phone_tab_item(
         .child(
             text(move || store.t(label_key))
                 .number_of_lines(1)
-                .text_size(px(10.0))
+                .text_size(px(font_size::CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::muted_fg()
                     }

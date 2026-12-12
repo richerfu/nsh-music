@@ -11,6 +11,18 @@ use nsh_core::{
     prelude::*,
 };
 
+/// Structural dimensions shared by the shell and its content.
+pub mod layout {
+    pub const DESKTOP_SIDEBAR: f32 = 232.0;
+    pub const DESKTOP_RAIL: f32 = 68.0;
+    pub const PAD_RAIL: f32 = 72.0;
+    pub const PAD_SIDEBAR: f32 = 220.0;
+    pub const PHONE_PLAYER: f32 = 58.0;
+    pub const PAD_PLAYER: f32 = 72.0;
+    pub const MIN_PAD_WIDTH: f32 = 600.0;
+    pub const WIDE_PAD_CONTENT: f32 = 680.0;
+}
+
 /// Adaptive form factor matching `DESIGN.md` ("Desktop · Pad · Phone").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceForm {
@@ -18,7 +30,7 @@ pub enum DeviceForm {
     Desktop,
     /// Tablet or medium window (`600..900pt` or native Pad/Mac Catalyst idiom).
     Pad { landscape: bool },
-    /// Compact mobile phone layout (`w < 600pt`).
+    /// Native phone in either orientation or a compact window (`w < 600pt`).
     Phone,
 }
 
@@ -58,7 +70,7 @@ impl DeviceForm {
         match self {
             Self::Desktop => 52.0,
             Self::Pad { .. } => 54.0,
-            Self::Phone => 54.0,
+            Self::Phone => 58.0,
         }
     }
 
@@ -78,8 +90,8 @@ impl DeviceForm {
                 let cols = ((content_width - 56.0 + 16.0) / (172.0 + 16.0)).floor() as usize;
                 cols.clamp(3, 6)
             }
-            Self::Pad { landscape: true } => 4,
-            Self::Pad { landscape: false } => 3,
+            Self::Pad { landscape: true } if content_width >= layout::WIDE_PAD_CONTENT => 4,
+            Self::Pad { .. } => 3,
             Self::Phone => 2,
         }
     }
@@ -115,24 +127,11 @@ pub fn detect_device_form() -> DeviceForm {
     let win = window();
     let w = win.width.0;
     let h = win.height.0;
-    let current_idiom = idiom();
-
-    if !os().is_desktop() {
-        if current_idiom == Idiom::Phone || w.min(h) < 600.0 {
-            return DeviceForm::Phone;
-        }
-        return DeviceForm::Pad { landscape: w >= h };
-    }
-
-    if w < 600.0 {
-        return DeviceForm::Phone;
-    }
-
-    if current_idiom == Idiom::Pad {
-        return DeviceForm::Pad { landscape: w >= h };
-    }
-
-    if w >= 900.0 {
+    // A rotated phone keeps its tab bar. A wide but short tablet split
+    // window still has room for navigation alongside the content.
+    if w < layout::MIN_PAD_WIDTH || (!os().is_desktop() && idiom() == Idiom::Phone) {
+        DeviceForm::Phone
+    } else if os().is_desktop() && idiom() != Idiom::Pad && w >= 900.0 {
         DeviceForm::Desktop
     } else {
         DeviceForm::Pad { landscape: w >= h }
@@ -206,8 +205,7 @@ pub mod colors {
     pub const SECONDARY_FOREGROUND: AdaptiveColor = adaptive(rgb(0x1d1d1f), rgb(0xf5f5f7));
 
     pub const MUTED: AdaptiveColor = adaptive(rgb(0xf0f0f5), rgb(0x232328));
-    pub const MUTED_FOREGROUND: AdaptiveColor =
-        adaptive(rgb_a(0x3c3c43, 0.62), rgb_a(0xebebf5, 0.56));
+    pub const MUTED_FOREGROUND: AdaptiveColor = adaptive(rgb(0x65656e), rgb(0xa8a8b2));
     pub const FAINT_FOREGROUND: AdaptiveColor =
         adaptive(rgb_a(0x3c3c43, 0.32), rgb_a(0xebebf5, 0.30));
 
@@ -222,6 +220,8 @@ pub mod colors {
     /// Subtle interactive washes matching macOS / `mygo-music` chrome.
     pub const HOVER: AdaptiveColor = adaptive(rgb_a(0x000000, 0.04), rgb_a(0xffffff, 0.06));
     pub const PRESS: AdaptiveColor = adaptive(rgb_a(0x000000, 0.08), rgb_a(0xffffff, 0.10));
+    /// Legible on the selected fill in both sidebar and content surfaces.
+    pub const SELECTED_FOREGROUND: AdaptiveColor = adaptive(rgb(0xb52b27), rgb(0xff8794));
     pub const SELECTED: AdaptiveColor = adaptive(rgb_a(0xe53e38, 0.10), rgb_a(0xfa586a, 0.16));
 
     /// Translucent glass surfaces.
@@ -392,6 +392,10 @@ pub fn hover() -> AdaptiveColor {
 
 pub fn press() -> AdaptiveColor {
     colors::PRESS
+}
+
+pub fn selected_fg() -> AdaptiveColor {
+    colors::SELECTED_FOREGROUND
 }
 
 pub fn selected() -> AdaptiveColor {

@@ -24,6 +24,20 @@ use crate::{
 /// Root reactive shell adapting across Desktop, Pad, and Phone viewports.
 pub fn device_shell(store: AppStore) -> View {
     let form = computed(theme::detect_device_form);
+    if os().is_desktop() {
+        desktop::register_desktop_shortcuts(store);
+    }
+    // A sheet belongs to its original layout. Never carry its open flag
+    // into an unmounted drawer when rotating or resizing the window.
+    effect(move || {
+        let _ = form.get();
+        if store.mobile_drawer_open.get_untracked() {
+            store.set_mobile_drawer_open(false);
+        }
+        if store.search_suggest_open.get_untracked() {
+            store.search_suggest_open.set(false);
+        }
+    });
 
     // Persistent mount state and UI-thread animation values for Now Playing.
     let np_mounted = signal(false);

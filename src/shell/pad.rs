@@ -1,5 +1,5 @@
 //! Pad / Tablet application shell:
-//! - Landscape: `76pt` left icon rail + expandable drawer (`Sheet`) + `72pt` floating rounded player dock
+//! - Landscape: `72pt` rail, `220pt` pinned navigation or compact drawer (`Sheet`) + `72pt` floating rounded player dock
 //! - Portrait: slide-over drawer (`Sheet`) + top source bar + `72pt` floating rounded player dock
 //! - Capability-gated `Radio`, `Podcasts`, `Liked`, `Recent` + active source custom `info.navigation`
 //! - `Back` & `Forward` history buttons on the top bar
@@ -10,13 +10,14 @@ use nsh_core::prelude::*;
 use nsh_music_audio::PlaybackStatus;
 use nsh_music_core::model::{NavItem, Playlist};
 
+use super::{active_custom_nav, route_matches};
 use crate::{
     pages,
     state::{ActiveModal, AppStore, NowPlayingPanel, Route},
     ui::{
         controls::{
-            artwork_box, heart_button, icon_button, icon_button_tinted,
-            play_pause_button_buffering, source_pill,
+            artwork_box, heart_button, icon_button, icon_button_tinted, idle_artwork,
+            navigation_button,
         },
         icons::{Icon, icon, icon_reactive},
         loading_spinner, motion,
@@ -24,8 +25,7 @@ use crate::{
     },
 };
 
-const PAD_RAIL_WIDTH: f32 = 76.0;
-const PAD_DOCK_HEIGHT: f32 = 72.0;
+use theme::layout::{PAD_PLAYER, PAD_RAIL, PAD_SIDEBAR};
 
 /// Renders the Pad shell in either Landscape or Portrait orientation.
 pub fn pad_shell(store: AppStore, landscape: bool) -> View {
@@ -69,12 +69,35 @@ pub fn pad_shell(store: AppStore, landscape: bool) -> View {
 }
 
 fn pad_landscape_body(store: AppStore, form: DeviceForm, kb_open: Memo<bool>) -> View {
+    let expanded = computed(move || super::pad_sidebar_expanded(store));
     view()
         .flex_1()
         .w_full()
         .h_full()
         .flex_row()
-        .child(pad_left_rail(store))
+        .child(
+            view()
+                .test_id("pad-navigation")
+                .w(move || {
+                    px(safe_area().left.0
+                        + if expanded.get() {
+                            PAD_SIDEBAR
+                        } else {
+                            PAD_RAIL
+                        })
+                })
+                .flex_shrink_0()
+                .h_full()
+                .bg(theme::sidebar)
+                .border_r_1()
+                .border_color(theme::sidebar_border)
+                .transition_all()
+                .duration(move || motion::transition_ms(240.0))
+                .child(
+                    when(expanded, move || pad_navigation_panel(store, true))
+                        .otherwise(move || pad_left_rail(store)),
+                ),
+        )
         .child(
             view()
                 .flex_1()
@@ -107,7 +130,7 @@ fn pad_left_rail(store: AppStore) -> View {
 
     view()
         .test_id("pad-icon-rail")
-        .w(move || px(PAD_RAIL_WIDTH + safe_area().left.0))
+        .w_full()
         .flex_shrink_0()
         .h_full()
         .pt(move || px(theme::top_chrome_inset() + 10.0))
@@ -116,9 +139,6 @@ fn pad_left_rail(store: AppStore) -> View {
         .pr_2()
         .items_center()
         .justify_between()
-        .bg(theme::sidebar)
-        .border_r_1()
-        .border_color(theme::sidebar_border)
         .child(
             scroll().flex_1().min_h(px(0.0)).w_full().child(
                 view()
@@ -130,7 +150,13 @@ fn pad_left_rail(store: AppStore) -> View {
                         icon_button(
                             Icon::Menu,
                             move || store.t("nav.expand_sidebar"),
-                            move || store.set_mobile_drawer_open(true),
+                            move || {
+                                if super::can_pin_sidebar() {
+                                    store.pad_sidebar_expanded.set(true);
+                                } else {
+                                    store.set_mobile_drawer_open(true);
+                                }
+                            },
                         )
                         .test_id("pad-rail-drawer-btn"),
                     )
@@ -231,38 +257,22 @@ fn pad_rail_item(
     let active = computed(move || {
         let current = store.route.get();
         let custom = active_custom_nav(store);
-        pad_route_matches(&current, &target_check, &custom)
+        route_matches(&current, &target_check, &custom)
     });
 
-    button()
+    navigation_button(active)
         .test_id(test_id)
-        .selected(active)
         .accessibility_label(move || Some(store.t(label_key)))
         .on_press(move || store.navigate(target.clone()))
-        .w_full()
-        .min_w(px(56.0))
+        .min_w(px(44.0))
         .min_h(px(52.0))
         .py_1p5()
-        .px_1()
-        .items_center()
+        .px_0p5()
         .justify_center()
         .gap_1()
-        .rounded(px(radius::CONTROL))
-        .bg(move || {
-            if active.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .transition_colors()
-        .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::hover))
-        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(icon_reactive(glyph, 20.0, move || {
             if active.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -270,11 +280,11 @@ fn pad_rail_item(
         .child(
             text(move || store.t(label_key))
                 .number_of_lines(1)
-                .text_size(px(10.0))
+                .text_size(px(font_size::CAPTION))
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::muted_fg()
                     }
@@ -293,8 +303,7 @@ fn pad_rail_custom_item(store: AppStore, item: ReadSignal<NavItem>) -> impl Into
         )
     });
 
-    button()
-        .selected(active)
+    navigation_button(active)
         .accessibility_label(move || Some(item.with(|i| SharedString::from(i.title.clone()))))
         .on_press(move || {
             store.navigate(Route::Browse {
@@ -302,30 +311,15 @@ fn pad_rail_custom_item(store: AppStore, item: ReadSignal<NavItem>) -> impl Into
                 title: title.clone(),
             });
         })
-        .w_full()
-        .min_w(px(56.0))
+        .min_w(px(44.0))
         .min_h(px(52.0))
         .py_1p5()
-        .px_1()
-        .items_center()
+        .px_0p5()
         .justify_center()
         .gap_1()
-        .rounded(px(radius::CONTROL))
-        .bg(move || {
-            if active.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .transition_colors()
-        .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::hover))
-        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(icon_reactive(Icon::Compass, 20.0, move || {
             if active.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -333,11 +327,11 @@ fn pad_rail_custom_item(store: AppStore, item: ReadSignal<NavItem>) -> impl Into
         .child(
             text(move || item.with(|i| SharedString::from(i.title.clone())))
                 .number_of_lines(1)
-                .text_size(px(10.0))
+                .text_size(px(font_size::CAPTION))
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::muted_fg()
                     }
@@ -434,19 +428,14 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
                     },
                 ))
                 .child(
-                    source_pill(
-                        move || store.active_source_name(),
-                        true,
-                        move || {
-                            store.open_modal(ActiveModal::SourceSwitcher);
-                        },
-                    )
-                    .min_w(px(44.0))
-                    .min_h(px(44.0))
-                    .test_id("pad-source-switcher"),
+                    super::source_switcher(store)
+                        .min_w(px(44.0))
+                        .min_h(px(44.0))
+                        .test_id("pad-source-switcher"),
                 ),
         )
-        .child(
+        // Landscape already exposes both destinations in the navigation column.
+        .children(show_drawer_btn.then(move || {
             view()
                 .flex_row()
                 .items_center()
@@ -486,8 +475,8 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
                         move || store.navigate(Route::Settings),
                     )
                     .test_id("pad-settings-btn"),
-                ),
-        )
+                )
+        }))
 }
 
 fn pad_main_viewport(store: AppStore, form: DeviceForm) -> View {
@@ -500,6 +489,7 @@ fn pad_main_viewport(store: AppStore, form: DeviceForm) -> View {
 }
 
 fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
+    let has_track = computed(move || store.current_track.with(Option::is_some));
     let track_seed = computed(move || {
         store.current_track.with(|t| match t {
             Some(tr) if !tr.album.id.is_empty() => SharedString::from(tr.album.id.clone()),
@@ -554,7 +544,7 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                 view()
                     .test_id("pad-player-dock")
                     .w_full()
-                    .h(px(PAD_DOCK_HEIGHT))
+                    .h(px(PAD_PLAYER))
                     .rounded(px(radius::XL))
                     .overflow_hidden()
                     .bg(move || theme::mini_player_surface(store.current_accent.get()))
@@ -580,6 +570,7 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                     // Tappable artwork + metadata.
                     .child(
                         button()
+                            .disabled(move || !has_track.get())
                             .test_id("pad-now-playing-trigger")
                             .accessibility_label(move || Some(store.t("now_playing.expand")))
                             .on_press(move || store.open_now_playing())
@@ -602,6 +593,9 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                                     Elevation::Subtle,
                                 )
                                 .child(dynamic(move || {
+                                    if !has_track.get() {
+                                        return idle_artwork();
+                                    }
                                     let seed = track_seed.get();
                                     untracked(move || {
                                         artwork_box(
@@ -636,10 +630,21 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                                         })
                                         .number_of_lines(1)
                                         .text_size(px(font_size::BODY_MOBILE))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::fg),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .style_when(has_track, |s| {
+                                            s.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .text_color(
+                                            move || {
+                                                if has_track.get() {
+                                                    theme::fg()
+                                                } else {
+                                                    theme::muted_fg()
+                                                }
+                                            },
+                                        ),
                                     )
-                                    .child(
+                                    .child(when(has_track, move || {
                                         view()
                                             .w_full()
                                             .min_w(px(0.0))
@@ -678,8 +683,8 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                                                         theme::muted_fg()
                                                     }
                                                 }),
-                                            ),
-                                    ),
+                                            )
+                                    })),
                             ),
                     )
                     // Touch-friendly (>= 44pt) transport controls.
@@ -689,46 +694,39 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
-                            .child(heart_button(
-                                track_liked,
-                                move || {
-                                    if track_liked.get() {
-                                        store.t("player.unlike")
-                                    } else {
-                                        store.t("player.like")
-                                    }
-                                },
-                                move || store.toggle_like_current(),
-                            ))
+                            .child(
+                                heart_button(
+                                    track_liked,
+                                    move || {
+                                        if track_liked.get() {
+                                            store.t("player.unlike")
+                                        } else {
+                                            store.t("player.like")
+                                        }
+                                    },
+                                    move || store.toggle_like_current(),
+                                )
+                                .disabled(move || !has_track.get()),
+                            )
                             .child(
                                 icon_button(
                                     Icon::Prev,
                                     move || store.t("player.prev"),
                                     move || store.prev_track(),
                                 )
+                                .disabled(move || store.queue.with(Vec::is_empty))
                                 .test_id("pad-prev-btn"),
                             )
-                            .child(play_pause_button_buffering(
-                                store.is_playing,
-                                is_loading,
-                                44.0,
-                                move || {
-                                    if is_loading.get() {
-                                        store.t("player.buffering")
-                                    } else if store.is_playing.get() {
-                                        store.t("player.pause")
-                                    } else {
-                                        store.t("player.play")
-                                    }
-                                },
-                                move || store.toggle_play(),
-                            ))
+                            .child(
+                                super::playback_button(store, 44.0).test_id("pad-play-pause-btn"),
+                            )
                             .child(
                                 icon_button(
                                     Icon::Next,
                                     move || store.t("player.next"),
                                     move || store.next_track(),
                                 )
+                                .disabled(move || store.queue.with(Vec::is_empty))
                                 .test_id("pad-next-btn"),
                             )
                             .child(
@@ -737,10 +735,10 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                                     theme::muted_fg,
                                     move || store.t("player.queue"),
                                     move || {
-                                        store.set_now_playing_panel(NowPlayingPanel::Queue);
-                                        store.open_now_playing();
+                                        store.open_now_playing_panel(NowPlayingPanel::Queue);
                                     },
                                 )
+                                .disabled(move || store.queue.with(Vec::is_empty))
                                 .test_id("pad-queue-btn"),
                             ),
                     ),
@@ -774,8 +772,6 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
 }
 
 fn pad_drawer_sheet(store: AppStore) -> impl IntoElement {
-    let custom_nav = computed(move || active_custom_nav(store));
-
     sheet()
         .open(move || Some(store.mobile_drawer_open.get()))
         .side(Placement::Left)
@@ -796,217 +792,220 @@ fn pad_drawer_sheet(store: AppStore) -> impl IntoElement {
                 .border_color(theme::sidebar_border)
                 .elevation(Elevation::Modal)
         })
+        .child(pad_navigation_panel(store, false))
+}
+
+// The pinned panel and the drawer expose exactly the same sources, plugin
+// destinations and playlists. Only the drawer dismisses on navigation.
+fn pad_navigation_panel(store: AppStore, pinned: bool) -> View {
+    let custom_nav = computed(move || active_custom_nav(store));
+    view()
+        .test_id(if pinned { "pad-sidebar" } else { "pad-drawer" })
+        .flex_1()
+        .w_full()
+        .pt(move || px(theme::top_chrome_inset() + 16.0))
+        .pb(move || px(safe_area().bottom.0 + 16.0))
+        .pl(move || px(safe_area().left.0 + 12.0))
+        .pr_3()
+        .gap_3()
         .child(
             view()
-                .flex_1()
                 .w_full()
-                .pt(move || px(theme::top_chrome_inset() + 16.0))
-                .pb(move || px(safe_area().bottom.0 + 16.0))
-                .pl(move || px(safe_area().left.0 + 12.0))
-                .pr_3()
-                .gap_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_1()
                 .child(
                     view()
-                        .w_full()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .px_1()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_2()
                         .child(
                             view()
-                                .flex_row()
+                                .flex_shrink_0()
+                                .size(px(30.0))
+                                .rounded(px(radius::SM))
+                                .bg(theme::primary)
                                 .items_center()
-                                .gap_2p5()
-                                .child(
-                                    view()
-                                        .size(px(30.0))
-                                        .rounded(px(radius::SM))
-                                        .bg(theme::primary)
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon(Icon::Disc, 17.0, colors::PRIMARY_FOREGROUND)),
-                                )
-                                .child(
-                                    text(move || store.t("app.name"))
-                                        .text_size(px(font_size::TITLE))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::sidebar_fg),
-                                ),
+                                .justify_center()
+                                .child(icon(Icon::Disc, 17.0, colors::PRIMARY_FOREGROUND)),
                         )
-                        .child(icon_button(
-                            Icon::Close,
-                            move || store.t("common.close"),
-                            move || store.set_mobile_drawer_open(false),
-                        )),
+                        .child(
+                            text(move || store.t("app.name"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_size(px(font_size::HEADING))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::sidebar_fg),
+                        ),
                 )
                 .child(
-                    source_pill(
-                        move || store.active_source_name(),
-                        true,
+                    icon_button(
+                        if pinned { Icon::Sidebar } else { Icon::Close },
                         move || {
-                            store.set_mobile_drawer_open(false);
-                            store.open_modal(ActiveModal::SourceSwitcher);
+                            store.t(if pinned {
+                                "nav.collapse_sidebar"
+                            } else {
+                                "common.close"
+                            })
+                        },
+                        move || {
+                            if pinned {
+                                store.pad_sidebar_expanded.set(false);
+                            } else {
+                                store.set_mobile_drawer_open(false);
+                            }
                         },
                     )
+                    .test_id("pad-close-navigation"),
+                ),
+        )
+        .children((!pinned).then(move || super::source_switcher(store).w_full()))
+        .child(
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
                     .w_full()
-                    .min_h(px(44.0)),
-                )
-                .child(
-                    scroll().flex_1().min_h(px(0.0)).child(
+                    .gap_1()
+                    .child(drawer_row(store, Icon::Home, "nav.home", Route::Home))
+                    .child(when(
+                        move || store.active_can("browse"),
+                        move || {
+                            drawer_row(
+                                store,
+                                Icon::Compass,
+                                "nav.browse",
+                                Route::Browse {
+                                    page: String::new(),
+                                    title: String::new(),
+                                },
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.active_can("stations") || store.active_can("radio"),
+                        move || drawer_row(store, Icon::Radio, "nav.radio", Route::Radio),
+                    ))
+                    .child(when(
+                        move || store.active_can("shows") || store.active_can("podcasts"),
+                        move || drawer_row(store, Icon::Podcast, "nav.podcasts", Route::Podcasts),
+                    ))
+                    .child(each(
+                        custom_nav,
+                        |item: &NavItem| format!("{}:{}", item.page, item.title),
+                        move |item, _| drawer_custom_row(store, item),
+                    ))
+                    .child(drawer_row(store, Icon::Search, "nav.search", Route::Search))
+                    .child(drawer_row(
+                        store,
+                        Icon::Library,
+                        "nav.library",
+                        Route::Library,
+                    ))
+                    .child(when(
+                        move || {
+                            store.active_can("liked")
+                                || store.active_source_entry().is_none_or(|e| e.is_local)
+                        },
+                        move || drawer_row(store, Icon::Heart, "nav.liked", Route::Liked),
+                    ))
+                    .child(when(
+                        move || store.active_can("recent"),
+                        move || drawer_row(store, Icon::Disc, "nav.recent", Route::Recent),
+                    ))
+                    .child(drawer_row(store, Icon::Folder, "nav.local", Route::Local))
+                    // Playlists header + items inside drawer.
+                    .child(
                         view()
                             .w_full()
-                            .gap_1()
-                            .child(drawer_row(store, Icon::Home, "nav.home", Route::Home))
-                            .child(when(
-                                move || store.active_can("browse"),
-                                move || {
-                                    drawer_row(
-                                        store,
-                                        Icon::Compass,
-                                        "nav.browse",
-                                        Route::Browse {
-                                            page: String::new(),
-                                            title: String::new(),
-                                        },
-                                    )
-                                },
-                            ))
-                            .child(when(
-                                move || store.active_can("stations") || store.active_can("radio"),
-                                move || drawer_row(store, Icon::Radio, "nav.radio", Route::Radio),
-                            ))
-                            .child(when(
-                                move || store.active_can("shows") || store.active_can("podcasts"),
-                                move || {
-                                    drawer_row(
-                                        store,
-                                        Icon::Podcast,
-                                        "nav.podcasts",
-                                        Route::Podcasts,
-                                    )
-                                },
-                            ))
-                            .child(each(
-                                custom_nav,
-                                |item: &NavItem| format!("{}:{}", item.page, item.title),
-                                move |item, _| drawer_custom_row(store, item),
-                            ))
-                            .child(drawer_row(store, Icon::Search, "nav.search", Route::Search))
-                            .child(drawer_row(
-                                store,
-                                Icon::Library,
-                                "nav.library",
-                                Route::Library,
-                            ))
-                            .child(when(
-                                move || {
-                                    store.active_can("liked")
-                                        || store.active_source_entry().is_none_or(|e| e.is_local)
-                                },
-                                move || drawer_row(store, Icon::Heart, "nav.liked", Route::Liked),
-                            ))
-                            .child(when(
-                                move || store.active_can("recent"),
-                                move || drawer_row(store, Icon::Disc, "nav.recent", Route::Recent),
-                            ))
-                            .child(drawer_row(store, Icon::Folder, "nav.local", Route::Local))
-                            // Playlists header + items inside drawer.
+                            .pt_3()
+                            .px_2()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
                             .child(
-                                view()
-                                    .w_full()
-                                    .pt_3()
-                                    .px_2()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        text(move || store.t("nav.playlists"))
-                                            .text_size(px(font_size::MICRO))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .letter_spacing(px(0.5))
-                                            .text_color(theme::faint_fg),
-                                    )
-                                    .child(when(
-                                        move || store.active_can("createPlaylist"),
-                                        move || {
-                                            icon_button(
-                                                Icon::Plus,
-                                                move || store.t("library.create_playlist"),
-                                                move || {
-                                                    store.set_mobile_drawer_open(false);
-                                                    store.open_modal(ActiveModal::CreatePlaylist {
-                                                        initial_track_id: None,
-                                                    });
-                                                },
-                                            )
-                                        },
-                                    )),
+                                text(move || store.t("nav.playlists"))
+                                    .text_size(px(font_size::CAPTION))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .letter_spacing(px(0.5))
+                                    .text_color(theme::muted_fg),
                             )
-                            .child(each(
-                                store.playlists,
-                                |pl: &Playlist| pl.id.clone(),
-                                move |pl, _| {
-                                    let pid = pl.with_untracked(|p| p.id.clone());
-                                    let check_id = pid.clone();
-                                    let active = computed(move || {
-                                        matches!(
-                                            store.route.get(),
-                                            Route::PlaylistDetail { ref id } if id == &check_id
-                                        )
-                                    });
-                                    button()
-                                        .selected(active)
-                                        .on_press(move || {
-                                            store.navigate(Route::PlaylistDetail {
-                                                id: pid.clone(),
+                            .child(when(
+                                move || store.active_can("createPlaylist"),
+                                move || {
+                                    icon_button(
+                                        Icon::Plus,
+                                        move || store.t("library.create_playlist"),
+                                        move || {
+                                            store.set_mobile_drawer_open(false);
+                                            store.open_modal(ActiveModal::CreatePlaylist {
+                                                initial_track_id: None,
                                             });
-                                        })
-                                        .w_full()
-                                        .min_h(px(46.0))
-                                        .px_3()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_3()
-                                        .rounded(px(radius::CONTROL))
-                                        .bg(move || {
-                                            if active.get() {
-                                                theme::selected()
-                                            } else {
-                                                colors::TRANSPARENT
-                                            }
-                                        })
-                                        .hover(|s| s.bg(theme::hover))
-                                        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-                                        .focus_visible(|s| {
-                                            s.outline(px(2.0)).outline_color(theme::ring)
-                                        })
-                                        .child(icon(Icon::Queue, 17.0, colors::MUTED_FOREGROUND))
-                                        .child(
-                                            text(move || {
-                                                pl.with(|p| SharedString::from(p.name.clone()))
-                                            })
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .number_of_lines(1)
-                                            .text_size(px(font_size::BODY_MOBILE))
-                                            .text_color(move || {
-                                                if active.get() {
-                                                    theme::primary()
-                                                } else {
-                                                    theme::sidebar_fg()
-                                                }
-                                            }),
-                                        )
+                                        },
+                                    )
                                 },
-                            ))
-                            .child(drawer_row(
-                                store,
-                                Icon::Settings,
-                                "nav.settings",
-                                Route::Settings,
                             )),
-                    ),
-                ),
+                    )
+                    .child(each(
+                        store.playlists,
+                        |pl: &Playlist| pl.id.clone(),
+                        move |pl, _| {
+                            let pid = pl.with_untracked(|p| p.id.clone());
+                            let check_id = pid.clone();
+                            let active = computed(move || {
+                                matches!(
+                                    store.route.get(),
+                                    Route::PlaylistDetail { ref id } if id == &check_id
+                                )
+                            });
+                            button()
+                                .selected(active)
+                                .on_press(move || {
+                                    store.navigate(Route::PlaylistDetail { id: pid.clone() });
+                                })
+                                .w_full()
+                                .min_h(px(46.0))
+                                .px_3()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .rounded(px(radius::CONTROL))
+                                .bg(move || {
+                                    if active.get() {
+                                        theme::selected()
+                                    } else {
+                                        colors::TRANSPARENT
+                                    }
+                                })
+                                .hover(|s| s.bg(theme::hover))
+                                .active(|s| s.bg(theme::press).scale(motion::press_scale))
+                                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                                .child(icon(Icon::Queue, 17.0, colors::MUTED_FOREGROUND))
+                                .child(
+                                    text(move || pl.with(|p| SharedString::from(p.name.clone())))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_size(px(font_size::BODY_MOBILE))
+                                        .text_color(move || {
+                                            if active.get() {
+                                                theme::primary()
+                                            } else {
+                                                theme::sidebar_fg()
+                                            }
+                                        }),
+                                )
+                        },
+                    ))
+                    .child(drawer_row(
+                        store,
+                        Icon::Settings,
+                        "nav.settings",
+                        Route::Settings,
+                    )),
+            ),
         )
 }
 
@@ -1020,33 +1019,19 @@ fn drawer_row(
     let active = computed(move || {
         let current = store.route.get();
         let custom = active_custom_nav(store);
-        pad_route_matches(&current, &target_check, &custom)
+        route_matches(&current, &target_check, &custom)
     });
 
-    button()
-        .selected(active)
+    navigation_button(active)
         .on_press(move || store.navigate(target.clone()))
-        .w_full()
         .min_w(px(44.0))
         .min_h(px(46.0))
         .px_3()
         .flex_row()
-        .items_center()
         .gap_3()
-        .rounded(px(radius::CONTROL))
-        .bg(move || {
-            if active.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .hover(|s| s.bg(theme::hover))
-        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(icon_reactive(glyph, 19.0, move || {
             if active.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -1060,7 +1045,7 @@ fn drawer_row(
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::sidebar_fg()
                     }
@@ -1079,35 +1064,21 @@ fn drawer_custom_row(store: AppStore, item: ReadSignal<NavItem>) -> impl IntoEle
         )
     });
 
-    button()
-        .selected(active)
+    navigation_button(active)
         .on_press(move || {
             store.navigate(Route::Browse {
                 page: page.clone(),
                 title: title.clone(),
             });
         })
-        .w_full()
         .min_w(px(44.0))
         .min_h(px(46.0))
         .px_3()
         .flex_row()
-        .items_center()
         .gap_3()
-        .rounded(px(radius::CONTROL))
-        .bg(move || {
-            if active.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .hover(|s| s.bg(theme::hover))
-        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(icon_reactive(Icon::Compass, 19.0, move || {
             if active.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -1121,57 +1092,10 @@ fn drawer_custom_row(store: AppStore, item: ReadSignal<NavItem>) -> impl IntoEle
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::sidebar_fg()
                     }
                 }),
         )
-}
-
-fn active_custom_nav(store: AppStore) -> Vec<NavItem> {
-    store
-        .active_source_entry()
-        .map(|e| {
-            e.info
-                .navigation
-                .into_iter()
-                .filter(|item| {
-                    !item.page.is_empty()
-                        && !item.title.is_empty()
-                        && !matches!(
-                            item.builtin.as_str(),
-                            "home"
-                                | "browse"
-                                | "radio"
-                                | "stations"
-                                | "podcasts"
-                                | "shows"
-                                | "liked"
-                                | "recent"
-                                | "local"
-                                | "library"
-                                | "search"
-                        )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
-fn pad_route_matches(current: &Route, target: &Route, custom_nav: &[NavItem]) -> bool {
-    match (current, target) {
-        (Route::Browse { page: a, .. }, Route::Browse { page: b, .. }) => {
-            if b.is_empty() {
-                a.is_empty() || !custom_nav.iter().any(|item| item.page == *a)
-            } else {
-                a == b
-            }
-        }
-        (
-            Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. },
-            Route::Settings,
-        ) => true,
-        _ => current == target,
-    }
 }

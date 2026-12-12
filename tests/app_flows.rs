@@ -542,6 +542,12 @@ fn desktop_zero_mock_empty_boot_settings_and_locale() {
     app.wait_for("添加音乐文件夹").unwrap();
     app.wait_for("安装插件").unwrap();
     app.wait_for("id:player-bar >> text:未在播放").unwrap();
+    assert!(!app.screen().enabled("id:desktop-play-pause-btn").unwrap());
+    assert!(
+        !app.screen()
+            .enabled("id:desktop-now-playing-trigger")
+            .unwrap()
+    );
 
     // Standalone `nav-plugins` has been unified into the Desktop Settings window.
     assert!(
@@ -905,6 +911,85 @@ fn desktop_modal_layout_regression_and_staged_plugin_install() {
 }
 
 #[test]
+fn pad_pins_navigation_only_when_the_content_still_fits() {
+    let _guard = IsolatedStateGuard::acquire();
+    let mut app = start_viewport_with_env(
+        1024.0,
+        768.0,
+        Os::Android,
+        Idiom::Pad,
+        Edges::default(),
+        Points(0.0),
+        true,
+    );
+    app.wait_for("id:pad-icon-rail").unwrap();
+    assert_eq!(node_bounds(&app, "pad-navigation").unwrap().2, 72.0);
+    for id in ["id:pad-search-btn", "id:pad-settings-btn"] {
+        assert!(
+            !app.screen().matches(id).unwrap(),
+            "duplicate shortcut {id}"
+        );
+    }
+    assert!(!app.screen().enabled("id:pad-play-pause-btn").unwrap());
+    app.press("id:pad-rail-drawer-btn").unwrap();
+    app.wait_for("id:pad-sidebar").unwrap();
+    assert_eq!(node_bounds(&app, "pad-navigation").unwrap().2, 220.0);
+    app.press("id:pad-sidebar >> text:资料库").unwrap();
+    app.wait_for("还没有歌单").unwrap();
+    assert!(app.screen().matches("id:pad-sidebar").unwrap());
+
+    // Keep the tablet layout even in a short split window, but use an overlay.
+    app.set_viewport(Size::new(Points(760.0), Points(540.0)))
+        .unwrap();
+    app.wait_for("id:pad-icon-rail").unwrap();
+    app.press("id:pad-rail-drawer-btn").unwrap();
+    app.wait_for("id:pad-drawer").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:pad-drawer", GONE_TIMEOUT).unwrap();
+    app.set_viewport(Size::new(Points(1024.0), Points(768.0)))
+        .unwrap();
+    app.wait_for("id:pad-sidebar").unwrap();
+    app.press("id:pad-close-navigation").unwrap();
+    app.wait_for("id:pad-icon-rail").unwrap();
+}
+
+#[test]
+fn desktop_search_shortcut_survives_sidebar_and_layout_changes() {
+    let _guard = IsolatedStateGuard::acquire();
+    let mut app = start_viewport_with_env(
+        1120.0,
+        760.0,
+        Os::Linux,
+        Idiom::Desktop,
+        Edges::default(),
+        Points(0.0),
+        true,
+    );
+    app.wait_for("id:desktop-sidebar-toggle").unwrap();
+    app.press("id:desktop-sidebar-toggle").unwrap();
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:search-page-input").unwrap();
+    app.wait_for("在「本地音乐」中搜索").unwrap();
+    app.press_key("mod+[").unwrap();
+    app.wait_for("还没有音乐").unwrap();
+
+    for (width, shell) in [(800.0, "id:pad-icon-rail"), (390.0, "id:shell-phone")] {
+        app.set_viewport(Size::new(Points(width), Points(700.0)))
+            .unwrap();
+        app.wait_for(shell).unwrap();
+        app.press_key("mod+f").unwrap();
+        app.wait_for("id:search-page-input").unwrap();
+        check_min_bounds(&app, "search-page-input", 44.0, 44.0).unwrap();
+        app.type_text("id:search-page-input", "abc").unwrap();
+        app.wait_for("id:search-page-clear").unwrap();
+        check_min_bounds(&app, "search-page-clear", 44.0, 44.0).unwrap();
+        app.press("id:search-page-clear").unwrap();
+        app.press_key("mod+[").unwrap();
+        app.wait_for("还没有音乐").unwrap();
+    }
+}
+
+#[test]
 fn pad_landscape_and_portrait_adaptive_flows() {
     let mut guard = IsolatedStateGuard::acquire();
     let music_dir = guard.make_temp_dir("pad-wav");
@@ -944,8 +1029,7 @@ fn pad_landscape_and_portrait_adaptive_flows() {
             "pad-nav-search",
             "pad-nav-settings",
             "pad-source-switcher",
-            "pad-search-btn",
-            "pad-settings-btn",
+            "pad-play-pause-btn",
             "pad-now-playing-trigger",
             "pad-prev-btn",
             "pad-next-btn",
@@ -1171,6 +1255,13 @@ fn phone_flows_back_press_sheet_dismiss_and_touch_targets() {
     app.wait_for("id:phone-mini-player-dock").unwrap();
     app.wait_for("id:phone-mini-player >> text:Acoustic Sunrise")
         .unwrap();
+
+    assert_eq!(node_bounds(&app, "phone-mini-player-dock").unwrap().3, 58.0);
+    let (like_x, _, like_w, like_h) = node_bounds(&app, "track-row-like").unwrap();
+    let (more_x, _, more_w, more_h) = node_bounds(&app, "track-more-btn").unwrap();
+    assert!(like_w >= 44.0 && like_h >= 44.0 && more_w >= 44.0 && more_h >= 44.0);
+    assert!(like_x + like_w <= more_x, "row actions must not overlap");
+    assert_eq!(node_bounds(&app, "track-row").unwrap().3, 58.0);
 
     // Check >= 44pt touch targets on mini-player controls too.
     touch_violations.extend(check_min_touch_targets(
@@ -4192,6 +4283,12 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
         mobile.press(search_btn).unwrap();
         mobile.wait_for("id:search-page-input").unwrap();
         mobile.wait_for("text:最近搜索").unwrap();
+        assert!(
+            !mobile
+                .screen()
+                .matches("text:最近搜索的关键词会显示在这里。")
+                .unwrap()
+        );
         mobile.wait_for("text:Signal Drift").unwrap();
         mobile.type_text("id:search-page-input", "Signal").unwrap();
         mobile.wait_for("id:search-page-clear").unwrap();
@@ -4824,8 +4921,8 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
     //    Settings child window + InstallPlugin modal must still render ONCE without duplication.
     {
         let mut app = start_viewport(800.0, 700.0, Os::MacOs, Idiom::Desktop);
-        app.wait_for("id:pad-settings-btn").unwrap();
-        app.press("id:pad-settings-btn").unwrap();
+        app.wait_for("id:pad-nav-settings").unwrap();
+        app.press("id:pad-nav-settings").unwrap();
         app.wait_for("id:settings-nav-plugins").unwrap();
         app.press("id:settings-nav-plugins").unwrap();
         app.wait_for("id:plugins-btn-github").unwrap();

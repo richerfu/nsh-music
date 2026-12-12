@@ -93,9 +93,15 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
 
     let build_search_field = move |adaptive_desktop: bool| {
         let is_phone = form.is_phone();
-        let field_h = if form.is_pad() { 42.0 } else { 38.0 };
+        // The border takes one point on each side of the native input.
+        let field_h = if form.is_touch() {
+            form.min_touch_target() + 2.0
+        } else {
+            38.0
+        };
         let side_pad = 12.0;
-        let input_ref = element_ref();
+        let fields = use_context::<crate::shell::desktop::SearchFields>();
+        let input_ref = fields.map_or_else(element_ref, |fields| fields.page);
 
         view()
             .w_full()
@@ -140,6 +146,10 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                 input()
                     .test_id("search-page-input")
                     .element_ref(&input_ref)
+                    .auto_focus(
+                        fields.is_some()
+                            && (!form.is_desktop() || store.sidebar_collapsed.get_untracked()),
+                    )
                     .value(move || draft.get())
                     .on_change(move |val: &str| draft.set(val.to_owned()))
                     .on_focus(move || {
@@ -178,7 +188,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     .text_size(px(if adaptive_desktop {
                         font_size::SUBTITLE
                     } else {
-                        font_size::BODY
+                        font_size::HEADING
                     }))
                     .text_color(theme::fg),
             )
@@ -188,16 +198,19 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     move || {
                         view()
                             .h_full()
-                            .pl_1()
-                            .pr(px(if is_phone { 8.0 } else { 6.0 }))
+                            .when(adaptive_desktop, |v| v.pl_1().pr_1p5())
                             .flex_row()
                             .items_center()
                             .flex_shrink_0()
                             .child(
                                 icon_button_sized(
                                     Icon::Close,
-                                    if is_phone { 28.0 } else { 26.0 },
-                                    if is_phone { 14.0 } else { 13.0 },
+                                    if adaptive_desktop {
+                                        26.0
+                                    } else {
+                                        form.min_touch_target()
+                                    },
+                                    if adaptive_desktop { 13.0 } else { 16.0 },
                                     theme::muted_fg,
                                     move || store.t("common.close"),
                                     move || {
@@ -388,18 +401,11 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                                     crate::ui::motion::haptic_selection();
                                     store.set_search_tab(kind);
                                 })
-                                .hit_slop(if is_phone {
-                                    theme::hit_slop_y(6.0)
-                                } else {
-                                    EdgeInsets::default()
-                                })
-                                .min_h(px(if is_phone {
-                                    30.0
-                                } else if form.is_touch() {
-                                    38.0
-                                } else {
-                                    32.0
-                                }))
+                                .min_h(px(form.min_touch_target()))
+                                .min_w(px(form.min_touch_target()))
+                                .rounded(px(radius::SM))
+                                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                                .active(|s| s.bg(theme::press))
                                 .px(px(if is_phone { 12.0 } else { 14.0 }))
                                 .py(px(if is_phone { 4.0 } else { 6.0 }))
                                 .items_center()
@@ -663,57 +669,53 @@ fn idle_search_view(
     recent: Vec<String>,
 ) -> View {
     let is_phone = form.is_phone();
-    let mut stack = view().w_full().gap(px(if is_phone { 16.0 } else { 20.0 }));
-
-    if !recent.is_empty() {
-        let mut pills =
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(if is_phone { 6.0 } else { 8.0 }));
-        for term in recent {
-            let term_press = term.clone();
-            pills = pills.child(pill_button(term, false, move || {
-                composing.set(false);
-                last_synced.replace(term_press.clone());
-                draft.set(term_press.clone());
-                store.search(&term_press);
-            }));
-        }
-
-        stack = stack.child(
-            view()
-                .w_full()
-                .gap_2p5()
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(view().flex_1().min_w(px(0.0)).child(section_header(
-                            move || store.t("search.recent"),
-                            None,
-                            None,
-                            None,
-                        )))
-                        .child(
-                            ghost_button(
-                                move || store.t("search.clear_recent"),
-                                move || store.clear_recent_searches(),
-                            )
-                            .min_h(px(form.min_touch_target())),
-                        ),
-                )
-                .child(pills),
+    if recent.is_empty() {
+        return empty_state(
+            Icon::Music,
+            move || store.t_fmt("search.scope", &[("source", &store.active_source_name())]),
+            move || store.t("search.history_hint"),
         );
     }
 
-    stack.child(empty_state(
-        Icon::Search,
-        store.t("nav.search"),
-        store.t("search.placeholder"),
-    ))
+    let mut pills =
+        view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(if is_phone { 6.0 } else { 8.0 }));
+    for term in recent {
+        let term_press = term.clone();
+        pills = pills.child(pill_button(term, false, move || {
+            composing.set(false);
+            last_synced.replace(term_press.clone());
+            draft.set(term_press.clone());
+            store.search(&term_press);
+        }));
+    }
+
+    view()
+        .w_full()
+        .gap_2p5()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(view().flex_1().min_w(px(0.0)).child(section_header(
+                    move || store.t("search.recent"),
+                    None,
+                    None,
+                    None,
+                )))
+                .child(
+                    ghost_button(
+                        move || store.t("search.clear_recent"),
+                        move || store.clear_recent_searches(),
+                    )
+                    .min_h(px(form.min_touch_target())),
+                ),
+        )
+        .child(pills)
 }

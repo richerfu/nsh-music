@@ -723,8 +723,8 @@ fn playlists_grid_dynamic(store: AppStore, form: DeviceForm) -> View {
                 if can_create {
                     return empty_state_with_actions(
                         Icon::Library,
-                        move || store.t("common.empty"),
-                        move || store.t("library.create_playlist"),
+                        move || store.t("library.empty_playlists"),
+                        move || store.t("library.empty_playlists_hint"),
                         view().child(primary_button(
                             move || store.t("library.create_playlist"),
                             move || {

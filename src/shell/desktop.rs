@@ -1,6 +1,6 @@
 //! Desktop application shell aligned 1:1 to `egoist/mygo-music`:
 //! - Hidden `44pt` title bar (`TitleBarStyle::Hidden`, `.window_drag(true)`)
-//! - Full-height collapsible `240pt` / `68pt` sidebar under macOS traffic lights with:
+//! - Full-height collapsible `232pt` / `68pt` sidebar under macOS traffic lights with:
 //!   - Source switcher pill (`store.active_source_name()`)
 //!   - Integrated `32pt` sidebar search box with floating overlay suggestions & recent searches popover
 //!   - Capability-gated primary & library nav + active source custom `info.navigation` items
@@ -27,10 +27,11 @@ use nsh_core::{
 };
 use nsh_music_audio::PlaybackStatus;
 use nsh_music_core::{
-    model::{Artist, NavItem, Playlist, RepeatMode, Track},
+    model::{Artist, Playlist, RepeatMode, Track},
     settings::ThemeMode,
 };
 
+use super::{active_custom_nav, route_matches};
 use crate::{
     pages,
     state::{
@@ -38,7 +39,7 @@ use crate::{
     },
     ui::{
         controls::{
-            artwork_box, heart_button, icon_button_sized, play_pause_button_buffering, source_pill,
+            artwork_box, heart_button, icon_button_sized, idle_artwork, navigation_button,
             styled_slider,
         },
         icons::{Icon, icon, icon_reactive},
@@ -51,9 +52,9 @@ use crate::{
     },
 };
 
+use theme::layout::{DESKTOP_RAIL as SIDEBAR_COLLAPSED_W, DESKTOP_SIDEBAR as SIDEBAR_EXPANDED_W};
+
 const TITLE_BAR_HEIGHT: f32 = 44.0;
-const SIDEBAR_EXPANDED_W: f32 = 240.0;
-const SIDEBAR_COLLAPSED_W: f32 = 68.0;
 const PLAYER_BAR_HEIGHT: f32 = 84.0;
 const SEEK_STEP_MS: u64 = 5_000;
 
@@ -124,9 +125,9 @@ pub fn settings_window(store: AppStore) -> AnyElement {
 /// Renders the full Desktop workspace shell.
 pub fn desktop_shell(store: AppStore) -> View {
     configure_hidden_title_bar();
-    let search_ref = element_ref();
+    let search_ref =
+        use_context::<SearchFields>().map_or_else(element_ref, |fields| fields.sidebar);
     let sidebar_header_h = signal(84.0_f32);
-    register_desktop_shortcuts(store, search_ref);
 
     // Refresh remote devices whenever the active source supports remote control.
     effect(move || {
@@ -591,38 +592,50 @@ fn configure_hidden_title_bar() {
     current_window().set(attrs);
 }
 
-fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
+#[derive(Clone, Copy)]
+pub(crate) struct SearchFields {
+    sidebar: ElementRef,
+    pub page: ElementRef,
+}
+
+// Desktop commands belong to the window even when its current layout is compact.
+pub(super) fn register_desktop_shortcuts(store: AppStore) {
+    let search_ref = element_ref();
+    let page = element_ref();
+    provide_context(SearchFields {
+        sidebar: search_ref,
+        page,
+    });
+
     // Space toggles play/pause when not editing text (`When::Auto`).
     on_key("space", move |_| {
         store.toggle_play();
     });
 
-    // Cmd/Ctrl+K and Cmd/Ctrl+F navigate to Search and focus the sidebar search input.
-    on_key_with(
-        "mod+k",
-        KeyOptions {
-            when: When::Always,
-            ..Default::default()
-        },
-        move |_| {
-            store.navigate(Route::Search);
-            search_ref.focus();
-            open_sidebar_search_popover(store);
-        },
-    );
-
-    on_key_with(
-        "mod+f",
-        KeyOptions {
-            when: When::Always,
-            ..Default::default()
-        },
-        move |_| {
-            store.navigate(Route::Search);
-            search_ref.focus();
-            open_sidebar_search_popover(store);
-        },
-    );
+    for key in ["mod+k", "mod+f"] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if store.modal_belongs_to(AppWindow::Main) {
+                    return;
+                }
+                store.close_now_playing();
+                store.navigate(Route::Search);
+                if untracked(theme::detect_device_form).is_desktop()
+                    && !store.sidebar_collapsed.get_untracked()
+                {
+                    search_ref.focus();
+                    open_sidebar_search_popover(store);
+                } else {
+                    page.focus();
+                }
+            },
+        );
+    }
 
     // Cmd/Ctrl+, opens the Desktop Settings child window.
     on_key_with(
@@ -711,6 +724,8 @@ fn register_desktop_shortcuts(store: AppStore, search_ref: ElementRef) {
         move |_| {
             if store.modal_belongs_to(AppWindow::Main) {
                 store.close_modal();
+            } else if store.mobile_drawer_open.get_untracked() {
+                store.set_mobile_drawer_open(false);
             } else if store.search_suggest_open.get_untracked() {
                 store.search_suggest_open.set(false);
                 search_ref.blur();
@@ -957,15 +972,9 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
                     when(
                         move || !collapsed.get(),
                         move || {
-                            source_pill(
-                                move || store.active_source_name(),
-                                true,
-                                move || {
-                                    store.open_modal(ActiveModal::SourceSwitcher);
-                                },
-                            )
-                            .w_full()
-                            .test_id("desktop-source-switcher")
+                            super::source_switcher(store)
+                                .w_full()
+                                .test_id("desktop-source-switcher")
                         },
                     )
                     .otherwise(move || {
@@ -1234,9 +1243,9 @@ fn sidebar_suggestions_popover(store: AppStore, search_ref: ElementRef) -> View 
                                     .justify_between()
                                     .child(
                                         text(move || store.t("search.suggestions"))
-                                            .text_size(px(font_size::MICRO))
+                                            .text_size(px(font_size::CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::faint_fg),
+                                            .text_color(theme::muted_fg),
                                     )
                                     .child(icon_button_sized(
                                         Icon::Close,
@@ -1302,9 +1311,9 @@ fn sidebar_suggestions_popover(store: AppStore, search_ref: ElementRef) -> View 
                                     .justify_between()
                                     .child(
                                         text(move || store.t("search.recent"))
-                                            .text_size(px(font_size::MICRO))
+                                            .text_size(px(font_size::CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::faint_fg),
+                                            .text_color(theme::muted_fg),
                                     )
                                     .child(
                                         button()
@@ -1373,10 +1382,10 @@ fn sidebar_section_label(
                 .px_2p5()
                 .pt_3()
                 .pb_1()
-                .text_size(px(font_size::MICRO))
+                .text_size(px(font_size::CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .letter_spacing(px(0.5))
-                .text_color(theme::faint_fg)
+                .text_color(theme::muted_fg)
         },
     )
 }
@@ -1396,46 +1405,33 @@ fn sidebar_nav_item(
         route_matches(&current, &target_check, &custom)
     });
 
-    button()
+    navigation_button(active)
         .test_id(test_id)
-        .selected(active)
+        .tooltip(
+            nsh_base::tooltip()
+                .disabled(move || !collapsed.get())
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(radius::SM))
+                .bg(theme::popover)
+                .border_1()
+                .border_color(theme::border)
+                .child(
+                    text(move || store.t(label_key))
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(theme::popover_fg),
+                ),
+        )
         .accessibility_label(move || Some(store.t(label_key)))
         .on_press(move || store.navigate(target.clone()))
-        .w_full()
         .h(px(34.0))
         .px_2p5()
         .flex_row()
-        .items_center()
         .gap_2p5()
-        .rounded(px(radius::CONTROL))
         .style_when(collapsed, |s| s.justify_center().px_0())
-        .bg(move || {
-            if active.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .transition_colors()
-        .duration(move || motion::transition_ms(140.0))
-        .hover(|s| s.bg(theme::hover))
-        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-        // Leading coral indicator pill.
-        .child(
-            view()
-                .absolute()
-                .left_0()
-                .top(px(7.0))
-                .w(px(3.0))
-                .h(px(20.0))
-                .rounded_full()
-                .bg(theme::primary)
-                .opacity(move || if active.get() { 1.0_f32 } else { 0.0_f32 }),
-        )
         .child(icon_reactive(glyph, 17.0, move || {
             if active.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -1451,7 +1447,7 @@ fn sidebar_nav_item(
                     .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .text_color(move || {
                         if active.get() {
-                            theme::primary()
+                            theme::selected_fg()
                         } else {
                             theme::sidebar_fg()
                         }
@@ -1479,45 +1475,23 @@ fn desktop_plugin_nav_section(store: AppStore) -> impl IntoElement {
                             Route::Browse { page: ref p, .. } if p == &check_page
                         )
                     });
-                    button()
-                        .selected(active)
+                    navigation_button(active)
+                        .accessibility_label(move || {
+                            Some(item.with(|i| SharedString::from(i.title.clone())))
+                        })
                         .on_press(move || {
                             store.navigate(Route::Browse {
                                 page: page.clone(),
                                 title: title.clone(),
                             });
                         })
-                        .w_full()
                         .h(px(34.0))
                         .px_2p5()
                         .flex_row()
-                        .items_center()
                         .gap_2p5()
-                        .rounded(px(radius::CONTROL))
-                        .bg(move || {
-                            if active.get() {
-                                theme::selected()
-                            } else {
-                                colors::TRANSPARENT
-                            }
-                        })
-                        .hover(|s| s.bg(theme::hover))
-                        .active(|s| s.bg(theme::press).scale(motion::press_scale))
-                        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                        .child(
-                            view()
-                                .absolute()
-                                .left_0()
-                                .top(px(7.0))
-                                .w(px(3.0))
-                                .h(px(20.0))
-                                .rounded_full()
-                                .bg(theme::primary)
-                                .opacity(move || if active.get() { 1.0_f32 } else { 0.0_f32 }),
-                        )
                         .child(icon_reactive(Icon::Compass, 16.0, move || {
                             if active.get() {
-                                theme::primary()
+                                theme::selected_fg()
                             } else {
                                 theme::muted_fg()
                             }
@@ -1531,7 +1505,7 @@ fn desktop_plugin_nav_section(store: AppStore) -> impl IntoElement {
                                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                                 .text_color(move || {
                                     if active.get() {
-                                        theme::primary()
+                                        theme::selected_fg()
                                     } else {
                                         theme::sidebar_fg()
                                     }
@@ -1603,10 +1577,10 @@ fn desktop_playlists_sections(store: AppStore) -> View {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .number_of_lines(1)
-                                        .text_size(px(font_size::MICRO))
+                                        .text_size(px(font_size::CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .letter_spacing(px(0.5))
-                                        .text_color(theme::faint_fg),
+                                        .text_color(theme::muted_fg),
                                 ),
                         )
                         .child(when(
@@ -1673,10 +1647,10 @@ fn desktop_playlists_sections(store: AppStore) -> View {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .number_of_lines(1)
-                                    .text_size(px(font_size::MICRO))
+                                    .text_size(px(font_size::CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .letter_spacing(px(0.5))
-                                    .text_color(theme::faint_fg),
+                                    .text_color(theme::muted_fg),
                             ),
                     )
                     .child(when(
@@ -1815,51 +1789,18 @@ fn desktop_sidebar_footer(store: AppStore, collapsed: Signal<bool>) -> View {
             desktop_account_row(store, collapsed)
         }))
         .child(
-            button()
+            navigation_button(settings_active)
                 .test_id("nav-settings")
-                .selected(settings_active)
                 .accessibility_label(move || Some(store.t("nav.settings")))
                 .on_press(move || store.open_settings_window(SettingsSection::General))
-                .w_full()
                 .h(px(34.0))
                 .px_2p5()
                 .flex_row()
-                .items_center()
                 .gap_2p5()
-                .rounded(px(radius::CONTROL))
                 .style_when(collapsed, |s| s.justify_center().px_0())
-                .bg(move || {
-                    if settings_active.get() {
-                        theme::selected()
-                    } else {
-                        colors::TRANSPARENT
-                    }
-                })
-                .transition_colors()
-                .duration(move || motion::transition_ms(140.0))
-                .hover(|s| s.bg(theme::hover))
-                .active(|s| s.bg(theme::press).scale(motion::press_scale))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .child(
-                    view()
-                        .absolute()
-                        .left_0()
-                        .top(px(7.0))
-                        .w(px(3.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .bg(theme::primary)
-                        .opacity(move || {
-                            if settings_active.get() {
-                                1.0_f32
-                            } else {
-                                0.0_f32
-                            }
-                        }),
-                )
                 .child(icon_reactive(Icon::Settings, 17.0, move || {
                     if settings_active.get() {
-                        theme::primary()
+                        theme::selected_fg()
                     } else {
                         theme::muted_fg()
                     }
@@ -1875,7 +1816,7 @@ fn desktop_sidebar_footer(store: AppStore, collapsed: Signal<bool>) -> View {
                             .style_when(settings_active, |s| s.font_weight(FontWeight::SEMIBOLD))
                             .text_color(move || {
                                 if settings_active.get() {
-                                    theme::primary()
+                                    theme::selected_fg()
                                 } else {
                                     theme::sidebar_fg()
                                 }
@@ -2025,8 +1966,6 @@ fn desktop_player_bar(store: AppStore) -> View {
             .with(|t| t.as_ref().is_some_and(Track::is_episode))
     });
 
-    let is_loading = computed(move || store.playback_status.with(PlaybackStatus::is_loading));
-
     let track_seed = computed(move || {
         store.current_track.with(|t| match t {
             Some(tr) if !tr.album.id.is_empty() => SharedString::from(tr.album.id.clone()),
@@ -2067,14 +2006,7 @@ fn desktop_player_bar(store: AppStore) -> View {
 
     // Reactive workspace width for the player bar (window width minus sidebar) so
     // narrow desktop widths (900..1180pt) and short heights never clip controls.
-    let bar_w = computed(move || {
-        let sidebar_w = if store.sidebar_collapsed.get() {
-            SIDEBAR_COLLAPSED_W
-        } else {
-            SIDEBAR_EXPANDED_W
-        };
-        (window().width.0 - sidebar_w).max(400.0)
-    });
+    let bar_w = computed(move || super::workspace_width(store, DeviceForm::Desktop));
     let compact_bar = computed(move || bar_w.get() < 860.0);
     let tight_bar = computed(move || bar_w.get() < 740.0);
 
@@ -2126,14 +2058,11 @@ fn desktop_player_bar(store: AppStore) -> View {
                 .gap(move || px(if tight_bar.get() { 8.0 } else { 12.0 }))
                 .child(
                     button()
+                        .disabled(move || !has_track.get())
                         .test_id("desktop-now-playing-trigger")
                         .group()
                         .accessibility_label(move || Some(store.t("now_playing.expand")))
-                        .on_press(move || {
-                            if store.current_track.with_untracked(Option::is_some) {
-                                store.open_now_playing();
-                            }
-                        })
+                        .on_press(move || store.open_now_playing())
                         .size(px(48.0))
                         .flex_shrink_0()
                         .rounded(px(radius::SM))
@@ -2177,14 +2106,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                                             ),
                                     )
                             })
-                            .otherwise(move || {
-                                view()
-                                    .size_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(theme::muted)
-                                    .child(icon(Icon::Disc, 20.0, colors::FAINT_FOREGROUND))
-                            }),
+                            .otherwise(idle_artwork),
                         ),
                 )
                 .child(
@@ -2314,23 +2236,12 @@ fn desktop_player_bar(store: AppStore) -> View {
                                 move || store.t("player.prev"),
                                 move || store.prev_track(),
                             )
+                            .disabled(move || store.queue.with(Vec::is_empty))
                             .test_id("desktop-prev-btn"),
                         )
-                        .child(play_pause_button_buffering(
-                            store.is_playing,
-                            is_loading,
-                            34.0,
-                            move || {
-                                if is_loading.get() {
-                                    store.t("player.buffering")
-                                } else if store.is_playing.get() {
-                                    store.t("player.pause")
-                                } else {
-                                    store.t("player.play")
-                                }
-                            },
-                            move || store.toggle_play(),
-                        ))
+                        .child(
+                            super::playback_button(store, 34.0).test_id("desktop-play-pause-btn"),
+                        )
                         .child(
                             icon_button_sized(
                                 Icon::Next,
@@ -2340,6 +2251,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                                 move || store.t("player.next"),
                                 move || store.next_track(),
                             )
+                            .disabled(move || store.queue.with(Vec::is_empty))
                             .test_id("desktop-next-btn"),
                         )
                         .child(
@@ -2467,6 +2379,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                             }
                         },
                     )
+                    .disabled(move || !has_track.get())
                     .test_id("desktop-lyrics-btn"),
                 )
                 .child(
@@ -2495,6 +2408,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                             }
                         },
                     )
+                    .disabled(move || store.queue.with(Vec::is_empty))
                     .test_id("desktop-queue-btn"),
                 )
                 .child(when(
@@ -2565,6 +2479,7 @@ fn desktop_player_bar(store: AppStore) -> View {
                         move || store.t("now_playing.expand"),
                         move || store.open_now_playing(),
                     )
+                    .disabled(move || !has_track.get())
                     .test_id("desktop-expand-btn"),
                 ),
         )
@@ -2730,53 +2645,6 @@ fn resolve_route_title(store: AppStore) -> SharedString {
             })
             .unwrap_or_else(|| store.t("settings.section.plugins")),
         other => store.t(other.title_key()),
-    }
-}
-
-fn active_custom_nav(store: AppStore) -> Vec<NavItem> {
-    store
-        .active_source_entry()
-        .map(|e| {
-            e.info
-                .navigation
-                .into_iter()
-                .filter(|item| {
-                    !item.page.is_empty()
-                        && !item.title.is_empty()
-                        && !matches!(
-                            item.builtin.as_str(),
-                            "home"
-                                | "browse"
-                                | "radio"
-                                | "stations"
-                                | "podcasts"
-                                | "shows"
-                                | "liked"
-                                | "recent"
-                                | "local"
-                                | "library"
-                                | "search"
-                        )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
-fn route_matches(current: &Route, target: &Route, custom_nav: &[NavItem]) -> bool {
-    match (current, target) {
-        (Route::Browse { page: a, .. }, Route::Browse { page: b, .. }) => {
-            if b.is_empty() {
-                a.is_empty() || !custom_nav.iter().any(|item| item.page == *a)
-            } else {
-                a == b
-            }
-        }
-        (
-            Route::Settings | Route::SettingsDetail(_) | Route::PluginDetail { .. },
-            Route::Settings,
-        ) => true,
-        _ => current == target,
     }
 }
 
