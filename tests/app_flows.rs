@@ -3473,6 +3473,13 @@ fn search_bar_clear_icons_clear_focused_inputs_suggestions_and_results() {
         app.screen().input_text("id:desktop-search-input").unwrap(),
         Some("")
     );
+    app.wait_for_gone("id:search-page-input", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Fixture Picks")
+        .unwrap();
+    app.press("id:nav-search").unwrap();
+    app.wait_for("id:search-page-input").unwrap();
+    app.press("id:desktop-search-suggestions-scrim").unwrap();
     assert_eq!(
         app.screen().input_text("id:search-page-input").unwrap(),
         Some("")
@@ -3750,7 +3757,7 @@ fn switching_music_source_clears_browsing_category_search_playback_and_now_playi
     app.type_text("id:desktop-search-input", "Alpha").unwrap();
     app.wait_for("id:desktop-search-clear").unwrap();
     app.wait_for("id:desktop-search-suggestions").unwrap();
-    // Dismiss suggestion popover via its close button while keeping `search_query = "Alpha"`.
+    // Closing suggestions keeps the unsubmitted sidebar draft "Alpha".
     app.press("id:desktop-search-suggestions >> label:关闭")
         .unwrap();
     app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
@@ -4140,6 +4147,225 @@ fn track_table_lossless_badge_and_header_alignment() {
             pb[i]
         );
     }
+}
+
+fn seed_plugin_search_history(guard: &IsolatedStateGuard) {
+    let dir = guard.plugins_dir.path.join("history-search");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        r#"{
+        "id": "history-search", "name": "History Search", "version": "1.0.0",
+        "main": "index.js", "permissions": {}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("index.js"),
+        r#"
+let failed = false;
+let pageFailed = false;
+let requests = 0;
+export function playlist() { return {}; }
+export function suggest({ query }) { return [query, query + " 推荐", query + " 推荐"]; }
+export async function search({ query, kind, offset }) {
+    if (query === "slow") {
+        await host.sleep(450);
+        return { tracks: [{ id: "late", name: "Old result" }], more: true };
+    }
+    // Like Bilibili, playlist search can be empty even for a known video.
+    if (kind === "playlists" && query.endsWith("歌单")) {
+        return { playlists: [{ id: "pl", name: "Matched playlist" }] };
+    }
+    if (kind !== "tracks") return { [kind]: [], more: false };
+    if (query === "pages") {
+        if (offset === 0) return { tracks: [{ id: "1", name: "First " + (++requests) }], more: true };
+        if (offset !== 1) throw new Error("unexpected offset");
+        if (!pageFailed) {
+            pageFailed = true;
+            throw new Error("temporary next page failure");
+        }
+        return { tracks: [{ id: "1", name: "Duplicate" }, { id: "2", name: "Second" }] };
+    }
+    if (query === "retry" && !failed) {
+        failed = true;
+        throw new Error("temporary plugin failure");
+    }
+    return { tracks: [{ id: "result", name: "Found " + query, duration: 60000 }] };
+}
+"#,
+    )
+    .unwrap();
+    PlaybackSession {
+        active_source_id: "history-search".into(),
+        recent_searches: vec!["晴天".into(), "雨天".into(), "retry".into()],
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+}
+
+#[test]
+fn plugin_history_search_starts_with_tracks_from_both_desktop_entries() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.press("id:nav-search").unwrap();
+    app.press("id:desktop-search-suggestions >> text:晴天")
+        .unwrap();
+    app.wait_for("id:track-row >> text:Found 晴天").unwrap();
+
+    for sidebar in [false, true] {
+        app.press("id:desktop-main-viewport >> text:歌单").unwrap();
+        app.wait_for("未找到匹配结果").unwrap();
+        if sidebar {
+            app.press("id:desktop-search-clear").unwrap();
+            app.press("id:desktop-search-input").unwrap();
+            app.press("id:desktop-search-suggestions >> text:晴天")
+                .unwrap();
+        } else {
+            app.clear("id:search-page-input").unwrap();
+            app.wait_for("id:desktop-main-viewport >> text:最近搜索")
+                .unwrap();
+            app.press("id:desktop-main-viewport >> text:晴天").unwrap();
+        }
+        app.wait_for("id:track-row >> text:Found 晴天").unwrap();
+    }
+}
+
+#[test]
+fn plugin_history_search_ignores_the_previous_request_after_clearing() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.type_text("id:desktop-search-input", "slow").unwrap();
+    app.submit("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:“slow”")
+        .unwrap();
+    app.press("id:search-page-clear").unwrap();
+    app.press("id:desktop-main-viewport >> text:晴天").unwrap();
+    app.wait_for("id:track-row >> text:Found 晴天").unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert_eq!(app.screen().count("id:track-row").unwrap(), 1);
+    assert!(!app.screen().matches("text:Old result").unwrap());
+    assert!(!app.screen().matches("id:search-load-more-btn").unwrap());
+}
+
+#[test]
+fn plugin_history_search_distinguishes_failure_from_empty_results() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.press("id:desktop-search-input").unwrap();
+    app.press("id:desktop-search-suggestions >> text:retry")
+        .unwrap();
+    app.wait_for("搜索失败").unwrap();
+    assert!(!app.screen().matches("未找到匹配结果").unwrap());
+    app.press("role:button[重试]").unwrap();
+    app.wait_for("id:track-row >> text:Found retry").unwrap();
+    assert!(!app.screen().matches("搜索失败").unwrap());
+}
+
+#[test]
+fn plugin_history_search_keyboard_selection_and_sidebar_draft() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.press("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:晴天")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("id:track-row >> text:Found 雨天").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:desktop-search-input").unwrap(),
+        Some("雨天")
+    );
+
+    app.type_text("id:desktop-search-input", "新").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:搜索“雨天新”")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:desktop-main-viewport >> text:“雨天”")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:desktop-search-suggestions >> text:最近搜索")
+            .unwrap()
+    );
+    app.press("id:desktop-search-suggestions >> text:搜索“雨天新”")
+        .unwrap();
+    app.wait_for("id:track-row >> text:Found 雨天新").unwrap();
+    app.press("id:desktop-main-viewport >> text:歌单").unwrap();
+    app.wait_for("未找到匹配结果").unwrap();
+    app.type_text("id:desktop-search-input", "歌单").unwrap();
+    app.submit("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Matched playlist")
+        .unwrap();
+}
+
+#[test]
+fn plugin_history_search_ime_and_dismissal_keep_suggestions_in_the_sidebar() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.press("id:nav-search").unwrap();
+    app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.compose("id:desktop-search-input", "qing").unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    app.type_text("id:desktop-search-input", "晴").unwrap();
+    let item = "id:desktop-search-suggestions >> text:晴 推荐";
+    app.wait_for(item).unwrap();
+    assert_eq!(app.screen().count(item).unwrap(), 1);
+    assert!(
+        !app.screen()
+            .matches("id:desktop-main-viewport >> text:搜索建议")
+            .unwrap()
+    );
+    app.type_text("id:desktop-search-input", "天").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:desktop-search-suggestions", GONE_TIMEOUT)
+        .unwrap();
+    app.wait(Duration::from_millis(350)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:desktop-search-suggestions")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("text:晴天 推荐").unwrap());
+}
+
+#[test]
+fn plugin_history_search_submit_cancels_debounce_and_page_retry_preserves_tracks() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_plugin_search_history(&guard);
+    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    app.press("id:phone-search-btn").unwrap();
+    app.type_text("id:search-page-input", "pages").unwrap();
+    app.submit("id:search-page-input").unwrap();
+    app.wait_for("id:track-row >> text:First 1").unwrap();
+    app.wait(Duration::from_millis(400)).unwrap();
+    app.press("id:search-load-more-btn").unwrap();
+    app.wait_for("role:button[重试]").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:track-row >> text:First 1")
+            .unwrap()
+    );
+    app.press("role:button[重试]").unwrap();
+    app.wait_for("id:track-row >> text:Second").unwrap();
+    assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
+    app.wait_for_gone("id:search-load-more-btn", GONE_TIMEOUT)
+        .unwrap();
+    app.press("id:search-page-clear").unwrap();
+    app.press("text:pages").unwrap();
+    app.wait_for("id:track-row >> text:First 2").unwrap();
 }
 
 #[test]

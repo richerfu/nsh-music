@@ -224,6 +224,8 @@ define_translations! {
     "search.recent" => ("最近搜索", "Recent Searches"),
     "search.clear_recent" => ("清除历史", "Clear History"),
     "search.suggestions" => ("搜索建议", "Suggestions"),
+    "search.failed" => ("搜索失败", "Search failed"),
+    "search.for_query" => ("搜索“{query}”", "Search for “{query}”"),
     "search.no_results" => ("未找到匹配结果", "No matching results"),
     "search.tab.tracks" => ("单曲", "Tracks"),
     "search.tab.albums" => ("专辑", "Albums"),

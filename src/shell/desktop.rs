@@ -140,7 +140,7 @@ pub fn desktop_shell(store: AppStore) -> View {
     let show_suggestions = computed(move || {
         !store.sidebar_collapsed.get()
             && store.search_suggest_open.get()
-            && (store.search_suggestions.with(|v| !v.is_empty())
+            && (store.sidebar_query.with(|v| !v.trim().is_empty())
                 || store.recent_searches.with(|v| !v.is_empty()))
     });
 
@@ -168,9 +168,13 @@ pub fn desktop_shell(store: AppStore) -> View {
         // Floating sidebar search suggestions popover mounted above navigation without shifting layout.
         .child(when(show_suggestions, move || {
             let popover_top = move || px(sidebar_top_clearance() + sidebar_header_h.get() - 2.0);
-            view()
+            overlay()
                 .absolute()
                 .inset_0()
+                .on_cancel(move || {
+                    store.dismiss_search_suggestions();
+                    search_ref.blur();
+                })
                 // Let clicks in the uncovered sidebar search header pass through
                 // to `desktop-search-input`, `desktop-search-clear`, and `nav-search`.
                 .pointer_events(PointerEvents::BoxNone)
@@ -184,11 +188,11 @@ pub fn desktop_shell(store: AppStore) -> View {
                         .top(popover_top)
                         .bottom_0()
                         .on_press_down(move |_: &PressEvent| {
-                            store.search_suggest_open.set(false);
+                            store.dismiss_search_suggestions();
                             search_ref.blur();
                         })
                         .on_press(move || {
-                            store.search_suggest_open.set(false);
+                            store.dismiss_search_suggestions();
                             search_ref.blur();
                         }),
                 )
@@ -201,11 +205,11 @@ pub fn desktop_shell(store: AppStore) -> View {
                         .top_0()
                         .bottom_0()
                         .on_press_down(move |_: &PressEvent| {
-                            store.search_suggest_open.set(false);
+                            store.dismiss_search_suggestions();
                             search_ref.blur();
                         })
                         .on_press(move || {
-                            store.search_suggest_open.set(false);
+                            store.dismiss_search_suggestions();
                             search_ref.blur();
                         }),
                 )
@@ -727,7 +731,7 @@ pub(super) fn register_desktop_shortcuts(store: AppStore) {
             } else if store.mobile_drawer_open.get_untracked() {
                 store.set_mobile_drawer_open(false);
             } else if store.search_suggest_open.get_untracked() {
-                store.search_suggest_open.set(false);
+                store.dismiss_search_suggestions();
                 search_ref.blur();
             } else if store.now_playing_open.get_untracked() {
                 store.close_now_playing();
@@ -1101,10 +1105,8 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
 }
 
 fn open_sidebar_search_popover(store: AppStore) {
-    if !store.search_suggestions.with_untracked(Vec::is_empty)
-        || !store.recent_searches.with_untracked(Vec::is_empty)
-    {
-        store.search_suggest_open.set(true);
+    if !store.search_suggest_open.get_untracked() {
+        store.request_suggestions();
     }
 }
 
@@ -1116,7 +1118,7 @@ fn sidebar_search_area(
     when(
         move || !collapsed.get(),
         move || {
-            let has_query = computed(move || store.search_query.with(|q| !q.is_empty()));
+            let has_query = computed(move || store.sidebar_query.with(|q| !q.is_empty()));
 
             view()
                 .w_full()
@@ -1152,9 +1154,15 @@ fn sidebar_search_area(
                     input()
                         .element_ref(&search_ref)
                         .test_id("desktop-search-input")
-                        .value(move || store.search_query.get())
+                        .value(move || store.sidebar_query.get())
+                        .on_composition_change(move |c: &Composition| {
+                            // Leave navigation and Enter to the IME candidate list.
+                            if c.composing {
+                                store.dismiss_search_suggestions();
+                            }
+                        })
                         .on_change(move |q: &str| {
-                            store.update_search_query(q.to_owned());
+                            store.edit_sidebar_search(q.to_owned());
                         })
                         .on_press_down(move |_: &PressEvent| {
                             open_sidebar_search_popover(store);
@@ -1166,9 +1174,7 @@ fn sidebar_search_area(
                             open_sidebar_search_popover(store);
                         })
                         .on_submit(move |q: &str| {
-                            store.search(q);
-                            store.navigate(Route::Search);
-                            search_ref.blur();
+                            submit_sidebar_search(store, search_ref, q);
                         })
                         .placeholder(move || store.t("nav.search").to_string())
                         .placeholder_color(|| color(theme::muted_fg()))
@@ -1190,6 +1196,11 @@ fn sidebar_search_area(
                         move || store.t("common.close"),
                         move || {
                             store.clear_search();
+                            if store.route.get_untracked() == Route::Search
+                                && !store.now_playing_open.get_untracked()
+                            {
+                                store.navigate(Route::Home);
+                            }
                             search_ref.blur();
                         },
                     )
@@ -1208,7 +1219,88 @@ fn sidebar_search_area(
     })
 }
 
+fn submit_sidebar_search(store: AppStore, search_ref: ElementRef, term: &str) {
+    if !term.trim().is_empty() {
+        store.search(term);
+        store.navigate(Route::Search);
+        search_ref.blur();
+    }
+}
+
 fn sidebar_suggestions_popover(store: AppStore, search_ref: ElementRef) -> View {
+    let history = computed(move || store.sidebar_query.with(|q| q.trim().is_empty()));
+    // Mouse and keyboard choose the same value. Use the term as the stable
+    // row key even if a completed search moves it to the front of history.
+    let choices = computed(move || {
+        if history.get() {
+            store.recent_searches.get()
+        } else {
+            let term = store.sidebar_query.get().trim().to_owned();
+            let mut items = store.search_suggestions.get();
+            items.retain(|s| s != &term);
+            items.insert(0, term);
+            items
+        }
+    });
+    let selected = signal(None::<usize>);
+    let list = element_ref();
+    effect(move || {
+        let _ = store.sidebar_query.get();
+        selected.set(None);
+        list.scroll_to_offset(px(0.0), false);
+    });
+    for (key, down) in [("down", true), ("up", false)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| {
+                let n = choices.with_untracked(Vec::len);
+                if n == 0 {
+                    return;
+                }
+                let next = match (selected.get_untracked(), down) {
+                    (None, true) => 0,
+                    (None, false) => n - 1,
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                };
+                selected.set(Some(next));
+                // Rows are 28pt high with 2pt gaps. Center long histories on the selection.
+                list.scroll_to_offset(px(next.saturating_sub(4) as f32 * 30.0), false);
+            },
+        );
+    }
+    effect(move || {
+        if let Some(i) = selected.get() {
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: When::Always,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| {
+                    if let Some(term) = choices.with_untracked(|rows| rows.get(i).cloned()) {
+                        submit_sidebar_search(store, search_ref, &term);
+                    }
+                },
+            );
+        }
+    });
+    on_key_with(
+        "tab",
+        KeyOptions {
+            when: When::Always,
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_| store.dismiss_search_suggestions(),
+    );
+
     Elevated::elevation(
         view()
             .test_id("desktop-search-suggestions")
@@ -1222,147 +1314,111 @@ fn sidebar_suggestions_popover(store: AppStore, search_ref: ElementRef) -> View 
         Elevation::Popover,
     )
     .child(
-        scroll().w_full().max_h(px(338.0)).child(
+        scroll().element_ref(&list).w_full().max_h(px(338.0)).child(
             view()
                 .w_full()
                 .p_1p5()
-                .gap_1()
-                .child(when(
-                    move || store.search_suggestions.with(|v| !v.is_empty()),
-                    move || {
-                        view()
-                            .w_full()
-                            .gap_0p5()
-                            .child(
-                                view()
-                                    .w_full()
-                                    .px_2()
+                .gap_0p5()
+                .child(
+                    view()
+                        .w_full()
+                        .px_2()
+                        .py_0p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(move || {
+                                store.t(if history.get() {
+                                    "search.recent"
+                                } else {
+                                    "search.suggestions"
+                                })
+                            })
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted_fg),
+                        )
+                        .child(
+                            when(history, move || {
+                                button()
+                                    .on_press(move || {
+                                        store.clear_recent_searches();
+                                        store.dismiss_search_suggestions();
+                                    })
+                                    .px_1p5()
                                     .py_0p5()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
+                                    .rounded(px(radius::SM))
+                                    .hover(|s| s.bg(theme::hover))
                                     .child(
-                                        text(move || store.t("search.suggestions"))
+                                        text(move || store.t("search.clear_recent"))
                                             .text_size(px(font_size::CAPTION))
-                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::muted_fg),
                                     )
-                                    .child(icon_button_sized(
-                                        Icon::Close,
-                                        20.0,
-                                        11.0,
-                                        theme::muted_fg,
-                                        move || store.t("common.close"),
-                                        move || {
-                                            store.search_suggest_open.set(false);
-                                            search_ref.blur();
-                                        },
-                                    )),
-                            )
-                            .child(each(
-                                store.search_suggestions,
-                                |s| s.clone(),
-                                move |item, _| {
-                                    let term = item.get_untracked();
-                                    button()
-                                        .on_press(move || {
-                                            store.search(&term);
-                                            store.navigate(Route::Search);
-                                            search_ref.blur();
-                                        })
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .rounded(px(radius::SM))
-                                        .hover(|s| s.bg(theme::accent))
-                                        .active(|s| s.bg(theme::press))
-                                        .child(icon(Icon::Search, 12.0, colors::MUTED_FOREGROUND))
-                                        .child(
-                                            text(move || SharedString::from(item.get()))
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .number_of_lines(1)
-                                                .text_size(px(font_size::CAPTION))
-                                                .text_color(theme::popover_fg),
-                                        )
-                                },
-                            ))
-                    },
-                ))
-                .child(when(
-                    move || {
-                        store.search_suggestions.with(Vec::is_empty)
-                            && store.recent_searches.with(|v| !v.is_empty())
-                    },
-                    move || {
-                        view()
+                            })
+                            .otherwise(move || {
+                                icon_button_sized(
+                                    Icon::Close,
+                                    20.0,
+                                    11.0,
+                                    theme::muted_fg,
+                                    move || store.t("common.close"),
+                                    move || {
+                                        store.dismiss_search_suggestions();
+                                        search_ref.blur();
+                                    },
+                                )
+                            }),
+                        ),
+                )
+                .child(each(
+                    choices,
+                    |s| s.clone(),
+                    move |item, index| {
+                        let typed = move || !history.get() && index.get() == 0;
+                        let active = move || selected.get() == Some(index.get());
+                        button()
+                            .selected(active)
+                            .on_press(move || {
+                                submit_sidebar_search(store, search_ref, &item.get_untracked())
+                            })
                             .w_full()
-                            .gap_0p5()
-                            .child(
-                                view()
-                                    .w_full()
-                                    .px_2()
-                                    .py_0p5()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        text(move || store.t("search.recent"))
-                                            .text_size(px(font_size::CAPTION))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::muted_fg),
-                                    )
-                                    .child(
-                                        button()
-                                            .on_press(move || {
-                                                store.clear_recent_searches();
-                                                store.search_suggest_open.set(false);
-                                            })
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(radius::SM))
-                                            .hover(|s| s.bg(theme::hover))
-                                            .child(
-                                                text(move || store.t("search.clear_recent"))
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme::muted_fg),
-                                            ),
-                                    ),
-                            )
-                            .child(each(
-                                store.recent_searches,
-                                |s| s.clone(),
-                                move |item, _| {
-                                    let term = item.get_untracked();
-                                    button()
-                                        .on_press(move || {
-                                            store.search(&term);
-                                            store.navigate(Route::Search);
-                                            search_ref.blur();
-                                        })
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .rounded(px(radius::SM))
-                                        .hover(|s| s.bg(theme::accent))
-                                        .active(|s| s.bg(theme::press))
-                                        .child(icon(Icon::Disc, 12.0, colors::MUTED_FOREGROUND))
-                                        .child(
-                                            text(move || SharedString::from(item.get()))
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .number_of_lines(1)
-                                                .text_size(px(font_size::CAPTION))
-                                                .text_color(theme::popover_fg),
-                                        )
+                            .h(px(28.0))
+                            .px_2()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(radius::SM))
+                            .hover(|s| s.bg(theme::accent))
+                            .style_when(active, |s| s.bg(theme::selected))
+                            .active(|s| s.bg(theme::press))
+                            .child(icon_reactive(
+                                move || {
+                                    if history.get() {
+                                        Icon::Disc
+                                    } else {
+                                        Icon::Search
+                                    }
                                 },
+                                12.0,
+                                colors::MUTED_FOREGROUND,
                             ))
+                            .child(
+                                text(move || {
+                                    let term = item.get();
+                                    if typed() {
+                                        store.t_fmt("search.for_query", &[("query", &term)])
+                                    } else {
+                                        SharedString::from(term)
+                                    }
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .style_when(typed, |s| s.font_weight(FontWeight::MEDIUM))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(theme::popover_fg),
+                            )
                     },
                 )),
         ),

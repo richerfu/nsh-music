@@ -35,7 +35,7 @@ pub fn device_shell(store: AppStore) -> View {
             store.set_mobile_drawer_open(false);
         }
         if store.search_suggest_open.get_untracked() {
-            store.search_suggest_open.set(false);
+            store.dismiss_search_suggestions();
         }
     });
 
