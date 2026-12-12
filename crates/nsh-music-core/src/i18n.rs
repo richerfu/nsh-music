@@ -342,6 +342,9 @@ define_translations! {
 
     // Plugin manager
     "plugins.title" => ("插件", "Plugins"),
+    "plugins.community" => ("社区插件", "Community Plugins"),
+    "plugins.community_search" => ("搜索 GitHub 上的社区插件", "Search community plugins on GitHub"),
+    "plugins.installed" => ("已安装", "Installed"),
     "plugins.install" => ("安装插件", "Install Plugin"),
     "plugins.from_github" => ("从 GitHub 安装", "Install from GitHub"),
     "plugins.from_folder" => ("导入本地文件夹", "Import Folder"),
@@ -480,6 +483,7 @@ define_translations! {
     "dialog.rename_playlist.title" => ("重命名歌单", "Rename Playlist"),
     "dialog.delete_playlist.title" => ("删除歌单", "Delete Playlist"),
     "dialog.delete_playlist.confirm" => ("确定要删除歌单「{name}」吗？此操作无法撤销。", "Delete playlist \"{name}\"? This cannot be undone."),
+    "dialog.qr_sign_in.expired" => ("二维码已过期，请重试", "QR code expired. Please try again."),
     "dialog.qr_sign_in.title" => ("扫码登录", "Scan QR Code to Sign In"),
     "dialog.qr_sign_in.hint" => ("使用对应客户端扫描二维码", "Scan this QR code to sign in"),
     "dialog.web_sign_in.title" => ("网页登录", "Web Sign In"),

@@ -1580,7 +1580,14 @@ impl MusicSource for PluginSource {
         if val.is_null() {
             return Ok(None);
         }
-        Ok(Some(parse_json_result(val)?))
+        // Volume is optional in a playback report. Missing volume is
+        // distinct from a device explicitly reporting that it is silent.
+        let has_volume = val.get("volume").is_some_and(|v| !v.is_null());
+        let mut state: RemoteState = parse_json_result(val)?;
+        if !has_volume {
+            state.volume = -1;
+        }
+        Ok(Some(state))
     }
 
     fn remote_devices(&self) -> Result<Vec<RemoteDevice>, SourceError> {

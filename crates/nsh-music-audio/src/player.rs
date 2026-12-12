@@ -1,3 +1,6 @@
+mod external;
+pub use external::SourceResolver;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -58,6 +61,7 @@ impl PlaybackStatus {
 pub struct PlaybackSnapshot {
     pub epoch: u64,
     pub status: PlaybackStatus,
+    pub source_error: Option<SourceError>,
     pub current_track: Option<Track>,
     pub queue: Vec<Track>,
     pub current_index: Option<usize>,
@@ -82,6 +86,7 @@ impl Default for PlaybackSnapshot {
         Self {
             epoch: 0,
             status: PlaybackStatus::Stopped,
+            source_error: None,
             current_track: None,
             queue: Vec::new(),
             current_index: None,
@@ -187,6 +192,8 @@ enum EngineCommand {
     ClearQueue {
         epoch: u64,
     },
+    SetExternalResolver(SourceResolver, Sender<EngineCommand>),
+    ExternalReply(external::Reply),
     SetStreamResolver(Option<StreamResolver>),
     SetRadioRefill(Option<RadioRefillCallback>),
     AbortPrefetch,
@@ -695,6 +702,12 @@ impl AudioEngine {
             .send(EngineCommand::SetRadioRefill(callback));
     }
 
+    /// Look up a source only if its manifest declares remote playback.
+    pub fn set_external_resolver(&self, resolver: SourceResolver) {
+        let tx = &self.inner.cmd_tx;
+        let _ = tx.send(EngineCommand::SetExternalResolver(resolver, tx.clone()));
+    }
+
     /// Replaces the queue with a single track and begins playing immediately.
     pub fn play_track(&self, track: Track) {
         let epoch = self.bump_epoch();
@@ -903,6 +916,7 @@ struct EngineActor {
     ring: Arc<Mutex<FixedPcmRing>>,
     atomics: Arc<AudioAtomics>,
     decoder: Option<Box<dyn AudioDecoder>>,
+    external: external::External,
     stream_resolver: Option<StreamResolver>,
     radio_refill: Option<RadioRefillCallback>,
     shuffle_order: Vec<usize>,
@@ -951,6 +965,7 @@ impl EngineActor {
             ring,
             atomics,
             decoder: None,
+            external: external::External::default(),
             stream_resolver: None,
             radio_refill: None,
             shuffle_order: Vec::new(),
@@ -1108,6 +1123,12 @@ impl EngineActor {
                     self.load_current_track(None);
                 }
             }
+            EngineCommand::Play if self.external.active() => self.external_pause(false),
+            EngineCommand::Pause if self.external.active() => self.external_pause(true),
+            EngineCommand::TogglePlay if self.external.active() => self.external_pause(
+                self.snapshot.status.is_playing()
+                    || self.snapshot.status.is_loading() && !self.pending_pause_after_load,
+            ),
             EngineCommand::Play => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
@@ -1170,17 +1191,20 @@ impl EngineActor {
             EngineCommand::SetVolume(vol) => {
                 self.snapshot.volume = vol.clamp(0.0, 1.0);
                 self.atomics.set_volume(self.effective_volume());
+                self.external_volume();
                 self.publish_snapshot();
             }
             EngineCommand::SetMuted(muted) => {
                 self.snapshot.muted = muted;
                 self.atomics.set_muted(muted);
+                self.external_volume();
                 self.publish_snapshot();
             }
             EngineCommand::ToggleMute => {
                 let next = !self.snapshot.muted;
                 self.snapshot.muted = next;
                 self.atomics.set_muted(next);
+                self.external_volume();
                 self.publish_snapshot();
             }
             EngineCommand::SetShuffle(enabled) => {
@@ -1351,6 +1375,11 @@ impl EngineActor {
                 self.shuffle_cursor = 0;
                 self.publish_snapshot();
             }
+            EngineCommand::ExternalReply(reply) => self.external_reply(reply),
+            EngineCommand::SetExternalResolver(resolver, events) => {
+                self.external.resolver = Some(resolver);
+                self.external.events = Some(events);
+            }
             EngineCommand::SetStreamResolver(resolver) => {
                 self.stream_resolver = resolver;
             }
@@ -1373,6 +1402,9 @@ impl EngineActor {
     }
 
     fn handle_output_event(&mut self, ev: AudioOutputEvent) {
+        if self.external.active() {
+            return;
+        }
         match ev {
             AudioOutputEvent::DeviceDisconnected | AudioOutputEvent::SystemStop => {
                 self.paused_by_interrupt = false;
@@ -1555,6 +1587,15 @@ impl EngineActor {
             return;
         };
 
+        let external = self.external.resolve(&track);
+        let leave = self
+            .snapshot
+            .current_track
+            .as_ref()
+            .is_some_and(|old| old.source != track.source);
+        self.external
+            .detach((leave || external.is_none()) && !self.snapshot.status.is_paused());
+
         // Capture outgoing PCM tail for smooth equal-power crossfade when enabled.
         self.crossfade_tail.clear();
         self.crossfade_pos = 0;
@@ -1571,6 +1612,7 @@ impl EngineActor {
         }
 
         self.snapshot.current_track = Some(track.clone());
+        self.snapshot.source_error = None;
         self.snapshot.status = PlaybackStatus::Loading;
         self.snapshot.position_ms = 0;
         self.snapshot.duration_ms = track.duration.max(0) as u64;
@@ -1585,6 +1627,10 @@ impl EngineActor {
         }
         self.publish_snapshot();
 
+        if let Some(source) = external {
+            self.start_external(source, idx);
+            return;
+        }
         let duration_hint = if track.duration > 0 {
             Some(track.duration as u64)
         } else {
@@ -1739,7 +1785,8 @@ impl EngineActor {
                         track.id
                     );
                     self.decoder = None;
-                    self.snapshot.status = PlaybackStatus::Error(err);
+                    self.snapshot.status = PlaybackStatus::Error(err.to_string());
+                    self.snapshot.source_error = Some(err);
                     self.atomics.playing.store(false, Ordering::Release);
                     self.clear_ring_and_timeline(0);
                     self.publish_snapshot();
@@ -1910,7 +1957,7 @@ impl EngineActor {
         self.maybe_refill_radio();
     }
 
-    fn resolve_track_stream(&self, track: &Track) -> Result<StreamInfo, String> {
+    fn resolve_track_stream(&self, track: &Track) -> Result<StreamInfo, SourceError> {
         resolve_track_stream_with_resolver(
             self.stream_resolver.as_ref(),
             track,
@@ -1967,6 +2014,7 @@ impl EngineActor {
     }
 
     fn stop_internal(&mut self) {
+        self.external.detach(!self.snapshot.status.is_paused());
         self.abort_active_prefetch();
         self.decoder = None;
         self.crossfade_tail.clear();
@@ -1979,6 +2027,7 @@ impl EngineActor {
         if self.output_started {
             let _ = self.output.pause();
         }
+        self.snapshot.source_error = None;
         self.snapshot.status = PlaybackStatus::Stopped;
         self.snapshot.position_ms = 0;
         self.snapshot.is_lossless = false;
@@ -1995,6 +2044,10 @@ impl EngineActor {
             target_ms
         };
 
+        if self.external.active() {
+            self.external_seek(clamped);
+            return;
+        }
         let Some(ref mut decoder) = self.decoder else {
             self.snapshot.position_ms = clamped;
             self.atomics.reset_timeline(clamped);
@@ -2027,6 +2080,10 @@ impl EngineActor {
     }
 
     fn tick_audio(&mut self) {
+        if self.external.active() {
+            self.tick_external();
+            return;
+        }
         if self.snapshot.status.is_playing()
             && self.last_output_poll.elapsed() >= Duration::from_millis(200)
         {
@@ -2269,7 +2326,7 @@ impl EngineActor {
 
     fn advance_prev(&mut self) {
         // Restart current track if past 3 seconds.
-        if self.snapshot.position_ms > 3_000 && self.decoder.is_some() {
+        if self.snapshot.position_ms > 3_000 && (self.decoder.is_some() || self.external.active()) {
             self.seek_internal(0);
             return;
         }
@@ -2359,6 +2416,9 @@ impl EngineActor {
     }
 
     fn refresh_prefetch_if_active(&mut self) {
+        if self.external.active() {
+            return;
+        }
         if self.snapshot.current_track.is_some()
             && matches!(
                 self.snapshot.status,
@@ -2440,7 +2500,7 @@ impl EngineActor {
             let Some(track) = self.snapshot.queue.get(idx) else {
                 continue;
             };
-            if is_local_track_for_prefetch(track) {
+            if is_local_track_for_prefetch(track) || self.external.resolve(track).is_some() {
                 continue;
             }
             if self
@@ -3093,7 +3153,7 @@ fn resolve_track_stream_with_resolver(
     stream_resolver: Option<&StreamResolver>,
     track: &Track,
     quality: Quality,
-) -> Result<StreamInfo, String> {
+) -> Result<StreamInfo, SourceError> {
     if let Some(resolver) = stream_resolver {
         match resolver(track, quality) {
             Ok(info) if !info.url.is_empty() => return Ok(info),
@@ -3115,7 +3175,7 @@ fn resolve_track_stream_with_resolver(
                         ..StreamInfo::default()
                     });
                 }
-                return Err(err.to_string());
+                return Err(err);
             }
         }
     }
@@ -3132,10 +3192,10 @@ fn resolve_track_stream_with_resolver(
             ..StreamInfo::default()
         });
     }
-    Err(format!(
+    Err(SourceError::Message(format!(
         "track '{}' has no playable URL and no stream resolver returned a stream",
         track.name
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -3161,7 +3221,7 @@ mod tests {
 
         let err = resolve_track_stream_with_resolver(Some(&resolver), &track, Quality::High)
             .expect_err("non-Unsupported resolver error must NOT fall back to webpage track.url");
-        assert_eq!(err, "upstream failed");
+        assert_eq!(err.to_string(), "upstream failed");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+pub mod community;
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};

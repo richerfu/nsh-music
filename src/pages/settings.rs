@@ -35,7 +35,7 @@ use nsh_music_plugin::{
 };
 use qrcode::{Color as QrColor, QrCode};
 
-use crate::pages::{PagesOwner, page_scroll, page_scroll_refreshable, refresh_pill_button};
+use crate::pages::{page_scroll, page_scroll_refreshable, refresh_pill_button};
 use crate::state::{
     ActiveModal, AppStore, NowPlayingMode, NowPlayingStageStyle, PluginUpdateCheckState, Route,
     SettingsSection, web_cookies,
@@ -188,7 +188,6 @@ pub fn settings_detail_page(store: AppStore, form: DeviceForm, section: Settings
 /// Renders the Level-3 deeper single-plugin detail page (`Route::PluginDetail { id }`)
 /// showing standard overview, custom `plugin.settings` form, network proxy, and management actions.
 pub fn plugin_detail_page(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
-    let tasks = PagesOwner::capture();
     let mobile_ui = is_mobile_ui(store, form);
     let pid_check = plugin_id.clone();
 
@@ -212,9 +211,7 @@ pub fn plugin_detail_page(store: AppStore, form: DeviceForm, plugin_id: String) 
         view()
             .test_id("plugin-detail-page")
             .w_full()
-            .child(plugin_detail_view(
-                store, form, tasks, plugin_id, mobile_ui, None,
-            )),
+            .child(plugin_detail_view(store, form, plugin_id, mobile_ui, None)),
     )
 }
 
@@ -2021,7 +2018,6 @@ fn plugins_pane_content(
     selected_plugin: Option<Signal<Option<String>>>,
     clear_search_on_open: Option<Signal<String>>,
 ) -> View {
-    let tasks = PagesOwner::capture();
     let mobile_ui = is_mobile_ui(store, form);
     let query_owned = query.to_owned();
     let is_phone = form.is_phone();
@@ -2050,12 +2046,11 @@ fn plugins_pane_content(
             let open_inner = Rc::clone(&open_detail_list);
             untracked(move || match active_pid {
                 Some(pid) => {
-                    plugin_detail_view(store, form, tasks, pid, mobile_ui, Some(sel)).into_element()
+                    plugin_detail_view(store, form, pid, mobile_ui, Some(sel)).into_element()
                 }
                 None => plugins_list_body(
                     store,
                     form,
-                    tasks,
                     &q_inner,
                     show_mobile_header,
                     mobile_ui,
@@ -2070,7 +2065,6 @@ fn plugins_pane_content(
     plugins_list_body(
         store,
         form,
-        tasks,
         &query_owned,
         show_mobile_header,
         mobile_ui,
@@ -2083,7 +2077,6 @@ fn plugins_pane_content(
 fn plugins_list_body(
     store: AppStore,
     form: DeviceForm,
-    tasks: PagesOwner,
     query: &str,
     show_mobile_header: bool,
     mobile_ui: bool,
@@ -2268,7 +2261,6 @@ fn plugins_list_body(
                 list = list.child(plugin_card(
                     store,
                     form,
-                    tasks,
                     plugin,
                     source_entry,
                     Rc::clone(&open_detail),
@@ -2697,57 +2689,70 @@ fn plugin_active_source_badge(
     })
 }
 
-fn plugin_sign_in_button(
+pub(super) fn source_help_modal(
     store: AppStore,
-    form: DeviceForm,
-    tasks: PagesOwner,
-    plugin_id: String,
-    supports_qr: bool,
+    source_id: String,
+    sign_in: bool,
+    reason: String,
 ) -> View {
+    let form = theme::detect_device_form();
+    let min_h = px(form.min_touch_target());
+    let info = store.source_by_id(&source_id).info();
+    let action = if sign_in {
+        plugin_sign_in_button(store, form, source_id)
+    } else {
+        view().child(
+            primary_button(
+                move || store.t("plugins.configure"),
+                move || {
+                    if info.settings.is_empty() {
+                        store.close_modal();
+                        store.navigate(Route::Plugins);
+                    } else {
+                        store.open_modal(ActiveModal::PluginConfig {
+                            plugin_id: source_id.clone(),
+                        });
+                    }
+                },
+            )
+            .test_id("source-open-config")
+            .min_h(min_h),
+        )
+    };
+    view()
+        .w_full()
+        .gap_3()
+        .child(text(info.name).font_weight(FontWeight::SEMIBOLD))
+        .child(text(reason).text_color(theme::muted_fg))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(
+                    ghost_button(
+                        move || store.t("common.cancel"),
+                        move || store.close_modal(),
+                    )
+                    .test_id("source-help-cancel")
+                    .min_h(min_h),
+                )
+                .child(action),
+        )
+}
+
+fn plugin_sign_in_button(store: AppStore, form: DeviceForm, plugin_id: String) -> View {
     let is_phone = form.is_phone();
     let min_h = px(form.min_touch_target());
-    let signing_in = signal(false);
-    let pid_check = plugin_id.clone();
-    let pid_signin = plugin_id;
-    let is_signing_in = computed(move || {
-        signing_in.get()
-            || store
-                .signing_in_source
-                .with(|s| s.as_deref() == Some(pid_check.as_str()))
-    });
-
+    let is_signing_in = computed(move || store.signing_in_source.with(Option::is_some));
     view().child(
         button()
             .group()
+            .test_id("plugin-sign-in")
             .on_press(move || {
                 motion::haptic_light();
-                if supports_qr {
-                    signing_in.set(true);
-                    let mgr = store.plugin_manager();
-                    let source_id = pid_signin.clone();
-                    tasks.spawn(async move {
-                        let sid_bg = source_id.clone();
-                        let qr_res =
-                            blocking(move || mgr.get(&sid_bg).map(|p| p.get_qr_sign_in())).await;
-                        signing_in.set(false);
-                        match qr_res {
-                            Ok(Some(Ok(session))) => {
-                                store.open_modal(ActiveModal::QrSignIn {
-                                    source_id,
-                                    prompt: SignInPrompt {
-                                        qr: session.qr_url,
-                                        text: session.message,
-                                    },
-                                });
-                            }
-                            _ => {
-                                store.sign_in_source(&source_id);
-                            }
-                        }
-                    });
-                } else {
-                    store.sign_in_source(&pid_signin);
-                }
+                store.sign_in_source(&plugin_id);
             })
             .disabled(move || is_signing_in.get())
             .min_h(min_h)
@@ -3023,7 +3028,6 @@ fn plugin_check_status_line(store: AppStore, plugin_id: String) -> impl IntoElem
 fn plugin_card(
     store: AppStore,
     form: DeviceForm,
-    tasks: PagesOwner,
     plugin: PluginSummary,
     source_entry: Option<crate::state::SourceEntry>,
     on_open_detail: Rc<dyn Fn(String)>,
@@ -3045,14 +3049,9 @@ fn plugin_card(
         .map(|a| store.t_fmt("plugins.signed_in_as", &[("name", &a.name)]));
     let is_signed_in = signed_in_label.is_some();
 
-    let supports_sign_in = source_entry.as_ref().is_some_and(|e| {
-        e.capabilities.contains("signIn")
-            || e.capabilities.contains("qrSignIn")
-            || e.capabilities.contains("account")
-    });
-    let supports_qr = source_entry
+    let supports_sign_in = source_entry
         .as_ref()
-        .is_some_and(|e| e.capabilities.contains("qrSignIn"));
+        .is_some_and(|e| e.capabilities.contains("signIn") || e.capabilities.contains("qrSignIn"));
 
     let origin_text: Option<String> = match &plugin.source {
         InstallSource::GitHubRepo { owner, repo, .. } => Some(format!("{owner}/{repo}")),
@@ -3331,13 +3330,7 @@ fn plugin_card(
     }
 
     if !is_signed_in && supports_sign_in && plugin.loaded {
-        left_actions = left_actions.child(plugin_sign_in_button(
-            store,
-            form,
-            tasks,
-            pid.clone(),
-            supports_qr,
-        ));
+        left_actions = left_actions.child(plugin_sign_in_button(store, form, pid.clone()));
     }
 
     if plugin.github_origin_repo().is_some() {
@@ -3418,7 +3411,6 @@ fn plugin_card(
 fn plugin_detail_view(
     store: AppStore,
     form: DeviceForm,
-    tasks: PagesOwner,
     plugin_id: String,
     mobile_ui: bool,
     back_signal: Option<Signal<Option<String>>>,
@@ -3513,13 +3505,8 @@ fn plugin_detail_view(
             let is_signed_in = signed_in_label.is_some();
 
             let supports_sign_in = source_entry.as_ref().is_some_and(|e| {
-                e.capabilities.contains("signIn")
-                    || e.capabilities.contains("qrSignIn")
-                    || e.capabilities.contains("account")
+                e.capabilities.contains("signIn") || e.capabilities.contains("qrSignIn")
             });
-            let supports_qr = source_entry
-                .as_ref()
-                .is_some_and(|e| e.capabilities.contains("qrSignIn"));
 
             let github_repo: Option<(String, String)> = match &plugin.source {
                 InstallSource::GitHubRepo { owner, repo, .. } => Some((
@@ -3876,13 +3863,8 @@ fn plugin_detail_view(
                 );
             } else if supports_sign_in && plugin.loaded {
                 has_primary_actions = true;
-                primary_actions = primary_actions.child(plugin_sign_in_button(
-                    store,
-                    form,
-                    tasks,
-                    plugin.id.clone(),
-                    supports_qr,
-                ));
+                primary_actions =
+                    primary_actions.child(plugin_sign_in_button(store, form, plugin.id.clone()));
             }
 
             if has_primary_actions {
@@ -5201,6 +5183,14 @@ pub fn install_plugin_modal(store: AppStore) -> View {
                 .items_center()
                 .flex_wrap()
                 .gap_2()
+                .child(
+                    ghost_button(
+                        move || store.t("plugins.community"),
+                        move || store.open_community(),
+                    )
+                    .test_id("install-plugin-community")
+                    .when(is_phone, |b| b.min_h(px(44.0))),
+                )
                 .child(
                     ghost_button(
                         move || store.t("plugins.from_folder"),
