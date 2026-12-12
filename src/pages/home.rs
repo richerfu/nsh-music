@@ -214,7 +214,7 @@ fn top_header(store: AppStore, form: DeviceForm) -> View {
             if !h.title.is_empty() {
                 SharedString::from(h.title.clone())
             } else {
-                store.t("nav.home")
+                store.nav_label("nav.home")
             }
         })
     });

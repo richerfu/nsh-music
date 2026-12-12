@@ -10,6 +10,7 @@ pub use device::device_shell;
 use crate::{
     state::{ActiveModal, AppStore, Route},
     ui::{
+        Icon,
         controls::source_pill,
         theme::{DeviceForm, layout},
     },
@@ -71,32 +72,29 @@ fn source_switcher(store: AppStore) -> ButtonElement {
     })
 }
 
-fn active_custom_nav(store: AppStore) -> Vec<NavItem> {
+fn nav_icon(store: AppStore, label: &str, fallback: Icon) -> Icon {
+    store
+        .nav_item(label)
+        .map_or(fallback, |item| Icon::from_nav(&item.icon, fallback))
+}
+
+pub(crate) fn active_custom_nav(store: AppStore) -> Vec<NavItem> {
+    let mut seen = std::collections::HashSet::new();
     store
         .active_source_entry()
-        .map(|e| {
-            e.info
+        .filter(|entry| entry.capabilities.contains("browse"))
+        .map(|entry| {
+            entry
+                .info
                 .navigation
                 .into_iter()
                 .filter(|item| {
-                    !item.page.is_empty()
-                        && !item.title.is_empty()
-                        && !matches!(
-                            item.builtin.as_str(),
-                            "home"
-                                | "browse"
-                                | "radio"
-                                | "stations"
-                                | "podcasts"
-                                | "shows"
-                                | "liked"
-                                | "recent"
-                                | "local"
-                                | "library"
-                                | "search"
-                        )
+                    item.builtin.is_empty()
+                        && !item.page.trim().is_empty()
+                        && !item.title.trim().is_empty()
+                        && seen.insert(item.page.clone())
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
         .unwrap_or_default()
 }

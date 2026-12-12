@@ -53,6 +53,9 @@ use crate::ui::{
     theme,
 };
 
+mod likes;
+use likes::LikeRequests;
+
 const LYRICS_MEM_CACHE_MAX: usize = 128;
 const COMMENTS_MEM_CACHE_MAX: usize = 64;
 const DETAIL_MEM_CACHE_MAX: usize = 32;
@@ -273,7 +276,14 @@ pub enum Route {
         title: String,
     },
     Search,
+    /// A committed search in the navigation stack. The mounted page stays
+    /// Search so editing text does not recreate the native input.
+    SearchVisit {
+        query: String,
+        kind: SearchKind,
+    },
     Library,
+    SavedAlbums,
     Liked,
     Playlists,
     PlaylistDetail {
@@ -306,8 +316,9 @@ impl Route {
         match self {
             Self::Home => "home".to_owned(),
             Self::Browse { page, .. } => format!("browse:{page}"),
-            Self::Search => "search".to_owned(),
+            Self::Search | Self::SearchVisit { .. } => "search".to_owned(),
             Self::Library => "library".to_owned(),
+            Self::SavedAlbums => "saved-albums".to_owned(),
             Self::Liked => "liked".to_owned(),
             Self::Playlists => "playlists".to_owned(),
             Self::PlaylistDetail { id } => format!("playlist:{id}"),
@@ -330,8 +341,9 @@ impl Route {
         match self {
             Self::Home => "nav.home",
             Self::Browse { .. } => "nav.browse",
-            Self::Search => "nav.search",
+            Self::Search | Self::SearchVisit { .. } => "nav.search",
             Self::Library => "nav.library",
+            Self::SavedAlbums => "nav.saved_albums",
             Self::Liked => "nav.liked",
             Self::Playlists => "nav.playlists",
             Self::PlaylistDetail { .. } => "nav.playlists",
@@ -637,6 +649,8 @@ pub struct AppStore {
     pub active_artist: Signal<Option<ArtistPage>>,
     pub liked_tracks: Signal<Vec<Track>>,
     pub liked_ids: Signal<HashSet<String>>,
+    like_requests: Stored<LikeRequests>,
+    like_revision: Signal<u64>,
     pub liked_more: Signal<bool>,
     pub liked_loading_more: Signal<bool>,
     pub recent_tracks: Signal<Vec<Track>>,
@@ -698,6 +712,7 @@ pub struct AppStore {
     playback_gen: Stored<u64>,
     search_suggest_gen: Stored<u64>,
     search_gen: Stored<u64>,
+    search_pages: Stored<BoundedCache<(String, SearchKind), SearchResult>>,
     browse_cache: Stored<HashMap<(String, String), Browse>>,
     browse_req_gen: Stored<u64>,
     lyrics_cache: Stored<BoundedCache<(String, String), CachedLyricsValue>>,
@@ -1108,6 +1123,8 @@ impl AppStore {
             active_artist: signal(None),
             liked_tracks: signal(Vec::new()),
             liked_ids: signal(HashSet::new()),
+            like_requests: stored(LikeRequests::default()),
+            like_revision: signal(0),
             liked_more: signal(false),
             liked_loading_more: signal(false),
             recent_tracks: signal(Vec::new()),
@@ -1167,6 +1184,7 @@ impl AppStore {
             playback_gen: stored(0),
             search_suggest_gen: stored(0),
             search_gen: stored(0),
+            search_pages: stored(BoundedCache::new(12)),
             browse_cache: stored(HashMap::new()),
             browse_req_gen: stored(0),
             lyrics_cache: stored(BoundedCache::new(LYRICS_MEM_CACHE_MAX)),
@@ -1328,6 +1346,41 @@ impl AppStore {
             .with(|list| list.iter().find(|s| s.info.id == id).cloned())
     }
 
+    /// Source-defined navigation metadata applies to every shell and page title.
+    pub fn nav_item(&self, label: &str) -> Option<nsh_music_core::model::NavItem> {
+        let builtin = match label {
+            "nav.home" => "home",
+            "nav.liked" => "liked",
+            "nav.saved_albums" => "savedAlbums",
+            "nav.stations" | "nav.radio" => "stations",
+            "nav.podcasts" => "shows",
+            _ => return None,
+        };
+        let id = self.active_source_id.get();
+        self.sources.with(|list| {
+            list.iter()
+                .find(|source| source.info.id == id)?
+                .info
+                .navigation
+                .iter()
+                .find(|item| item.builtin == builtin)
+                .cloned()
+        })
+    }
+
+    pub fn nav_label(&self, label: &str) -> SharedString {
+        self.nav_item(label)
+            .filter(|item| !item.title.trim().is_empty())
+            .map(|item| SharedString::from(item.title))
+            .unwrap_or_else(|| self.t(label))
+    }
+
+    pub fn has_playlists(&self) -> bool {
+        self.active_can("playlists")
+            || self.active_can("createPlaylist")
+            || self.active_can("savePlaylist")
+    }
+
     /// Reactively checks whether the active source supports `cap` (e.g. `"stations"`, `"comments"`).
     pub fn active_can(&self, cap: &str) -> bool {
         let id = self.active_source_id.get();
@@ -1361,6 +1414,9 @@ impl AppStore {
 
     /// Navigates to `next`, clearing forward history and loading page data.
     pub fn navigate(&self, next: Route) {
+        if next == Route::Search && !untracked(|| self.active_can("search")) {
+            return;
+        }
         let next = match next {
             Route::Plugins => {
                 self.settings_section.set(SettingsSection::Plugins);
@@ -1404,9 +1460,19 @@ impl AppStore {
                 if self.mobile_drawer_open.get_untracked() {
                     self.mobile_drawer_open.set(false);
                 }
+                let entry = if next == Route::Search
+                    && self.search_query.with_untracked(|q| !q.trim().is_empty())
+                {
+                    Route::SearchVisit {
+                        query: self.search_query.get_untracked(),
+                        kind: self.search_tab.get_untracked(),
+                    }
+                } else {
+                    next.clone()
+                };
                 self.nav_history.update(|hist| {
-                    if hist.last() != Some(&next) {
-                        hist.push(next.clone());
+                    if hist.last() != Some(&entry) {
+                        hist.push(entry);
                         if hist.len() > 32 {
                             let overflow = hist.len() - 32;
                             hist.drain(..overflow);
@@ -1639,9 +1705,25 @@ impl AppStore {
         });
     }
 
+    fn restore_history_entry(&self, entry: &Route) {
+        if let Route::SearchVisit { query, kind } = entry {
+            self.route.set(Route::Search);
+            self.search_tab.set(*kind);
+            self.request_search(query, SearchRequest::Restore);
+        } else {
+            self.route.set(entry.clone());
+            if entry == &Route::Search {
+                self.clear_search();
+            }
+        }
+    }
+
     /// Pops one entry from navigation history into the forward stack.
     pub fn go_back(&self) -> bool {
-        let current = self.route.get_untracked();
+        let current = self
+            .nav_history
+            .with_untracked(|hist| hist.last().cloned())
+            .unwrap_or_default();
         let prev = self.nav_history.with_untracked(|hist| {
             if hist.len() > 1 {
                 hist.get(hist.len() - 2).cloned()
@@ -1657,7 +1739,7 @@ impl AppStore {
                     }
                 });
                 self.nav_forward.update(|fwd| fwd.push(current));
-                self.route.set(target.clone());
+                self.restore_history_entry(&target);
                 self.page_scrolled.set(false);
                 self.dismiss_search_suggestions();
             });
@@ -1681,7 +1763,7 @@ impl AppStore {
                         hist.push(target.clone());
                     }
                 });
-                self.route.set(target.clone());
+                self.restore_history_entry(&target);
                 self.page_scrolled.set(false);
                 self.dismiss_search_suggestions();
             });
@@ -1769,6 +1851,22 @@ impl AppStore {
                 })
                 .await;
                 if let Ok(resolved) = results {
+                    let active = store.active_source_id.get_untracked();
+                    let changed = store.sources.with_untracked(|entries| {
+                        resolved.iter().any(|(id, result)| {
+                            *id == active
+                                && result.as_ref().is_ok_and(|next| {
+                                    entries.iter().any(|e| {
+                                        e.info.id == *id
+                                            && e.account.as_ref().map(|a| &a.id)
+                                                != next.as_ref().map(|a| &a.id)
+                                    })
+                                })
+                        })
+                    });
+                    if changed {
+                        store.reset_like_requests();
+                    }
                     store.sources.update(|entries| {
                         for (id, acc_res) in resolved {
                             if let Ok(acc) = acc_res
@@ -1894,6 +1992,8 @@ impl AppStore {
         );
 
         batch(|| {
+            self.reset_like_requests();
+            self.search_pages.with(BoundedCache::clear);
             self.active_source_id.set(target.clone());
             self.source_gen.update(|g| *g = g.wrapping_add(1));
 
@@ -2006,8 +2106,10 @@ impl AppStore {
         self.spawn_app_in(AppWindow::Main, async move {
             let page_bg = page_str.clone();
             let res = blocking(move || {
-                if page_bg.is_empty() {
+                if page_bg.is_empty() && src.can("home") {
                     src.home()
+                } else if !src.can("browse") {
+                    Ok(Browse::default())
                 } else {
                     src.browse(&page_bg)
                 }
@@ -2875,6 +2977,14 @@ impl AppStore {
         self.invalidate_source_snapshot(plugin_id);
         self.refresh_sources();
         if self.active_source_id.get_untracked() == plugin_id {
+            // Reloading can change both the source's capabilities and its account.
+            self.source_gen.update(|g| *g = g.wrapping_add(1));
+            self.reset_account_likes(plugin_id);
+            if self.route.get_untracked() == Route::Search
+                && !untracked(|| self.active_can("search"))
+            {
+                self.navigate(Route::Home);
+            }
             self.hydrate_active_source_async();
             if let Route::Browse { page, title } = self.route.get_untracked()
                 && !page.is_empty()
@@ -3012,6 +3122,7 @@ impl AppStore {
     pub fn apply_signed_in_account(&self, source_id: &str, account: Account) {
         self.invalidate_browse_cache();
         self.invalidate_source_snapshot(source_id);
+        self.reset_account_likes(source_id);
         self.sources.update(|entries| {
             if let Some(entry) = entries.iter_mut().find(|e| e.info.id == source_id) {
                 entry.account = Some(account);
@@ -3091,7 +3202,13 @@ impl AppStore {
         let id = source_id.to_owned();
         let store = *self;
         self.spawn_app(async move {
-            let _ = blocking(move || src.sign_out()).await;
+            if store
+                .action_result(blocking(move || src.sign_out()).await)
+                .is_none()
+            {
+                return;
+            }
+            store.reset_account_likes(&id);
             store.invalidate_browse_cache();
             store.invalidate_source_snapshot(&id);
             store.sources.update(|entries| {
@@ -3634,7 +3751,7 @@ impl AppStore {
             {
                 return;
             }
-            if let Ok(Ok(devices)) = res {
+            if let Some(devices) = store.action_result(res) {
                 let active_id = devices.iter().find(|d| d.active).map(|d| d.id.clone());
                 batch(|| {
                     store.remote_devices.set(devices);
@@ -3645,89 +3762,102 @@ impl AppStore {
     }
 
     pub fn select_remote_device(&self, device_id: Option<String>) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        self.active_remote_device.set(device_id.clone());
-        let store = *self;
-        if let Some(id) = device_id {
-            self.spawn_app(async move {
-                let res = blocking(move || src.remote_use(&id)).await;
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
-                if let Ok(Err(err)) = res {
-                    store.toasts.error(err.to_string());
-                } else {
-                    store.refresh_remote_devices();
-                }
-            });
-        }
+        let Some(id) = device_id else {
+            self.active_remote_device.set(None);
+            return;
+        };
+        self.source_action(
+            "remoteUse",
+            move |src| {
+                src.remote_use(&id)?;
+                Ok(id)
+            },
+            move |store, id| {
+                store.active_remote_device.set(Some(id));
+                store.refresh_remote_devices();
+            },
+        );
     }
 
     // -------------------------------------------------------------------------
     // Likes, Playlists, Comments & Local Library
     // -------------------------------------------------------------------------
 
-    /// Reactive check whether `track_id` is liked.
-    pub fn is_liked(&self, track_id: &str) -> bool {
-        self.liked_ids.with(|set| set.contains(track_id))
+    /// Surface source rejections and worker failures consistently across shells.
+    fn action_result<T>(
+        &self,
+        result: Result<Result<T, SourceError>, impl std::fmt::Display>,
+    ) -> Option<T> {
+        let message = match result {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        self.toasts.error(message);
+        None
     }
 
-    pub fn toggle_like(&self, track: Track) {
-        let id = track.id.clone();
-        let now_liked = !self.liked_ids.with_untracked(|s| s.contains(&id));
-
-        batch(|| {
-            self.liked_ids.update(|s| {
-                if now_liked {
-                    s.insert(id.clone());
-                } else {
-                    s.remove(&id);
-                }
-            });
-            self.liked_tracks.update(|list| {
-                list.retain(|t| t.id != id);
-                if now_liked {
-                    list.insert(0, track.clone());
-                }
-            });
-        });
-
-        self.session.with(|s| {
-            let _ = s.toggle_liked_track(track.clone());
-        });
-        self.persist_session();
-
-        if self
-            .current_track
-            .with_untracked(|cur| cur.as_ref().is_some_and(|t| t.id == id))
-        {
-            self.audio
-                .with(|a| a.remote_controller().update_favorite(&id, now_liked));
+    /// All shells use the same capability, source and account checks for writes.
+    /// Apply the result only while the originating library is still active.
+    fn source_action<T: Send + 'static>(
+        &self,
+        capability: &'static str,
+        action: impl FnOnce(Arc<dyn MusicSource>) -> Result<T, SourceError> + Send + 'static,
+        apply: impl FnOnce(AppStore, T) + 'static,
+    ) {
+        let src = self.active_source();
+        let source_id = self.active_source_id.get_untracked();
+        if src.info().id != source_id || !src.can(capability) {
+            return;
         }
-
-        let src = self.source_by_id(&track.source);
-        let track_id = track.id.clone();
-        let is_episode = track.is_episode();
-        self.spawn_app(async move {
-            let _ = blocking(move || {
-                if is_episode {
-                    src.like_episode(&track_id, now_liked)
-                } else {
-                    src.like(&track_id, now_liked)
-                }
+        let generation = self.source_gen.get_untracked();
+        let store = *self;
+        let listener = move || {
+            store.sources.with_untracked(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.info.id == source_id)
+                    .map(|e| e.account.as_ref().map(|a| a.id.clone()))
             })
-            .await;
+        };
+        let account = listener();
+        self.spawn_app(async move {
+            let res = blocking(move || action(src)).await;
+            if store.source_gen.get_untracked() == generation
+                && listener() == account
+                && let Some(value) = store.action_result(res)
+            {
+                apply(store, value);
+            }
         });
     }
 
-    pub fn toggle_like_current(&self) {
-        if let Some(track) = self.current_track.get_untracked() {
-            self.toggle_like(track);
-        }
+    pub fn set_show_subscription(&self, mut show: Show, subscribed: bool) {
+        self.source_action(
+            "subscribeShow",
+            move |src| {
+                src.subscribe_show(&show.id, subscribed)?;
+                show.subscribed = subscribed;
+                Ok(show)
+            },
+            move |store, show| {
+                let key = (store.active_source_id.get_untracked(), show.id.clone());
+                store.show_detail_cache.with(|cache| cache.remove(&key));
+                batch(|| {
+                    store.active_show.update(|page| {
+                        if let Some(page) = page.as_mut().filter(|p| p.show.id == show.id) {
+                            page.show.subscribed = subscribed;
+                        }
+                    });
+                    store.podcasts.update(|list| {
+                        list.retain(|s| s.id != show.id);
+                        if subscribed {
+                            list.insert(0, show);
+                        }
+                    });
+                });
+            },
+        );
     }
 
     pub fn create_playlist(&self, name: &str) {
@@ -3735,169 +3865,156 @@ impl AppStore {
     }
 
     pub fn create_playlist_and_add(&self, name: &str, initial_track_id: Option<String>) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let name = name.trim().to_owned();
+        if name.is_empty()
+            || (initial_track_id.is_some() && !untracked(|| self.active_can("addToPlaylist")))
+        {
             return;
         }
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let name_owned = trimmed.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let res = blocking(
-                move || -> Result<Playlist, nsh_music_core::model::SourceError> {
-                    let pl = src.create_playlist(&name_owned)?;
-                    if let Some(tid) = initial_track_id {
-                        let _ = src.add_to_playlist(&pl.id, &[tid]);
-                        return Ok(src.playlist(&pl.id).unwrap_or(pl));
+        self.source_action(
+            "createPlaylist",
+            move |src| {
+                let mut pl = src.create_playlist(&name)?;
+                let mut add_error = None;
+                if let Some(tid) = initial_track_id {
+                    if let Err(error) = src.add_to_playlist(&pl.id, &[tid]) {
+                        add_error = Some(error);
+                    } else if src.can("playlist") {
+                        pl = src.playlist(&pl.id).unwrap_or(pl);
                     }
-                    Ok(pl)
-                },
-            )
-            .await;
-            if let Ok(Ok(pl)) = res {
-                store.invalidate_playlist_cache(&source_id, &pl.id);
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
                 }
+                Ok((pl, add_error))
+            },
+            |store, (pl, add_error)| {
+                store.invalidate_playlist_cache(&store.active_source_id.get_untracked(), &pl.id);
                 store.playlists.update(|list| {
                     list.retain(|p| p.id != pl.id);
                     list.insert(0, pl.clone());
                 });
                 store.close_modal();
-                store.toasts.success(pl.name);
-            }
-        });
+                if let Some(error) = add_error {
+                    store.toasts.error(error.to_string());
+                } else {
+                    store.toasts.success(pl.name);
+                }
+            },
+        );
     }
 
     pub fn rename_playlist(&self, id: &str, name: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
             return;
         }
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let pid = id.to_owned();
-        let new_name = trimmed.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let pid_bg = pid.clone();
-            let name_bg = new_name.clone();
-            let res = blocking(move || src.rename_playlist(&pid_bg, &name_bg)).await;
-            if matches!(res, Ok(Ok(()))) {
-                store.invalidate_playlist_cache(&source_id, &pid);
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
+        let id = id.to_owned();
+        self.source_action(
+            "renamePlaylist",
+            move |src| {
+                src.rename_playlist(&id, &name)?;
+                Ok((id, name))
+            },
+            |store, (id, name)| {
+                store.invalidate_playlist_cache(&store.active_source_id.get_untracked(), &id);
                 batch(|| {
                     store.playlists.update(|list| {
-                        if let Some(p) = list.iter_mut().find(|p| p.id == pid) {
-                            p.name = new_name.clone();
+                        if let Some(p) = list.iter_mut().find(|p| p.id == id) {
+                            p.name = name.clone();
                         }
                     });
                     store.active_playlist.update(|ap| {
-                        if let Some(p) = ap.as_mut().filter(|p| p.id == pid) {
-                            p.name = new_name.clone();
+                        if let Some(p) = ap.as_mut().filter(|p| p.id == id) {
+                            p.name = name;
                         }
                     });
                 });
                 store.close_modal();
-            }
-        });
+            },
+        );
     }
 
     pub fn delete_playlist(&self, id: &str) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let id_owned = id.to_owned();
-        self.invalidate_playlist_cache(&source_id, &id_owned);
-        self.playlists
-            .update(|list| list.retain(|p| p.id != id_owned));
-        let is_viewing = matches!(
-            self.route.get_untracked(),
-            Route::PlaylistDetail { ref id } if id == &id_owned
-        );
-        if is_viewing {
-            self.active_playlist.set(None);
-            if !self.go_back() {
-                self.navigate(Route::Library);
+        let id = id.to_owned();
+        self.source_action("deletePlaylist", move |src| {
+            src.delete_playlist(&id)?;
+            Ok(id)
+        }, |store, id| {
+            store.invalidate_playlist_cache(&store.active_source_id.get_untracked(), &id);
+            store.playlists.update(|list| list.retain(|p| p.id != id));
+            if matches!(store.route.get_untracked(), Route::PlaylistDetail { id: ref current } if current == &id) {
+                store.active_playlist.set(None);
+                if !store.go_back() { store.navigate(Route::Library); }
             }
-        }
-        self.spawn_app(async move {
-            let _ = blocking(move || src.delete_playlist(&id_owned)).await;
         });
     }
 
-    pub fn add_to_playlist(&self, playlist_id: &str, track: Track) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let pid = playlist_id.to_owned();
-        let tid = track.id.clone();
-        let store = *self;
-        self.spawn_app(async move {
-            let pid_bg = pid.clone();
-            let res = blocking(move || src.add_to_playlist(&pid_bg, &[tid])).await;
-            if matches!(res, Ok(Ok(()))) {
-                store.invalidate_playlist_cache(&source_id, &pid);
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
+    pub fn save_playlist(&self, mut playlist: Playlist, on: bool) {
+        self.source_action(
+            "savePlaylist",
+            move |src| {
+                src.save_playlist(&playlist.id, on)?;
+                playlist.saved = on;
+                Ok(playlist)
+            },
+            move |store, pl| {
+                store.invalidate_playlist_cache(&store.active_source_id.get_untracked(), &pl.id);
+                batch(|| {
+                    store.active_playlist.update(|active| {
+                        if let Some(current) = active.as_mut().filter(|p| p.id == pl.id) {
+                            current.saved = on;
+                        }
+                    });
+                    store.playlists.update(|list| {
+                        list.retain(|p| p.id != pl.id);
+                        if on {
+                            list.push(pl);
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    fn edit_playlist(
+        &self,
+        capability: &'static str,
+        id: &str,
+        edit: impl FnOnce(&dyn MusicSource, &str) -> Result<(), SourceError> + Send + 'static,
+    ) {
+        let id = id.to_owned();
+        self.source_action(
+            capability,
+            move |src| {
+                edit(src.as_ref(), &id)?;
+                Ok(id)
+            },
+            move |store, id| {
+                store.invalidate_playlist_cache(&store.active_source_id.get_untracked(), &id);
+                if untracked(|| store.active_can("playlist")) {
+                    store.reload_playlist(&id);
                 }
-                store.reload_playlist(&pid);
-                store.toasts.success(store.t("playlist.add_to"));
-            }
+                if capability == "addToPlaylist" {
+                    store.toasts.success(store.t("playlist.add_to"));
+                }
+            },
+        );
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: &str, track: Track) {
+        self.edit_playlist("addToPlaylist", playlist_id, move |src, id| {
+            src.add_to_playlist(id, &[track.id])
         });
     }
 
     pub fn remove_from_playlist(&self, playlist_id: &str, track_id: &str) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let pid = playlist_id.to_owned();
-        let tid = track_id.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let pid_bg = pid.clone();
-            let tid_bg = tid.clone();
-            let res = blocking(move || src.remove_from_playlist(&pid_bg, &[tid_bg])).await;
-            if matches!(res, Ok(Ok(()))) {
-                store.invalidate_playlist_cache(&source_id, &pid);
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
-                store.reload_playlist(&pid);
-            }
+        let track_id = track_id.to_owned();
+        self.edit_playlist("removeFromPlaylist", playlist_id, move |src, id| {
+            src.remove_from_playlist(id, &[track_id])
         });
     }
 
     pub fn move_playlist_track(&self, playlist_id: &str, from: usize, to: usize) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let pid = playlist_id.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let pid_bg = pid.clone();
-            let res = blocking(move || src.move_playlist_track(&pid_bg, from, to)).await;
-            if matches!(res, Ok(Ok(()))) {
-                store.invalidate_playlist_cache(&source_id, &pid);
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
-                store.reload_playlist(&pid);
-            }
+        self.edit_playlist("movePlaylistTrack", playlist_id, move |src, id| {
+            src.move_playlist_track(id, from, to)
         });
     }
 
@@ -3936,55 +4053,57 @@ impl AppStore {
     }
 
     pub fn toggle_save_album(&self, album_id: &str, on: bool) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let aid = album_id.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let aid_bg = aid.clone();
-            if matches!(
-                blocking(move || src.save_album(&aid_bg, on)).await,
-                Ok(Ok(()))
-            ) {
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
+        let id = album_id.to_owned();
+        self.source_action(
+            "saveAlbum",
+            move |src| {
+                src.save_album(&id, on)?;
+                Ok(id)
+            },
+            move |store, id| {
+                store
+                    .album_detail_cache
+                    .with(|c| c.remove(&(store.active_source_id.get_untracked(), id.clone())));
+                let album = store.active_album.with_untracked(|ap| {
+                    ap.as_ref()
+                        .filter(|page| page.album.id == id)
+                        .map(|p| p.album.clone())
+                });
                 store.active_album.update(|ap| {
-                    if let Some(page) = ap.as_mut().filter(|p| p.album.id == aid) {
+                    if let Some(page) = ap.as_mut().filter(|p| p.album.id == id) {
                         page.album.saved = on;
                     }
                 });
-            }
-        });
+                store.saved_albums.update(|albums| {
+                    albums.retain(|a| a.id != id);
+                    if on && let Some(mut album) = album {
+                        album.saved = true;
+                        albums.insert(0, album);
+                    }
+                });
+            },
+        );
     }
 
     pub fn toggle_follow_artist(&self, artist_id: &str, on: bool) {
-        let src = self.active_source();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let aid = artist_id.to_owned();
-        let store = *self;
-        self.spawn_app(async move {
-            let aid_bg = aid.clone();
-            if matches!(
-                blocking(move || src.follow_artist(&aid_bg, on)).await,
-                Ok(Ok(()))
-            ) {
-                if store.source_gen.get_untracked() != src_gen
-                    || store.active_source_id.get_untracked() != source_id
-                {
-                    return;
-                }
+        let id = artist_id.to_owned();
+        self.source_action(
+            "followArtist",
+            move |src| {
+                src.follow_artist(&id, on)?;
+                Ok(id)
+            },
+            move |store, id| {
+                store
+                    .artist_detail_cache
+                    .with(|c| c.remove(&(store.active_source_id.get_untracked(), id.clone())));
                 store.active_artist.update(|ap| {
-                    if let Some(page) = ap.as_mut().filter(|p| p.artist.id == aid) {
+                    if let Some(page) = ap.as_mut().filter(|p| p.artist.id == id) {
                         page.artist.following = on;
                     }
                 });
-            }
-        });
+            },
+        );
     }
 
     pub fn post_comment(&self, text: &str) {
@@ -4010,7 +4129,10 @@ impl AppStore {
             {
                 return;
             }
-            if let Ok(Ok(comment)) = res {
+            if let Some(comment) = store.action_result(res) {
+                store
+                    .comments_cache
+                    .with(|c| c.remove(&(track.source, track_id_check)));
                 batch(|| {
                     store.comments.update(|list| list.insert(0, comment));
                     store.comments_total.update(|n| *n += 1);
@@ -4023,23 +4145,41 @@ impl AppStore {
         let Some(track) = self.current_track.get_untracked() else {
             return;
         };
-        let mut next_state = false;
-        self.comments.update(|list| {
-            if let Some(c) = list.iter_mut().find(|c| c.id == comment_id) {
-                c.liked = !c.liked;
-                next_state = c.liked;
-                c.likes = if c.liked {
-                    c.likes + 1
-                } else {
-                    (c.likes - 1).max(0)
-                };
-            }
-        });
+        let Some(on) = self
+            .comments
+            .with_untracked(|list| list.iter().find(|c| c.id == comment_id).map(|c| !c.liked))
+        else {
+            return;
+        };
         let src = self.source_by_id(&track.source);
+        let pb_gen = self.playback_gen.get();
         let tid = track.id;
         let cid = comment_id.to_owned();
+        let store = *self;
         self.spawn_app(async move {
-            let _ = blocking(move || src.like_comment(&tid, &cid, next_state)).await;
+            let comment = cid.clone();
+            let track_id = tid.clone();
+            let result = blocking(move || src.like_comment(&track_id, &comment, on)).await;
+            if store.playback_gen.get() != pb_gen
+                || store.last_track_id.with(|id| id.as_deref() != Some(&tid))
+            {
+                return;
+            }
+            if store.action_result(result).is_some() {
+                store
+                    .comments_cache
+                    .with(|c| c.remove(&(track.source, tid)));
+                store.comments.update(|list| {
+                    if let Some(c) = list.iter_mut().find(|c| c.id == cid && c.liked != on) {
+                        c.liked = on;
+                        c.likes = if on {
+                            c.likes + 1
+                        } else {
+                            (c.likes - 1).max(0)
+                        };
+                    }
+                });
+            }
         });
     }
 
@@ -4230,6 +4370,10 @@ impl AppStore {
     }
 
     pub fn request_suggestions(&self) {
+        if !untracked(|| self.active_can("search")) {
+            self.dismiss_search_suggestions();
+            return;
+        }
         let query = self.sidebar_query.get_untracked().trim().to_owned();
         self.invalidate_suggestions();
         if query.is_empty() {
@@ -4268,6 +4412,13 @@ impl AppStore {
     /// Forget the previous kind when the field is cleared. While editing a
     /// nonempty search, preserve the user's explicit category.
     pub fn clear_search(&self) {
+        if self.route.get_untracked() == Route::Search {
+            self.nav_history.update(|hist| {
+                if let Some(last @ Route::SearchVisit { .. }) = hist.last_mut() {
+                    *last = Route::Search;
+                }
+            });
+        }
         self.search_gen.with(|g| *g = g.wrapping_add(1));
         batch(|| {
             self.dismiss_search_suggestions();
@@ -4293,7 +4444,7 @@ impl AppStore {
             self.search_tab.set(kind);
             let query = self.search_query.get_untracked();
             if !query.trim().is_empty() {
-                self.request_search(&query, SearchRequest::Reload);
+                self.request_search(&query, SearchRequest::Restore);
             }
         });
     }
@@ -4306,9 +4457,39 @@ impl AppStore {
         }
     }
 
+    fn remember_search_visit(&self, query: &str, kind: SearchKind, submit: bool) {
+        if self.route.get_untracked() != Route::Search {
+            return;
+        }
+        let visit = Route::SearchVisit {
+            query: query.to_owned(),
+            kind,
+        };
+        let push = submit && self.nav_history.with_untracked(|hist|
+            matches!(hist.last(), Some(Route::SearchVisit { query: old, .. }) if old != query));
+        if push {
+            self.nav_forward.update(Vec::clear);
+        }
+        self.nav_history.update(|hist| {
+            if push {
+                hist.push(visit);
+                if hist.len() > 32 {
+                    hist.remove(0);
+                }
+            } else if let Some(last @ (Route::Search | Route::SearchVisit { .. })) = hist.last_mut()
+            {
+                *last = visit;
+            }
+        });
+    }
+
     /// Both delayed typing and pagination belong to a single search generation.
     /// Invalidate pending work on edit, before the next debounce timer fires.
     fn request_search(&self, query: &str, request: SearchRequest) {
+        if !untracked(|| self.active_can("search")) {
+            self.clear_search();
+            return;
+        }
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             self.clear_search();
@@ -4324,13 +4505,23 @@ impl AppStore {
             *g = g.wrapping_add(1);
             *g
         });
+        let key = (trimmed.clone(), kind);
+        let cached = if request == SearchRequest::Restore {
+            self.search_pages.with(|cache| cache.get(&key))
+        } else {
+            None
+        };
+        let restored = cached.is_some();
         batch(|| {
+            if offset == 0 && request != SearchRequest::Typing {
+                self.remember_search_visit(&trimmed, kind, request == SearchRequest::Submit);
+            }
             self.search_error.set(None);
-            self.search_loading.set(offset == 0);
+            self.search_loading.set(offset == 0 && !restored);
             self.search_loading_more.set(offset > 0);
             if offset == 0 {
                 self.dismiss_search_suggestions();
-                self.search_results.set(SearchResult::default());
+                self.search_results.set(cached.unwrap_or_default());
                 let field = if request == SearchRequest::Typing {
                     query
                 } else {
@@ -4341,6 +4532,9 @@ impl AppStore {
             }
         });
 
+        if restored {
+            return;
+        }
         let store = *self;
         self.spawn_app(async move {
             let current = || {
@@ -4353,6 +4547,12 @@ impl AppStore {
             }
             if !current() {
                 return;
+            }
+            if request == SearchRequest::Typing {
+                store.remember_search_visit(&trimmed, kind, false);
+            }
+            if offset == 0 {
+                store.search_pages.with(|cache| cache.remove(&key));
             }
             if matches!(request, SearchRequest::Typing | SearchRequest::Submit) {
                 store.session.with(|s| s.record_search(&trimmed));
@@ -4383,9 +4583,18 @@ impl AppStore {
             }
             batch(|| {
                 match result {
-                    Ok(page) => store
-                        .search_results
-                        .update(|cur| append_search_page(cur, page)),
+                    Ok(page) => {
+                        store
+                            .search_results
+                            .update(|cur| append_search_page(kind, cur, page));
+                        // An empty reply can be transient. Only restore pages
+                        // that actually supplied items for this category.
+                        if !store.search_results.with_untracked(SearchResult::is_empty) {
+                            store.search_pages.with(|cache| {
+                                cache.insert(key, store.search_results.get_untracked())
+                            });
+                        }
+                    }
                     Err(message) => store.search_error.set(Some(message)),
                 }
                 store.search_loading.set(false);
@@ -4394,7 +4603,16 @@ impl AppStore {
         });
     }
 
+    fn forget_search_pages(&self) {
+        self.search_pages.with(BoundedCache::clear);
+        self.nav_history
+            .update(|h| h.retain(|r| !matches!(r, Route::SearchVisit { .. })));
+        self.nav_forward
+            .update(|h| h.retain(|r| !matches!(r, Route::SearchVisit { .. })));
+    }
+
     pub fn clear_recent_searches(&self) {
+        self.forget_search_pages();
         self.session.with(|s| {
             s.clear_recent_searches();
         });
@@ -4467,6 +4685,7 @@ impl AppStore {
                         }
                         store.liked_more.set(page.more && added > 0);
                     });
+                    store.sync_current_favorite();
                 }
                 Ok(Err(err)) => {
                     store.toasts.error(format!("{source_id}: {err}"));
@@ -4749,6 +4968,7 @@ impl AppStore {
         self.invalidate_browse_cache();
         self.catalog_snapshots.with(HashMap::clear);
         self.lyrics_cache.with(BoundedCache::clear);
+        self.search_pages.with(BoundedCache::clear);
         self.comments_cache.with(BoundedCache::clear);
         self.playlist_detail_cache.with(BoundedCache::clear);
         self.album_detail_cache.with(BoundedCache::clear);
@@ -5473,11 +5693,6 @@ impl AppStore {
         let shows = src.shows().unwrap_or_default();
 
         let liked_set: HashSet<String> = liked.iter().map(|t| t.id.clone()).collect();
-        if let Some(cur) = self.current_track.get_untracked() {
-            let is_fav = liked_set.contains(&cur.id);
-            self.audio
-                .with(|a| a.remote_controller().update_favorite(&cur.id, is_fav));
-        }
         self.browse_cache
             .with(|cache| cache.insert((source_id, String::new()), home.clone()));
 
@@ -5496,6 +5711,7 @@ impl AppStore {
             self.stations.set(stations);
             self.podcasts.set(shows);
         });
+        self.sync_current_favorite();
     }
 
     fn capture_current_catalog_snapshot(&self) -> SourceCatalogSnapshot {
@@ -5560,11 +5776,6 @@ impl AppStore {
 
     fn apply_catalog_snapshot(&self, source_id: &str, snap: &SourceCatalogSnapshot) {
         let liked_set: HashSet<String> = snap.liked_tracks.iter().map(|t| t.id.clone()).collect();
-        if let Some(cur) = self.current_track.get_untracked() {
-            let is_fav = liked_set.contains(&cur.id);
-            self.audio
-                .with(|a| a.remote_controller().update_favorite(&cur.id, is_fav));
-        }
         if !snap.home.sections.is_empty() {
             self.browse_cache.with(|cache| {
                 cache.insert((source_id.to_owned(), String::new()), snap.home.clone())
@@ -5594,6 +5805,7 @@ impl AppStore {
             self.stations.set(snap.stations.clone());
             self.podcasts.set(snap.podcasts.clone());
         });
+        self.sync_current_favorite();
     }
 
     fn invalidate_source_snapshot(&self, source_id: &str) {
@@ -5643,7 +5855,11 @@ impl AppStore {
             // Phase 1: Fetch `home()` first so Home renders promptly without waiting
             // on secondary library calls (which may fail or block when signed out).
             let src_home = Arc::clone(&src);
-            let home_res = blocking(move || src_home.home()).await;
+            let home_res = if src_home.can("home") {
+                blocking(move || src_home.home()).await
+            } else {
+                Ok(Ok(Browse::default()))
+            };
 
             if !is_still_current() {
                 return;
@@ -5739,18 +5955,13 @@ impl AppStore {
                     let liked = liked_page.tracks;
                     let liked_more = liked_page.more;
                     let liked_set: HashSet<String> = liked.iter().map(|t| t.id.clone()).collect();
-                    if let Some(cur) = store.current_track.get_untracked() {
-                        let is_fav = liked_set.contains(&cur.id);
-                        store
-                            .audio
-                            .with(|a| a.remote_controller().update_favorite(&cur.id, is_fav));
-                    }
                     batch(|| {
                         store.liked_tracks.set(liked);
                         store.liked_ids.set(liked_set);
                         store.liked_more.set(liked_more);
                         store.liked_loading_more.set(false);
                     });
+                    store.sync_current_favorite();
                     any_lib_updated = true;
                 }
             }
@@ -6216,7 +6427,7 @@ impl AppStore {
         let src_lrc = self.source_by_id(&source_id);
         let can_comments = src_lrc.can("comments");
 
-        let liked = self.liked_ids.with_untracked(|s| s.contains(&track.id));
+        let liked = untracked(|| self.track_is_liked(track));
         let extras_key = (source_id.clone(), track_id.clone());
         let mem_lyrics = self.lyrics_cache.with(|c| c.get(&extras_key));
         let mem_comments = if can_comments {
@@ -6899,11 +7110,12 @@ impl AppStore {
 enum SearchRequest {
     Typing,
     Submit,
+    Restore,
     Reload,
     More(usize),
 }
 
-fn append_search_page(cur: &mut SearchResult, page: SearchResult) {
+fn append_search_page(kind: SearchKind, cur: &mut SearchResult, page: SearchResult) {
     fn extend<T>(items: &mut Vec<T>, page: Vec<T>, id: impl Fn(&T) -> &str) {
         let mut seen: HashSet<String> = items.iter().map(|item| id(item).to_owned()).collect();
         items.extend(page.into_iter().filter(|item| {
@@ -6912,11 +7124,15 @@ fn append_search_page(cur: &mut SearchResult, page: SearchResult) {
         }));
     }
     let before = cur.len();
-    extend(&mut cur.tracks, page.tracks, |t| &t.id);
-    extend(&mut cur.albums, page.albums, |t| &t.id);
-    extend(&mut cur.artists, page.artists, |t| &t.id);
-    extend(&mut cur.playlists, page.playlists, |t| &t.id);
-    extend(&mut cur.shows, page.shows, |t| &t.id);
+    // Some sources return related items in other fields. They are not
+    // displayed on this tab and must not advance its next page offset.
+    match kind {
+        SearchKind::Tracks => extend(&mut cur.tracks, page.tracks, |t| &t.id),
+        SearchKind::Albums => extend(&mut cur.albums, page.albums, |t| &t.id),
+        SearchKind::Artists => extend(&mut cur.artists, page.artists, |t| &t.id),
+        SearchKind::Playlists => extend(&mut cur.playlists, page.playlists, |t| &t.id),
+        SearchKind::Shows => extend(&mut cur.shows, page.shows, |t| &t.id),
+    }
     cur.more = page.more && cur.len() > before;
 }
 
@@ -7590,6 +7806,8 @@ impl AppStore {
             active_artist: signal(None),
             liked_tracks: signal(Vec::new()),
             liked_ids: signal(HashSet::new()),
+            like_requests: stored(LikeRequests::default()),
+            like_revision: signal(0),
             liked_more: signal(false),
             liked_loading_more: signal(false),
             recent_tracks: signal(Vec::new()),
@@ -7649,6 +7867,7 @@ impl AppStore {
             playback_gen: stored(0),
             search_suggest_gen: stored(0),
             search_gen: stored(0),
+            search_pages: stored(BoundedCache::new(12)),
             browse_cache: stored(HashMap::new()),
             browse_req_gen: stored(0),
             lyrics_cache: stored(BoundedCache::new(LYRICS_MEM_CACHE_MAX)),

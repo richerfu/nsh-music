@@ -2381,7 +2381,7 @@ pub(crate) fn stage_like_button(store: AppStore, glyph_size: f32, touch: bool) -
     let is_liked = computed(move || {
         store
             .current_track
-            .with(|t| t.as_ref().is_some_and(|tr| store.is_liked(&tr.id)))
+            .with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
     });
     let pop_scale = animated_value(1.0);
     let prev_liked = stored(untracked(|| is_liked.get()));
@@ -2397,6 +2397,7 @@ pub(crate) fn stage_like_button(store: AppStore, glyph_size: f32, touch: bool) -
 
     button()
         .test_id("np-like-btn")
+        .disabled(move || !store.can_like_current())
         .selected(is_liked)
         .accessibility_label(move || {
             Some(if is_liked.get() {

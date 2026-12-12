@@ -30,7 +30,6 @@ pub fn library_page(store: AppStore, form: DeviceForm) -> View {
         return phone_library_page(store, form);
     }
 
-    let tasks = PagesOwner::capture();
     let quick_cols = match form {
         DeviceForm::Desktop => 4u16,
         DeviceForm::Pad { .. } => 2u16,
@@ -42,32 +41,47 @@ pub fn library_page(store: AppStore, form: DeviceForm) -> View {
         .grid()
         .grid_cols(quick_cols)
         .gap_3()
-        .child(library_stat_tile(
-            Icon::HeartFilled,
-            colors::PRIMARY,
-            move || store.t("nav.liked"),
+        .child(when(
+            move || store.active_can("liked"),
             move || {
-                let n = store.liked_tracks.with(Vec::len).to_string();
-                store.t_fmt("track.count_fmt", &[("count", &n)])
+                library_stat_tile(
+                    Icon::HeartFilled,
+                    colors::PRIMARY,
+                    move || store.nav_label("nav.liked"),
+                    move || {
+                        let n = store.liked_tracks.with(Vec::len).to_string();
+                        store.t_fmt("track.count_fmt", &[("count", &n)])
+                    },
+                    move || store.navigate(Route::Liked),
+                )
             },
-            move || store.navigate(Route::Liked),
         ))
-        .child(library_stat_tile(
-            Icon::Library,
-            colors::AMBER,
-            move || store.t("nav.playlists"),
-            move || SharedString::from(store.playlists.with(Vec::len).to_string()),
-            move || store.navigate(Route::Playlists),
-        ))
-        .child(library_stat_tile(
-            Icon::Disc,
-            colors::OK,
-            move || store.t("nav.recent"),
+        .child(when(
+            move || store.has_playlists(),
             move || {
-                let n = store.recent_tracks.with(Vec::len).to_string();
-                store.t_fmt("track.count_fmt", &[("count", &n)])
+                library_stat_tile(
+                    Icon::Library,
+                    colors::AMBER,
+                    move || store.t("nav.playlists"),
+                    move || SharedString::from(store.playlists.with(Vec::len).to_string()),
+                    move || store.navigate(Route::Playlists),
+                )
             },
-            move || store.navigate(Route::Recent),
+        ))
+        .child(when(
+            move || store.active_can("recent"),
+            move || {
+                library_stat_tile(
+                    Icon::Disc,
+                    colors::OK,
+                    move || store.t("nav.recent"),
+                    move || {
+                        let n = store.recent_tracks.with(Vec::len).to_string();
+                        store.t_fmt("track.count_fmt", &[("count", &n)])
+                    },
+                    move || store.navigate(Route::Recent),
+                )
+            },
         ))
         .child(library_stat_tile(
             Icon::Folder,
@@ -118,75 +132,98 @@ pub fn library_page(store: AppStore, form: DeviceForm) -> View {
                 )),
         )
         .child(quick_tiles)
-        .child(playlists_section(store, form))
-        .child(dynamic(move || {
-            let albums = store.saved_albums.get();
-            untracked(move || {
-                if albums.is_empty() {
-                    return view().into_element();
-                }
-                let cards: Vec<AnyElement> = albums
-                    .iter()
-                    .map(|alb| {
-                        let aid = alb.id.clone();
-                        let aid_play = alb.id.clone();
-                        let artists: String = alb
-                            .artists
-                            .iter()
-                            .map(|a| a.name.as_str())
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let sub = if artists.is_empty() {
-                            store.t("track.unknown_artist").to_string()
-                        } else {
-                            artists
-                        };
-                        media_card(alb.name.clone(), sub)
-                            .image_url(sized_artwork_url(&alb.image_url, ARTWORK_SIZE_CARD))
-                            .seed(alb.id.clone())
-                            .on_press(move || {
-                                store.navigate(Route::AlbumDetail { id: aid.clone() });
-                            })
-                            .on_play(move || {
-                                let src = store.active_source();
-                                let id = aid_play.clone();
-                                tasks.spawn(async move {
-                                    if let Ok(Ok(page)) = blocking(move || src.album(&id)).await
-                                        && !page.tracks.is_empty()
-                                    {
-                                        store.play_list(page.tracks, 0);
-                                    }
-                                });
-                            })
-                            .into_element()
-                    })
-                    .collect();
-
-                view()
-                    .w_full()
-                    .gap_3()
-                    .child(section_header(
-                        move || store.t("nav.albums"),
-                        None,
-                        None,
-                        None,
-                    ))
-                    .child(card_grid(store, form, cards))
-                    .child(pagination_footer(
-                        store,
-                        form,
-                        "saved-albums-load-more-btn",
-                        move || store.saved_albums_more.get(),
-                        move || store.saved_albums_loading_more.get(),
-                        move || store.load_more_saved_albums(),
-                    ))
-                    .into_element()
-            })
-        }))
-        .child(liked_tracks_block(store, form, true));
+        .child(when(
+            move || store.has_playlists(),
+            move || playlists_section(store, form),
+        ))
+        .child(saved_albums_block(store, form, false))
+        .child(when(
+            move || store.active_can("liked"),
+            move || liked_tracks_block(store, form, true),
+        ));
 
     page_scroll(form, body)
+}
+
+pub fn saved_albums_page(store: AppStore, form: DeviceForm) -> View {
+    page_scroll(form, saved_albums_block(store, form, true))
+}
+
+fn saved_albums_block(store: AppStore, form: DeviceForm, standalone: bool) -> View {
+    let tasks = PagesOwner::capture();
+    view().w_full().child(dynamic(move || {
+        let albums = store.saved_albums.get();
+        untracked(move || {
+            if albums.is_empty() {
+                if standalone {
+                    return empty_state(
+                        Icon::Disc,
+                        store.nav_label("nav.saved_albums"),
+                        store.t("common.empty"),
+                    )
+                    .into_element();
+                }
+                return view().into_element();
+            }
+            let cards: Vec<AnyElement> = albums
+                .iter()
+                .map(|alb| {
+                    let aid = alb.id.clone();
+                    let aid_play = alb.id.clone();
+                    let artists: String = alb
+                        .artists
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sub = if artists.is_empty() {
+                        store.t("track.unknown_artist").to_string()
+                    } else {
+                        artists
+                    };
+                    media_card(alb.name.clone(), sub)
+                        .image_url(sized_artwork_url(&alb.image_url, ARTWORK_SIZE_CARD))
+                        .seed(alb.id.clone())
+                        .on_press(move || {
+                            store.navigate(Route::AlbumDetail { id: aid.clone() });
+                        })
+                        .on_play(move || {
+                            let src = store.active_source();
+                            let id = aid_play.clone();
+                            tasks.spawn(async move {
+                                if let Ok(Ok(page)) = blocking(move || src.album(&id)).await
+                                    && !page.tracks.is_empty()
+                                {
+                                    store.play_list(page.tracks, 0);
+                                }
+                            });
+                        })
+                        .into_element()
+                })
+                .collect();
+
+            view()
+                .w_full()
+                .gap_3()
+                .child(section_header(
+                    move || store.nav_label("nav.saved_albums"),
+                    None,
+                    None,
+                    None,
+                ))
+                .child(card_grid(store, form, cards))
+                .child(pagination_footer(
+                    store,
+                    form,
+                    "saved-albums-load-more-btn",
+                    move || store.saved_albums_more.get(),
+                    move || store.saved_albums_loading_more.get(),
+                    move || store.load_more_saved_albums(),
+                ))
+                .into_element()
+        })
+    }))
 }
 
 /// Liked Songs & User Playlists page (`Route::Liked`).
@@ -257,7 +294,7 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
                     .min_w(px(0.0))
                     .gap_0p5()
                     .children((!is_phone).then(|| {
-                        text(move || store.t("nav.liked"))
+                        text(move || store.nav_label("nav.liked"))
                             .role(AccessibilityRole::Header)
                             .number_of_lines(1)
                             .text_size(px(font_size::DISPLAY))
@@ -411,7 +448,10 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
         .gap_6()
         .child(hero)
         .child(liked_tracks_block(store, form, false))
-        .child(playlists_section(store, form));
+        .child(when(
+            move || store.has_playlists(),
+            move || playlists_section(store, form),
+        ));
 
     page_scroll(form, body)
 }
@@ -621,7 +661,7 @@ fn liked_tracks_block(store: AppStore, form: DeviceForm, preview_only: bool) -> 
         .gap_3()
         .children(preview_only.then(|| {
             section_header(
-                move || store.t("nav.liked"),
+                move || store.nav_label("nav.liked"),
                 None,
                 Some(store.t("common.see_all")),
                 Some(Rc::new(move || store.navigate(Route::Liked))),
@@ -797,7 +837,6 @@ fn playlist_card(store: AppStore, tasks: PagesOwner, pl: &Playlist) -> AnyElemen
 }
 
 fn phone_library_page(store: AppStore, form: DeviceForm) -> View {
-    let tasks = PagesOwner::capture();
     let hairline = || {
         view()
             .w_full()
@@ -814,39 +853,60 @@ fn phone_library_page(store: AppStore, form: DeviceForm) -> View {
             .bg(theme::card)
             .border_1()
             .border_color(theme::border)
-            .child(phone_library_row(
-                Icon::HeartFilled,
-                colors::PRIMARY,
-                theme::primary_soft,
-                move || store.t("nav.liked"),
+            .child(when(
+                move || store.active_can("liked"),
                 move || {
-                    let n = store.liked_tracks.with(Vec::len).to_string();
-                    store.t_fmt("track.count_fmt", &[("count", &n)])
+                    view()
+                        .w_full()
+                        .child(phone_library_row(
+                            Icon::HeartFilled,
+                            colors::PRIMARY,
+                            theme::primary_soft,
+                            move || store.nav_label("nav.liked"),
+                            move || {
+                                let n = store.liked_tracks.with(Vec::len).to_string();
+                                store.t_fmt("track.count_fmt", &[("count", &n)])
+                            },
+                            move || store.navigate(Route::Liked),
+                        ))
+                        .child(hairline())
                 },
-                move || store.navigate(Route::Liked),
             ))
-            .child(hairline())
-            .child(phone_library_row(
-                Icon::Library,
-                colors::AMBER,
-                theme::amber_soft,
-                move || store.t("nav.playlists"),
-                move || SharedString::from(store.playlists.with(Vec::len).to_string()),
-                move || store.navigate(Route::Playlists),
-            ))
-            .child(hairline())
-            .child(phone_library_row(
-                Icon::Disc,
-                colors::OK,
-                theme::ok_soft,
-                move || store.t("nav.recent"),
+            .child(when(
+                move || store.has_playlists(),
                 move || {
-                    let n = store.recent_tracks.with(Vec::len).to_string();
-                    store.t_fmt("track.count_fmt", &[("count", &n)])
+                    view()
+                        .w_full()
+                        .child(phone_library_row(
+                            Icon::Library,
+                            colors::AMBER,
+                            theme::amber_soft,
+                            move || store.t("nav.playlists"),
+                            move || SharedString::from(store.playlists.with(Vec::len).to_string()),
+                            move || store.navigate(Route::Playlists),
+                        ))
+                        .child(hairline())
                 },
-                move || store.navigate(Route::Recent),
             ))
-            .child(hairline())
+            .child(when(
+                move || store.active_can("recent"),
+                move || {
+                    view()
+                        .w_full()
+                        .child(phone_library_row(
+                            Icon::Disc,
+                            colors::OK,
+                            theme::ok_soft,
+                            move || store.t("nav.recent"),
+                            move || {
+                                let n = store.recent_tracks.with(Vec::len).to_string();
+                                store.t_fmt("track.count_fmt", &[("count", &n)])
+                            },
+                            move || store.navigate(Route::Recent),
+                        ))
+                        .child(hairline())
+                },
+            ))
             .child(phone_library_row(
                 Icon::Folder,
                 colors::PRIMARY,
@@ -862,78 +922,15 @@ fn phone_library_page(store: AppStore, form: DeviceForm) -> View {
         Elevation::Subtle,
     );
 
-    let saved_albums_block = view().w_full().child(dynamic(move || {
-        let albums = store.saved_albums.get();
-        untracked(move || {
-            if albums.is_empty() {
-                return view().into_element();
-            }
-            let cards: Vec<AnyElement> = albums
-                .iter()
-                .map(|alb| {
-                    let aid = alb.id.clone();
-                    let aid_play = alb.id.clone();
-                    let artists: String = alb
-                        .artists
-                        .iter()
-                        .map(|a| a.name.as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let sub = if artists.is_empty() {
-                        store.t("track.unknown_artist").to_string()
-                    } else {
-                        artists
-                    };
-                    media_card(alb.name.clone(), sub)
-                        .image_url(sized_artwork_url(&alb.image_url, ARTWORK_SIZE_CARD))
-                        .seed(alb.id.clone())
-                        .on_press(move || {
-                            store.navigate(Route::AlbumDetail { id: aid.clone() });
-                        })
-                        .on_play(move || {
-                            let src = store.active_source();
-                            let id = aid_play.clone();
-                            tasks.spawn(async move {
-                                if let Ok(Ok(page)) = blocking(move || src.album(&id)).await
-                                    && !page.tracks.is_empty()
-                                {
-                                    store.play_list(page.tracks, 0);
-                                }
-                            });
-                        })
-                        .into_element()
-                })
-                .collect();
-
-            view()
-                .w_full()
-                .gap_3()
-                .child(section_header(
-                    move || store.t("nav.albums"),
-                    None,
-                    None,
-                    None,
-                ))
-                .child(card_grid(store, form, cards))
-                .child(pagination_footer(
-                    store,
-                    form,
-                    "saved-albums-load-more-btn",
-                    move || store.saved_albums_more.get(),
-                    move || store.saved_albums_loading_more.get(),
-                    move || store.load_more_saved_albums(),
-                ))
-                .into_element()
-        })
-    }));
-
     let body = view()
         .w_full()
         .gap_5()
         .child(primary_group)
-        .child(playlists_section(store, form))
-        .child(saved_albums_block);
+        .child(when(
+            move || store.has_playlists(),
+            move || playlists_section(store, form),
+        ))
+        .child(saved_albums_block(store, form, false));
 
     page_scroll(form, body)
 }

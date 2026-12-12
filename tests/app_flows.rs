@@ -4149,6 +4149,307 @@ fn track_table_lossless_badge_and_header_alignment() {
     }
 }
 
+fn seed_capability_source(guard: &IsolatedStateGuard, code: &str) {
+    let dir = guard.plugins_dir.path.join("test-capabilities");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        r#"{
+        "id":"test-capabilities", "name":"Test capabilities", "version":"1.0.0",
+        "main":"index.js", "permissions":{},
+        "navigation":[{"builtin":"home"},{"builtin":"liked","title":"My favorites"},
+                      {"page":"featured","title":"Custom page","icon":"chart"}]
+    }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("index.js"), code).unwrap();
+    PlaybackSession {
+        active_source_id: "test-capabilities".into(),
+        recent_searches: vec!["one".into()],
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+}
+
+#[test]
+fn shared_plugin_search_capability_gates_every_entry_point() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"export function home(){return {title:"Welcome"}}"#,
+    );
+    for (w, h, os, idiom, button) in [
+        (
+            1280.,
+            800.,
+            Os::MacOs,
+            Idiom::Desktop,
+            "desktop-search-input",
+        ),
+        (
+            1280.,
+            800.,
+            Os::Windows,
+            Idiom::Desktop,
+            "desktop-search-input",
+        ),
+        (
+            1280.,
+            800.,
+            Os::Linux,
+            Idiom::Desktop,
+            "desktop-search-input",
+        ),
+        (1024., 768., Os::Ios, Idiom::Pad, "pad-nav-search"),
+        (768., 1024., Os::Android, Idiom::Pad, "pad-search-btn"),
+        (390., 844., Os::Ios, Idiom::Phone, "phone-search-btn"),
+        (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
+    ] {
+        let mut app = start_viewport(w, h, os, idiom);
+        app.wait_for("text:Test capabilities").unwrap();
+        assert!(
+            !app.screen().matches(&format!("id:{button}")).unwrap(),
+            "{os:?} {idiom:?}"
+        );
+        assert!(!app.screen().matches("text:Custom page").unwrap());
+        if os.is_desktop() {
+            app.press_key("mod+f").unwrap();
+            assert!(!app.screen().matches("id:search-page-input").unwrap());
+        }
+    }
+}
+
+#[test]
+fn shared_plugin_likes_use_visible_ids_and_rollback_failed_writes() {
+    let guard = IsolatedStateGuard::acquire();
+    // The visible track belongs to a later page. The source is the only
+    // authority for its initial state, and rejects the subsequent unlike.
+    seed_capability_source(
+        &guard,
+        r#"
+        export function account(){return {id:"user",name:"User"}}
+        export function liked(){return {tracks:[{id:"different",name:"Other"}],more:true}}
+        export function search(){return {tracks:[{id:"known:2",name:"Found"}]}}
+        export function isLiked({ids}){return Object.fromEntries(ids.map(id=>[id,id==="known:2"]))}
+        export function like({id,on}){if(id==="known:2"&&!on) throw new Error("favorite write refused");}
+    "#,
+    );
+    for (w, h, os, idiom, entry) in [
+        (
+            1280.,
+            800.,
+            Os::MacOs,
+            Idiom::Desktop,
+            "desktop-search-input",
+        ),
+        (1024., 768., Os::Ios, Idiom::Pad, "pad-nav-search"),
+        (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
+    ] {
+        let mut app = start_viewport(w, h, os, idiom);
+        if os.is_desktop() {
+            app.wait_for("id:nav-liked >> text:My favorites").unwrap();
+        }
+        app.press(&format!("id:{entry}")).unwrap();
+        app.press("text:one").unwrap();
+        app.wait_until("loaded favorite", GONE_TIMEOUT, |s| {
+            s.selected("id:track-row-like").unwrap_or(false)
+        })
+        .unwrap();
+        app.press("id:track-row-like").unwrap();
+        app.wait_for("text:/favorite write refused/").unwrap();
+        assert!(app.screen().selected("id:track-row-like").unwrap());
+    }
+}
+
+#[test]
+fn shared_plugin_legacy_exports_and_history_stay_scoped_to_the_source() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        export function getSavedAlbums() {return [{id:"first",name:"Record"}]}
+        export function getAlbum() {return {album:{id:"first",name:"Record"},tracks:[]}}
+        export function search() {return {tracks:[{id:"x",name:"Legacy result"}]}}
+        export function toggleLike(id,on) {
+            if (id !== "x" || !on) throw new Error("wrong parameters");
+            throw new Error("legacy rejection");
+        }
+        "#,
+    );
+    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    app.press("id:nav-saved-albums").unwrap();
+    app.wait_for("text:Record").unwrap();
+    app.press("id:desktop-search-input").unwrap();
+    app.press("text:one").unwrap();
+    app.wait_for("text:Legacy result").unwrap();
+    app.press("id:track-row-like").unwrap();
+    app.wait_for("text:/legacy rejection/").unwrap();
+    assert!(!app.screen().selected("id:track-row-like").unwrap());
+    app.press("id:nav-saved-albums").unwrap();
+    app.press("id:nav-search-results").unwrap();
+    app.wait_for("text:Legacy result").unwrap();
+    app.press("id:desktop-back-btn").unwrap();
+    app.wait_for("text:Record").unwrap();
+    app.press("id:desktop-forward-btn").unwrap();
+    app.wait_for("text:Legacy result").unwrap();
+    app.press("id:desktop-source-switcher").unwrap();
+    app.press("id:source-switcher-item-local").unwrap();
+    app.wait_for("id:desktop-source-switcher >> text:本地音乐")
+        .unwrap();
+    assert!(!app.screen().matches("id:nav-search-results").unwrap());
+    assert!(!app.screen().matches("text:Legacy result").unwrap());
+}
+
+#[test]
+fn shared_plugin_episode_actions_are_independent_of_song_likes() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let attempts = 0;
+        const podcast = {id:"channel",name:"Channel"};
+        export function search({kind}) {
+            if (kind === "shows") return {shows:[podcast]};
+            return {tracks:[{id:"song",name:"Song"},{id:"ep",name:"Episode",showId:"channel"}]};
+        }
+        export function likeEpisode({id,on}) {
+            if (id !== "ep" || !on) throw new Error("wrong episode");
+        }
+        export function show() {return {show:podcast,episodes:[]}}
+        export function subscribeShow({id,on}) {
+            if (id !== "channel" || !on) throw new Error("wrong subscription");
+            if (++attempts === 1) throw new Error("subscription rejected");
+            podcast.subscribed = on;
+        }
+        "#,
+    );
+    let mut app = start_viewport(1280., 800., Os::Windows, Idiom::Desktop);
+    app.press("id:desktop-search-input").unwrap();
+    app.press("text:one").unwrap();
+    app.wait_for("text:Episode").unwrap();
+    assert_eq!(app.screen().count("id:track-row-like").unwrap(), 1);
+    app.press("id:track-row-like").unwrap();
+    app.wait_until("episode persisted", GONE_TIMEOUT, |_| {
+        PlaybackSession::load().is_ok_and(|s| s.liked_tracks.iter().any(|t| t.id == "ep"))
+    })
+    .unwrap();
+    app.press("id:desktop-main-viewport >> text:播客").unwrap();
+    app.wait_for("text:Channel").unwrap();
+    app.press("text:Channel").unwrap();
+    let subscribe = "id:desktop-main-viewport >> text:订阅播客";
+    app.wait_for(subscribe).unwrap();
+    app.press(subscribe).unwrap();
+    app.wait_for("text:/subscription rejected/").unwrap();
+    assert!(app.screen().matches(subscribe).unwrap());
+    app.press(subscribe).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:已订阅")
+        .unwrap();
+}
+
+#[test]
+fn shared_plugin_playlist_rejection_leaves_the_previous_state_and_allows_retry() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let attempts = 0;
+        export function search({kind}) {
+            return kind === "playlists" ? {playlists:[{id:"p",name:"Collection"}]} : {tracks:[]};
+        }
+        export function playlist() { return {id:"p",name:"Collection",mine:false,saved:false}; }
+        export function savePlaylist({id, on}) {
+            if (id !== "p" || !on) throw new Error("unexpected write");
+            if (++attempts === 1) throw new Error("save was rejected");
+        }
+    "#,
+    );
+    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    app.press("id:desktop-search-input").unwrap();
+    app.press("text:one").unwrap();
+    app.press("id:desktop-main-viewport >> text:歌单").unwrap();
+    app.wait_for("text:Collection").unwrap();
+    app.press("text:Collection").unwrap();
+    let save = "id:desktop-main-viewport >> text:收藏歌单";
+    app.wait_for(save).unwrap();
+    app.press(save).unwrap();
+    app.wait_for("text:/save was rejected/").unwrap();
+    assert!(app.screen().matches(save).unwrap());
+    app.press(save).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:已收藏歌单")
+        .unwrap();
+}
+
+#[test]
+fn shared_plugin_empty_tab_can_retry_and_uses_only_visible_items_for_paging() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let attempts = 0;
+        export function album(){return {}}
+        export function search({kind,offset}) {
+            const albums = [{id:"a",name:"Related"}];
+            if (kind === "albums") return {albums};
+            if (++attempts <= 2) return {tracks:[],albums,more:true};
+            if (offset !== attempts-3) throw new Error("wrong offset");
+            return {tracks:[{id:String(offset),name:"Song "+offset}],albums,more:offset===0};
+        }
+        "#,
+    );
+    let mut app = start_viewport(390., 844., Os::Android, Idiom::Phone);
+    app.press("id:phone-search-btn").unwrap();
+    app.press("text:one").unwrap();
+    app.wait_for("未找到匹配结果").unwrap();
+    assert!(!app.screen().matches("搜索失败").unwrap());
+    app.press("text:专辑").unwrap();
+    app.wait_for("text:Related").unwrap();
+    app.press("text:单曲").unwrap();
+    app.wait_for("未找到匹配结果").unwrap();
+    app.press("role:button[重试]").unwrap();
+    app.wait_for("text:Song 0").unwrap();
+    app.press("id:search-load-more-btn").unwrap();
+    app.wait_for("text:Song 1").unwrap();
+    assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
+}
+
+#[test]
+fn shared_plugin_history_restores_terms_and_pages_without_duplicate_calls() {
+    let guard = IsolatedStateGuard::acquire();
+    seed_capability_source(
+        &guard,
+        r#"
+        let calls=0;
+        export function playlist(){return {}}
+        export function search({query,kind,offset}){
+            if(kind==="playlists") return {playlists:[{id:"p",name:"A collection"}]};
+            return {tracks:[{id:String(offset),name:query+" call "+(++calls)}],more:offset===0};
+        }
+    "#,
+    );
+    let mut app = start_viewport(1280., 800., Os::Linux, Idiom::Desktop);
+    app.press("id:desktop-search-input").unwrap();
+    app.press("text:one").unwrap();
+    app.wait_for("id:track-row >> text:one call 1").unwrap();
+    assert!(!app.screen().matches("id:track-row-like").unwrap());
+    app.press("id:search-load-more-btn").unwrap();
+    app.wait_for("id:track-row >> text:one call 2").unwrap();
+    app.press("id:desktop-main-viewport >> text:歌单").unwrap();
+    app.wait_for("text:A collection").unwrap();
+    app.press("id:desktop-main-viewport >> text:单曲").unwrap();
+    app.wait_for("text:one call 2").unwrap();
+    app.type_text("id:desktop-search-input", "x").unwrap();
+    app.submit("id:desktop-search-input").unwrap();
+    app.wait_for("text:onex call 3").unwrap();
+    app.press("id:desktop-back-btn").unwrap();
+    app.wait_for("text:one call 2").unwrap();
+    assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
+    app.press("id:desktop-forward-btn").unwrap();
+    app.wait_for("text:onex call 3").unwrap();
+    app.submit("id:search-page-input").unwrap();
+    app.wait_for("text:onex call 4").unwrap();
+}
+
 fn seed_plugin_search_history(guard: &IsolatedStateGuard) {
     let dir = guard.plugins_dir.path.join("history-search");
     fs::create_dir_all(&dir).unwrap();

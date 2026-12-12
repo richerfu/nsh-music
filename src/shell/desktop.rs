@@ -406,7 +406,7 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: std::rc::Rc<dyn
     let tray_track_meta = computed(move || {
         store.current_track.with(|t| {
             t.as_ref().map(|tr| {
-                let liked = store.is_liked(&tr.id);
+                let liked = store.track_is_liked(tr);
                 (tr.name.clone(), tr.artist_names(), liked)
             })
         })
@@ -519,7 +519,7 @@ pub fn install_desktop_menu_and_tray(store: AppStore, show_main: std::rc::Rc<dyn
             MenuItem::separator(),
             MenuItem::new(like_label)
                 .checked(is_liked)
-                .disabled(!has_track)
+                .disabled(!store.can_like_current())
                 .on_select(move || store.toggle_like_current()),
             MenuItem::new(store.t("player.shuffle").to_string())
                 .checked(shuffle_on)
@@ -625,6 +625,9 @@ pub(super) fn register_desktop_shortcuts(store: AppStore) {
             },
             move |_| {
                 if store.modal_belongs_to(AppWindow::Main) {
+                    return;
+                }
+                if !untracked(|| store.active_can("search")) {
                     return;
                 }
                 store.close_now_playing();
@@ -995,7 +998,10 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
                         )
                     }),
                 )
-                .child(sidebar_search_area(store, search_ref, collapsed)),
+                .child(when(
+                    move || store.active_can("search"),
+                    move || sidebar_search_area(store, search_ref, collapsed),
+                )),
         )
         // Scrollable capability-gated navigation & playlist sections.
         .child(
@@ -1057,8 +1063,35 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
                         move || !collapsed.get(),
                         move || desktop_plugin_nav_section(store),
                     ))
+                    .child(when(
+                        move || {
+                            store.active_can("search")
+                                && store.search_query.with(|q| !q.trim().is_empty())
+                        },
+                        move || {
+                            sidebar_nav_item(
+                                store,
+                                Icon::Search,
+                                "nav.search_results",
+                                Route::Search,
+                                "nav-search-results",
+                            )
+                        },
+                    ))
                     // Library section.
                     .child(sidebar_section_label(store, "nav.library", collapsed))
+                    .child(when(
+                        move || store.active_can("savedAlbums"),
+                        move || {
+                            sidebar_nav_item(
+                                store,
+                                Icon::Disc,
+                                "nav.saved_albums",
+                                Route::SavedAlbums,
+                                "nav-saved-albums",
+                            )
+                        },
+                    ))
                     .child(when(
                         move || {
                             store.active_can("liked")
@@ -1095,7 +1128,7 @@ fn desktop_sidebar(store: AppStore, search_ref: ElementRef, sidebar_header_h: Si
                     ))
                     // Collapsible My Playlists & Saved Playlists when expanded.
                     .child(when(
-                        move || !collapsed.get(),
+                        move || !collapsed.get() && store.has_playlists(),
                         move || desktop_playlists_sections(store),
                     )),
             ),
@@ -1473,29 +1506,33 @@ fn sidebar_nav_item(
                 .border_1()
                 .border_color(theme::border)
                 .child(
-                    text(move || store.t(label_key))
+                    text(move || store.nav_label(label_key))
                         .text_size(px(font_size::CAPTION))
                         .text_color(theme::popover_fg),
                 ),
         )
-        .accessibility_label(move || Some(store.t(label_key)))
+        .accessibility_label(move || Some(store.nav_label(label_key)))
         .on_press(move || store.navigate(target.clone()))
         .h(px(34.0))
         .px_2p5()
         .flex_row()
         .gap_2p5()
         .style_when(collapsed, |s| s.justify_center().px_0())
-        .child(icon_reactive(glyph, 17.0, move || {
-            if active.get() {
-                theme::selected_fg()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(icon_reactive(
+            move || super::nav_icon(store, label_key, glyph),
+            17.0,
+            move || {
+                if active.get() {
+                    theme::selected_fg()
+                } else {
+                    theme::muted_fg()
+                }
+            },
+        ))
         .child(when(
             move || !collapsed.get(),
             move || {
-                text(move || store.t(label_key))
+                text(move || store.nav_label(label_key))
                     .flex_1()
                     .min_w(px(0.0))
                     .number_of_lines(1)
@@ -1545,13 +1582,17 @@ fn desktop_plugin_nav_section(store: AppStore) -> impl IntoElement {
                         .px_2p5()
                         .flex_row()
                         .gap_2p5()
-                        .child(icon_reactive(Icon::Compass, 16.0, move || {
-                            if active.get() {
-                                theme::selected_fg()
-                            } else {
-                                theme::muted_fg()
-                            }
-                        }))
+                        .child(icon_reactive(
+                            move || item.with(|i| Icon::from_nav(&i.icon, Icon::Compass)),
+                            16.0,
+                            move || {
+                                if active.get() {
+                                    theme::selected_fg()
+                                } else {
+                                    theme::muted_fg()
+                                }
+                            },
+                        ))
                         .child(
                             text(move || item.with(|i| SharedString::from(i.title.clone())))
                                 .flex_1()
@@ -2033,7 +2074,7 @@ fn desktop_player_bar(store: AppStore) -> View {
     let track_liked = computed(move || {
         store
             .current_track
-            .with(|t| t.as_ref().is_some_and(|tr| store.is_liked(&tr.id)))
+            .with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
     });
 
     // Narrow memo so Play/Pause toggles and 60ms `position_ms` ticks never rebuild artist links.
@@ -2233,19 +2274,22 @@ fn desktop_player_bar(store: AppStore) -> View {
                             }
                         })),
                 )
-                .child(when(has_track, move || {
-                    heart_button(
-                        track_liked,
-                        move || {
-                            if track_liked.get() {
-                                store.t("player.unlike")
-                            } else {
-                                store.t("player.like")
-                            }
-                        },
-                        move || store.toggle_like_current(),
-                    )
-                })),
+                .child(when(
+                    move || store.can_like_current(),
+                    move || {
+                        heart_button(
+                            track_liked,
+                            move || {
+                                if track_liked.get() {
+                                    store.t("player.unlike")
+                                } else {
+                                    store.t("player.like")
+                                }
+                            },
+                            move || store.toggle_like_current(),
+                        )
+                    },
+                )),
         )
         // Center: transport controls + smoke-mode scrubber (smoke paused while Now Playing covers bar).
         .child(
@@ -2700,7 +2744,7 @@ fn resolve_route_title(store: AppStore) -> SharedString {
                     .map(|p| SharedString::from(p.name.clone()))
             })
             .unwrap_or_else(|| store.t("settings.section.plugins")),
-        other => store.t(other.title_key()),
+        other => store.nav_label(other.title_key()),
     }
 }
 
