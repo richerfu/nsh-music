@@ -557,6 +557,7 @@ pub struct AppStore {
     pub nav_forward: Signal<Vec<Route>>,
     pub page_scrolled: Signal<bool>,
     pub sidebar_collapsed: Signal<bool>,
+    pub pad_sidebar_expanded: Signal<bool>,
     pub mobile_drawer_open: Signal<bool>,
 
     // Sources & plugins
@@ -1026,6 +1027,7 @@ impl AppStore {
             nav_forward: signal(Vec::new()),
             page_scrolled: signal(false),
             sidebar_collapsed: signal(false),
+            pad_sidebar_expanded: signal(false),
             mobile_drawer_open: signal(false),
 
             active_source_id: signal(initial_source_id.clone()),
@@ -3447,6 +3449,12 @@ impl AppStore {
     }
 
     pub fn toggle_play(&self) {
+        // Keyboard shortcuts and system media commands bypass disabled buttons.
+        if self.current_track.with_untracked(Option::is_none)
+            && self.queue.with_untracked(Vec::is_empty)
+        {
+            return;
+        }
         let currently_playing = self.is_playing.get_untracked();
         if !currently_playing {
             let status = self.playback_status.get_untracked();
@@ -7553,6 +7561,7 @@ impl AppStore {
             nav_forward: signal(Vec::new()),
             page_scrolled: signal(false),
             sidebar_collapsed: signal(false),
+            pad_sidebar_expanded: signal(false),
             mobile_drawer_open: signal(false),
 
             active_source_id: signal(LocalMusicSource::SOURCE_ID.to_owned()),

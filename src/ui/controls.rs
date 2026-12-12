@@ -188,7 +188,7 @@ pub fn play_pause_button_buffering(
     diameter: f32,
     label: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> ButtonElement {
     let playing_rx = playing.into_reactive();
     let buffering_rx = buffering.into_reactive();
     let label_rx = label.into_reactive();
@@ -232,6 +232,7 @@ pub fn play_pause_button_buffering(
         .duration(move || motion::transition_ms(160.0))
         .hover(|s| s.bg(theme::primary_hover))
         .active(|s| s.scale(motion::press_scale))
+        .disabled_style(|s| s.opacity(0.38))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(
             when(
@@ -273,7 +274,7 @@ pub fn heart_button(
     liked: impl IntoReactive<bool>,
     label: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> ButtonElement {
     let liked_rx = liked.into_reactive();
     let label_rx = label.into_reactive();
     let scale = animated_value(1.0);
@@ -308,6 +309,7 @@ pub fn heart_button(
         .bg(colors::TRANSPARENT)
         .hover(|s| s.bg(theme::hover))
         .active(|s| s.bg(theme::press))
+        .disabled_style(|s| s.opacity(0.38))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(
             view()
@@ -635,11 +637,7 @@ pub fn danger_button(
 /// placeholder/caret/selection colors.
 pub fn styled_input(value: Signal<String>, placeholder: impl IntoReactive<SharedString>) -> Input {
     let ph_rx = placeholder.into_reactive();
-    let field_h = move || match theme::detect_device_form() {
-        DeviceForm::Desktop => px(36.0),
-        DeviceForm::Pad { .. } => px(40.0),
-        DeviceForm::Phone => px(38.0),
-    };
+    let field_h = move || px(theme::detect_device_form().min_touch_target().max(36.0));
     input()
         .value(move || value.get())
         .on_change(move |next: &str| value.set(next.to_owned()))
@@ -829,8 +827,9 @@ pub fn styled_slider(
         .on_change(move |v: &SliderValue| on_change(v.start()))
         .track_style(|s| {
             s.h(move || {
-                if theme::detect_device_form().is_touch() {
-                    px(30.0)
+                let form = theme::detect_device_form();
+                if form.is_touch() {
+                    px(form.min_touch_target())
                 } else {
                     px(22.0)
                 }
@@ -901,13 +900,12 @@ pub fn styled_select(
             .child(
                 button()
                     .accessibility_label(move || Some(label_for_trigger.get()))
-                    .hit_slop(theme::hit_slop_y(4.0))
                     .on_press(move || {
                         motion::haptic_selection();
                         open.set(true);
                     })
                     .w_full()
-                    .min_h(px(36.0))
+                    .min_h(move || px(theme::detect_device_form().min_touch_target()))
                     .px_3()
                     .flex_row()
                     .items_center()
@@ -1086,11 +1084,7 @@ pub fn styled_select(
     let value_for_select = value_rx.clone();
     let value_for_trigger = value_rx;
 
-    let min_h = move || match theme::detect_device_form() {
-        DeviceForm::Desktop => px(36.0),
-        DeviceForm::Pad { .. } => px(40.0),
-        DeviceForm::Phone => px(36.0),
-    };
+    let min_h = move || px(theme::detect_device_form().min_touch_target().max(36.0));
 
     select()
         .items(items)
@@ -1138,7 +1132,7 @@ pub fn styled_select(
             view()
                 .w_full()
                 .min_w(px(0.0))
-                .min_h(px(if touch { 42.0 } else { 32.0 }))
+                .min_h(px(theme::detect_device_form().min_touch_target()))
                 .px_3()
                 .py(px(if touch { 10.0 } else { 8.0 }))
                 .flex_row()
@@ -1193,42 +1187,65 @@ pub fn styled_select(
         .into_element()
 }
 
-/// Source switcher capsule pill used in headers, sidebars, and search bars.
-/// On touch devices, preserves a `>= 44pt` transparent outer hit-box wrapping a
-/// sleek `32pt` visible capsule with status dot, label, and chevron.
+/// Shared selection feedback for navigation rows. A pointer hovering the
+/// current destination must not erase the selection.
+pub(crate) fn navigation_button(active: Memo<bool>) -> ButtonElement {
+    button()
+        .selected(active)
+        .w_full()
+        .items_center()
+        .rounded(px(radius::CONTROL))
+        .bg(move || {
+            if active.get() {
+                theme::selected()
+            } else {
+                colors::TRANSPARENT
+            }
+        })
+        .transition_colors()
+        .duration(move || motion::transition_ms(140.0))
+        .hover(move |s| {
+            s.bg(move || {
+                if active.get() {
+                    theme::selected()
+                } else {
+                    theme::hover()
+                }
+            })
+        })
+        .active(|s| s.bg(theme::press).scale(motion::press_scale))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+}
+
+pub(crate) fn idle_artwork() -> View {
+    view()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .bg(theme::muted)
+        .child(icon(Icon::Disc, 20.0, colors::FAINT_FOREGROUND))
+}
+
+/// A compact source selector with a full touch target. Its highlight indicates
+/// an open chooser. The current source is marked inside the chooser.
 pub fn source_pill(
     name: impl IntoReactive<SharedString>,
-    active: impl IntoReactive<bool>,
+    open: impl IntoReactive<bool>,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
-    let active_rx = active.into_reactive();
-    let active_dot = active_rx.clone();
-    let active_bg = active_rx.clone();
-    let active_border = active_rx.clone();
-    let active_fg = active_rx.clone();
-    let active_chev = active_rx.clone();
-
+    let open = open.into_reactive();
+    let expanded = open.clone();
+    let border = open.clone();
     button()
         .group()
-        .selected(move || active_rx.get())
+        .selected(move || expanded.get())
         .on_press(move || {
             motion::haptic_selection();
             on_press();
         })
-        .min_h(move || {
-            if theme::detect_device_form().is_touch() {
-                px(44.0)
-            } else {
-                px(30.0)
-            }
-        })
-        .min_w(move || {
-            if theme::detect_device_form().is_touch() {
-                px(44.0)
-            } else {
-                px(0.0)
-            }
-        })
+        .min_h(move || px(theme::detect_device_form().min_touch_target()))
+        .min_w(px(44.0))
+        .flex_shrink(1.0)
         .justify_center()
         .rounded_full()
         .bg(colors::TRANSPARENT)
@@ -1238,28 +1255,23 @@ pub fn source_pill(
         .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(
             view()
-                .h(move || match theme::detect_device_form() {
-                    DeviceForm::Phone => px(28.0),
-                    DeviceForm::Pad { .. } => px(32.0),
-                    DeviceForm::Desktop => px(30.0),
-                })
+                .min_h(px(32.0))
                 .px_2p5()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap_1p5()
                 .rounded_full()
                 .border_1()
                 .border_color(move || {
-                    if active_border.get() {
-                        theme::primary().opacity(0.32)
+                    if border.get() {
+                        theme::ring()
                     } else {
                         theme::border()
                     }
                 })
                 .bg(move || {
-                    if active_bg.get() {
-                        theme::primary_soft()
+                    if open.get() {
+                        theme::selected()
                     } else {
                         theme::card()
                     }
@@ -1267,53 +1279,18 @@ pub fn source_pill(
                 .transition_colors()
                 .duration(move || motion::transition_ms(140.0))
                 .group_hover(|s| s.bg(theme::accent))
+                .child(icon(Icon::Music, 16.0, colors::PRIMARY))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
+                    text(name)
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
-                        .child(
-                            view()
-                                .size(px(6.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(move || {
-                                    if active_dot.get() {
-                                        theme::primary()
-                                    } else {
-                                        theme::ok()
-                                    }
-                                }),
-                        )
-                        .child(
-                            text(name)
-                                .number_of_lines(1)
-                                .text_size(move || {
-                                    if theme::detect_device_form().is_touch() {
-                                        px(font_size::CAPTION)
-                                    } else {
-                                        px(font_size::SUBTITLE)
-                                    }
-                                })
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || {
-                                    if active_fg.get() {
-                                        theme::primary()
-                                    } else {
-                                        theme::fg()
-                                    }
-                                }),
-                        ),
+                        .flex_grow(1.0)
+                        .number_of_lines(1)
+                        .text_size(px(font_size::SUBTITLE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg),
                 )
-                .child(icon_reactive(Icon::ChevronDown, 12.0, move || {
-                    if active_chev.get() {
-                        theme::primary().opacity(0.8)
-                    } else {
-                        theme::muted_fg()
-                    }
-                })),
+                .child(icon(Icon::ChevronDown, 12.0, colors::MUTED_FOREGROUND)),
         )
 }
 
@@ -1361,6 +1338,64 @@ fn compat_badge_labeled(
                 .text_size(px(font_size::MICRO))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg_col),
+        )
+}
+
+/// The local library's empty artwork echoes the record behind Daily Mix.
+/// It is decorative and has no playback or frame subscriptions.
+pub(crate) fn record_sleeve() -> View {
+    view()
+        .w(px(120.0))
+        .h(px(88.0))
+        .pointer_events(PointerEvents::None)
+        .justify_center()
+        .child(
+            canvas(|| {
+                let vinyl = color(theme::np_bg());
+                let paper = color(theme::np_fg());
+                let sheen =
+                    CanvasGradient::linear(point(px(52.0), px(6.0)), point(px(100.0), px(82.0)))
+                        .add_color_stop(percentage(0.0), vinyl)
+                        .add_color_stop(percentage(0.4), vinyl.lighten(0.20))
+                        .add_color_stop(percentage(0.7), vinyl.lighten(0.04))
+                        .add_color_stop(percentage(1.0), vinyl.lighten(0.13));
+                let mut p = Painter::new()
+                    .fill_style(sheen)
+                    .begin_path()
+                    .arc(76.0, 44.0, 38.0, 0.0, TAU)
+                    .fill()
+                    .stroke_color(paper.alpha(0.15))
+                    .line_width(0.8);
+                for r in [18.0, 21.0, 23.0, 27.0, 29.0, 32.0, 36.0, 38.0] {
+                    p = p.begin_path().arc(76.0, 44.0, r, 0.0, TAU).stroke();
+                }
+                p.fill_color(color(theme::primary()))
+                    .begin_path()
+                    .arc(76.0, 44.0, 13.0, 0.0, TAU)
+                    .fill()
+            })
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            view()
+                .ml_1p5()
+                .size(px(76.0))
+                .rounded(px(radius::CONTROL))
+                .bg(theme::primary)
+                .items_center()
+                .justify_center()
+                .child(
+                    view()
+                        .size(px(56.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(move || theme::primary_fg().opacity(0.35))
+                        .bg(move || theme::primary_fg().opacity(0.12))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Music, 32.0, colors::PRIMARY_FOREGROUND)),
+                ),
         )
 }
 
@@ -1441,14 +1476,9 @@ fn empty_state_inner(
         )
         .child(
             text(title)
+                .role(AccessibilityRole::Header)
                 .text_center()
-                .text_size(move || {
-                    if theme::detect_device_form().is_phone() {
-                        px(15.0)
-                    } else {
-                        px(font_size::HEADING)
-                    }
-                })
+                .text_size(px(font_size::HEADING))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::fg),
         )
@@ -1456,13 +1486,7 @@ fn empty_state_inner(
             text(subtitle)
                 .max_w(px(340.0))
                 .text_center()
-                .text_size(move || {
-                    if theme::detect_device_form().is_phone() {
-                        px(12.5)
-                    } else {
-                        px(font_size::SUBTITLE)
-                    }
-                })
+                .text_size(px(font_size::BODY))
                 .text_color(theme::muted_fg),
         )
         .children(actions.map(|a| a.pt_1()))

@@ -425,6 +425,7 @@ fn source_switcher_modal(store: AppStore) -> View {
 
                 button()
                     .test_id(&format!("source-switcher-item-{source_id}"))
+                    .selected(is_active)
                     .on_press(move || {
                         dismiss_keyboard();
                         motion::haptic_selection();
@@ -472,6 +473,8 @@ fn source_switcher_modal(store: AppStore) -> View {
                                     .gap_2()
                                     .child(
                                         text(display_name)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.0))
                                             .number_of_lines(1)
                                             .text_size(px(font_size::BODY))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -565,19 +568,7 @@ pub(crate) fn compat_level_label(
 
 /// Computes the reactive responsive column count using `form.card_columns(...)`.
 pub(crate) fn grid_columns(store: AppStore, form: DeviceForm) -> u16 {
-    let win_w = window().width.0;
-    let sidebar_w = match form {
-        DeviceForm::Desktop => {
-            if store.sidebar_collapsed.get() {
-                68.0
-            } else {
-                240.0
-            }
-        }
-        DeviceForm::Pad { landscape: true } => 76.0,
-        DeviceForm::Pad { landscape: false } | DeviceForm::Phone => 0.0,
-    };
-    let content_w = (win_w - sidebar_w).max(320.0);
+    let content_w = crate::shell::workspace_width(store, form);
     form.card_columns(content_w) as u16
 }
 
@@ -636,7 +627,7 @@ pub(crate) fn shimmer_track_list(count: usize) -> View {
         list = list.child(
             view()
                 .w_full()
-                .h(px(50.0))
+                .h(move || px(theme::detect_device_form().track_row_height()))
                 .px_2p5()
                 .flex_row()
                 .items_center()
@@ -825,7 +816,10 @@ fn page_scroll_inner(form: DeviceForm, content: View, pull_refresh: Option<PullR
                 .self_center()
                 .pl(move || {
                     px(pad_x
-                        + if form.is_desktop() {
+                        + if matches!(
+                            form,
+                            DeviceForm::Desktop | DeviceForm::Pad { landscape: true }
+                        ) {
                             0.0
                         } else {
                             safe_area().left.0
@@ -1255,13 +1249,13 @@ pub(crate) fn lazy_more_menu_button(
     build_actions: impl Fn() -> Vec<ContextMenuAction> + 'static,
 ) -> impl IntoElement {
     let a11y_rx = a11y_label.into_reactive();
-    let visual_size = if form.is_pad() { 36.0 } else { 32.0 };
-    let slop = ((form.min_touch_target() - visual_size) * 0.5).max(0.0);
+    let target = form.min_touch_target();
     let trigger = view()
+        .test_id("track-more-btn")
         .role(AccessibilityRole::Button)
         .label(move || a11y_rx.get())
-        .hit_slop(EdgeInsets::all(px(slop)))
-        .size(px(visual_size))
+        .size(px(target))
+        .flex_shrink_0()
         .rounded_full()
         .items_center()
         .justify_center()
@@ -1297,6 +1291,14 @@ pub(crate) fn virtual_track_list(
 ) -> View {
     let total = tracks.len();
     let row_h = form.track_row_height();
+    // A fixed album lane would squeeze the title and lossless badge in narrow splits.
+    let show_album_col = computed(move || {
+        show_album
+            && (form.is_desktop()
+                || (matches!(form, DeviceForm::Pad { landscape: true })
+                    && crate::shell::workspace_width(store, form)
+                        >= theme::layout::WIDE_PAD_CONTENT))
+    });
     let can_move = editable_playlist_id.is_some() && store.active_can("movePlaylistTrack");
     let can_remove = editable_playlist_id.is_some() && store.active_can("removeFromPlaylist");
     let has_inline_edit = editable_playlist_id.is_some() && (can_move || can_remove);
@@ -1425,7 +1427,10 @@ pub(crate) fn virtual_track_list(
             .accessibility_label(move || {
                 let name =
                     tr_memo.with(|t| t.as_ref().map(|tr| tr.name.clone()).unwrap_or_default());
-                Some(SharedString::from(format!("Play {name}")))
+                Some(SharedString::from(format!(
+                    "{} {name}",
+                    store.t("player.play")
+                )))
             })
             .on_press(move || play_leading())
             .min_h(px(form.min_touch_target()))
@@ -1462,7 +1467,11 @@ pub(crate) fn virtual_track_list(
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .number_of_lines(1)
-                .text_size(px(font_size::BODY))
+                .text_size(px(if form.is_touch() {
+                    font_size::BODY_MOBILE
+                } else {
+                    font_size::BODY
+                }))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if is_active.get() {
@@ -1514,12 +1523,7 @@ pub(crate) fn virtual_track_list(
             .child(title_btn)
             .child(artists_row);
 
-        let show_album_col = show_album
-            && matches!(
-                form,
-                DeviceForm::Desktop | DeviceForm::Pad { landscape: true }
-            );
-        let album_col = show_album_col.then(|| {
+        let album_col = when(show_album_col, move || {
             view()
                 .test_id("track-row-album")
                 .w(px(180.0))
@@ -1654,68 +1658,23 @@ pub(crate) fn virtual_track_list(
             )
         });
 
-        let trailing_like: AnyElement = if is_phone {
-            let scale = animated_value(1.0);
-            let was_liked = stored(untracked(|| is_liked.get()));
-            effect(move || {
-                let now = is_liked.get();
-                if was_liked.replace(now) != now && now {
-                    motion::pulse_pop(&scale);
-                }
-            });
-            button()
-                .selected(is_liked)
-                .accessibility_label(move || Some(store.t("player.like")))
-                .on_press(move || {
-                    motion::haptic_light();
-                    if let Some(tr) = tracks_like.get(at.index()).cloned() {
-                        store.toggle_like(tr);
-                    }
+        // Adjacent physical targets avoid overlapping hit slop on touch screens.
+        let trailing_like = heart_button(
+            is_liked,
+            move || {
+                store.t(if is_liked.get() {
+                    "player.unlike"
+                } else {
+                    "player.like"
                 })
-                .hit_slop(EdgeInsets::all(px(6.0)))
-                .size(px(32.0))
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(colors::TRANSPARENT)
-                .active(|s| s.bg(theme::press))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-                .child(
-                    view()
-                        .pointer_events(PointerEvents::None)
-                        .bind_scale(&scale)
-                        .child(crate::ui::icon_reactive(
-                            move || {
-                                if is_liked.get() {
-                                    Icon::HeartFilled
-                                } else {
-                                    Icon::Heart
-                                }
-                            },
-                            16.0,
-                            move || {
-                                if is_liked.get() {
-                                    theme::primary()
-                                } else {
-                                    theme::muted_fg()
-                                }
-                            },
-                        )),
-                )
-                .into_element()
-        } else {
-            heart_button(
-                is_liked,
-                move || store.t("player.like"),
-                move || {
-                    if let Some(tr) = tracks_like.get(at.index()).cloned() {
-                        store.toggle_like(tr);
-                    }
-                },
-            )
-            .into_element()
-        };
+            },
+            move || {
+                if let Some(tr) = tracks_like.get(at.index()).cloned() {
+                    store.toggle_like(tr);
+                }
+            },
+        )
+        .test_id("track-row-like");
 
         let trailing = view()
             .flex_row()
@@ -1742,6 +1701,7 @@ pub(crate) fn virtual_track_list(
             .children(inline_edit_controls);
 
         let row_view = view()
+            .test_id("track-row")
             .w_full()
             .min_h(px(row_h))
             .px(px(if is_phone { 6.0 } else { 10.0 }))
@@ -1770,7 +1730,7 @@ pub(crate) fn virtual_track_list(
             .active(|s| s.bg(theme::press))
             .child(leading_btn)
             .child(title_col)
-            .children(album_col)
+            .child(album_col)
             .child(trailing);
 
         lazy_context_menu(row_view, move || {
@@ -1800,17 +1760,17 @@ pub(crate) fn virtual_track_list(
         .bg(theme::card)
         .border_1()
         .border_color(theme::border)
-        .children((!form.is_phone()).then(|| track_table_header(store, form, show_album)))
+        .children((!form.is_phone()).then(|| track_table_header(store, form, show_album_col)))
         .child(list)
 }
 
 /// Optional desktop column header bar placed above track tables.
-pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: bool) -> View {
+fn track_table_header(store: AppStore, form: DeviceForm, show_album_col: Memo<bool>) -> View {
     if form.is_phone() {
         return view();
     }
     let like_btn_w = form.min_touch_target();
-    let more_btn_w = if form.is_pad() { 36.0 } else { 32.0 };
+    let more_btn_w = form.min_touch_target();
     view()
         .w_full()
         .px_2p5()
@@ -1842,22 +1802,15 @@ pub(crate) fn track_table_header(store: AppStore, form: DeviceForm, show_album: 
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted_fg),
         )
-        .children(
-            (show_album
-                && matches!(
-                    form,
-                    DeviceForm::Desktop | DeviceForm::Pad { landscape: true }
-                ))
-            .then(|| {
-                text(move || store.t("track.column.album"))
-                    .w(px(180.0))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_size(px(font_size::MICRO))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::muted_fg)
-            }),
-        )
+        .child(when(show_album_col, move || {
+            text(move || store.t("track.column.album"))
+                .w(px(180.0))
+                .flex_shrink_0()
+                .pr_3()
+                .text_size(px(font_size::MICRO))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::muted_fg)
+        }))
         .child(
             view()
                 .flex_row()

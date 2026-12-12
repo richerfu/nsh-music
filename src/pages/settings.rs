@@ -850,7 +850,7 @@ fn settings_nav_item(
     let glyph = section_icon(section);
     let title_key = section.title_key();
 
-    button()
+    crate::ui::controls::navigation_button(is_selected)
         .test_id(desktop_nav_test_id(section))
         .on_press(move || {
             filter_query.set(String::new());
@@ -862,36 +862,15 @@ fn settings_nav_item(
                 store.refresh_sources();
             }
         })
-        .w_full()
         .min_h(px(if touch_sized { 44.0 } else { 32.0 }))
         .px_2p5()
         .py_1()
         .flex_row()
-        .items_center()
         .justify_start()
         .gap_2p5()
-        .rounded(px(radius::CONTROL))
-        .bg(move || {
-            if is_selected.get() {
-                theme::selected()
-            } else {
-                colors::TRANSPARENT
-            }
-        })
-        .transition_colors()
-        .duration(move || motion::transition_ms(120.0))
-        .hover(move |s| {
-            s.bg(if is_selected.get() {
-                theme::selected()
-            } else {
-                theme::hover()
-            })
-        })
-        .active(|s| s.bg(theme::press))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
         .child(crate::ui::icon_reactive(glyph, 15.0, move || {
             if is_selected.get() {
-                theme::primary()
+                theme::selected_fg()
             } else {
                 theme::muted_fg()
             }
@@ -907,6 +886,7 @@ fn settings_nav_item(
                     font_size::SUBTITLE
                 }))
                 .font_weight(FontWeight::MEDIUM)
+                .style_when(is_selected, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if is_selected.get() {
                         theme::fg()
