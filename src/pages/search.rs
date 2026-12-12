@@ -3,14 +3,12 @@
 //!   single outer focus-ring container — zero double nested borders)
 //! - Compact single-row Desktop results header (`“{query}”` + `搜索 · N 首歌曲`
 //!   and sleek inline input) keeping segmented tabs & track table immediately
-//!   above the fold (suppressing inline suggestion pill wall on Desktop while
-//!   results show; sidebar popover handles Desktop suggestions)
+//!   above the fold. The sidebar popover owns Desktop suggestions.
 //! - CJK composition-safe input (`on_composition_change`), capability-gated
 //!   tabs, virtualized track table (`ListViewport::Parent`), `240px` artwork,
 //!   and shimmer loading placeholders.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use nsh_base::{input, tab, tabs};
 use nsh_core::prelude::*;
@@ -23,8 +21,8 @@ use crate::pages::{
 use crate::state::{AppStore, Route};
 use crate::ui::theme::{colors, font_size, radius};
 use crate::ui::{
-    DeviceForm, Elevated, Elevation, Icon, empty_state, ghost_button, icon, icon_button_sized,
-    loading_spinner, media_card, pill_button, section_header, theme,
+    DeviceForm, Elevated, Elevation, Icon, empty_state, empty_state_with_actions, ghost_button,
+    icon, icon_button_sized, loading_spinner, media_card, pill_button, section_header, theme,
 };
 
 const SEARCH_TABS: &[(SearchKind, &str, &str)] = &[
@@ -45,7 +43,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
     let composing = signal(false);
     let last_synced = stored(initial);
 
-    // User typing in draft -> live `store.update_search_query` + debounced search.
+    // Only committed text should start the search debounce.
     effect(move || {
         let q = draft.get();
         if composing.get() {
@@ -55,23 +53,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
             return;
         }
         last_synced.replace(q.clone());
-        store.update_search_query_opts(q.clone(), !form.is_desktop());
-
-        if q.trim().is_empty() {
-            return;
-        }
-
-        store.search_loading.set(true);
-        let source_gen = store.source_gen.get_untracked();
-        spawn(async move {
-            timer(Duration::from_millis(260)).await;
-            if store.source_gen.get_untracked() != source_gen {
-                return;
-            }
-            if !composing.get_untracked() && draft.with_untracked(|cur| cur == &q) {
-                store.search(&q);
-            }
-        });
+        store.edit_search_page(&q, !form.is_desktop());
     });
 
     // External update to `store.search_query` -> mirror into draft cleanly.
@@ -154,7 +136,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     .on_change(move |val: &str| draft.set(val.to_owned()))
                     .on_focus(move || {
                         if form.is_desktop() {
-                            store.search_suggest_open.set(false);
+                            store.dismiss_search_suggestions();
                         }
                     })
                     .placeholder(move || store.t("search.placeholder").to_string())
@@ -178,7 +160,6 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                             last_synced.replace(cur.clone());
                             cur
                         };
-                        store.update_search_query_opts(query.clone(), !form.is_desktop());
                         store.search(&query);
                     })
                     .flex_1()
@@ -311,18 +292,15 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
             .child(build_search_field(false))
     };
 
-    // Live source suggestions:
-    // - Suppressed on Desktop when results are showing (sidebar combobox handles Desktop suggestions).
-    // - Shown cleanly on Phone/Pad only while actively editing (`search_suggest_open`).
+    // Sidebar drafts can have suggestions even while the results page is idle.
     let live_suggestions_bar = view().w_full().child(dynamic(move || {
-        let suggest_open = store.search_suggest_open.get();
+        if form.is_desktop() || !store.search_suggest_open.get() {
+            return view().into_element();
+        }
         let suggestions = store.search_suggestions.get();
-        let has_query = store.search_query.with(|q| !q.trim().is_empty());
-        let is_desktop = form.is_desktop();
 
         untracked(move || {
-            if suggestions.is_empty() || (is_desktop && has_query) || (!is_desktop && !suggest_open)
-            {
+            if suggestions.is_empty() {
                 return view().into_element();
             }
             let mut pills = view()
@@ -437,6 +415,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
         let query = store.search_query.get();
         let tab_kind = store.search_tab.get();
         let loading = store.search_loading.get();
+        let error = store.search_error.get();
         let results = store.search_results.get();
         let recent = store.recent_searches.get();
 
@@ -452,6 +431,21 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     SearchKind::Artists => shimmer_card_grid(store, form, 6, true).into_element(),
                     _ => shimmer_card_grid(store, form, 6, false).into_element(),
                 };
+            }
+
+            if results.is_empty()
+                && let Some(message) = error.as_ref()
+            {
+                return empty_state_with_actions(
+                    Icon::Info,
+                    move || store.t("search.failed"),
+                    SharedString::from(message.clone()),
+                    view().child(ghost_button(
+                        move || store.t("common.retry"),
+                        move || store.retry_search(),
+                    )),
+                )
+                .into_element();
             }
 
             let results_view: AnyElement = match tab_kind {
@@ -637,11 +631,30 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                 .w_full()
                 .gap_3()
                 .child(results_view)
+                .children(error.map(|message| {
+                    view()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(SharedString::from(message))
+                                .text_center()
+                                .text_size(px(font_size::BODY))
+                                .text_color(theme::muted_fg),
+                        )
+                        .child(ghost_button(
+                            move || store.t("common.retry"),
+                            move || store.retry_search(),
+                        ))
+                }))
                 .child(pagination_footer(
                     store,
                     form,
                     "search-load-more-btn",
-                    move || store.search_results.with(|r| r.more),
+                    move || {
+                        store.search_error.with(Option::is_none)
+                            && store.search_results.with(|r| r.more)
+                    },
                     move || store.search_loading_more.get(),
                     move || store.load_more_search(),
                 ))

@@ -620,6 +620,8 @@ pub struct AppStore {
     pub search_tab: Signal<SearchKind>,
     pub search_results: Signal<SearchResult>,
     pub search_loading: Signal<bool>,
+    pub search_error: Signal<Option<String>>,
+    pub sidebar_query: Signal<String>,
     pub search_loading_more: Signal<bool>,
     pub recent_searches: Signal<Vec<String>>,
     pub search_suggestions: Signal<Vec<String>>,
@@ -1090,6 +1092,8 @@ impl AppStore {
             search_tab: signal(SearchKind::Tracks),
             search_results: signal(SearchResult::default()),
             search_loading: signal(false),
+            search_error: signal(None),
+            sidebar_query: signal(String::new()),
             search_loading_more: signal(false),
             recent_searches: signal(session.recent_searches.clone()),
             search_suggestions: signal(Vec::new()),
@@ -1395,7 +1399,7 @@ impl AppStore {
                     self.page_scrolled.set(false);
                 }
                 if self.search_suggest_open.get_untracked() {
-                    self.search_suggest_open.set(false);
+                    self.dismiss_search_suggestions();
                 }
                 if self.mobile_drawer_open.get_untracked() {
                     self.mobile_drawer_open.set(false);
@@ -1434,7 +1438,7 @@ impl AppStore {
                     self.page_scrolled.set(false);
                 }
                 if self.search_suggest_open.get_untracked() {
-                    self.search_suggest_open.set(false);
+                    self.dismiss_search_suggestions();
                 }
                 if self.mobile_drawer_open.get_untracked() {
                     self.mobile_drawer_open.set(false);
@@ -1453,7 +1457,7 @@ impl AppStore {
                 self.page_scrolled.set(false);
             }
             if self.search_suggest_open.get_untracked() {
-                self.search_suggest_open.set(false);
+                self.dismiss_search_suggestions();
             }
             if self.mobile_drawer_open.get_untracked() {
                 self.mobile_drawer_open.set(false);
@@ -1655,7 +1659,7 @@ impl AppStore {
                 self.nav_forward.update(|fwd| fwd.push(current));
                 self.route.set(target.clone());
                 self.page_scrolled.set(false);
-                self.search_suggest_open.set(false);
+                self.dismiss_search_suggestions();
             });
             self.load_data_for_route(&target);
             true
@@ -1679,7 +1683,7 @@ impl AppStore {
                 });
                 self.route.set(target.clone());
                 self.page_scrolled.set(false);
-                self.search_suggest_open.set(false);
+                self.dismiss_search_suggestions();
             });
             self.load_data_for_route(&target);
             true
@@ -1846,8 +1850,6 @@ impl AppStore {
         // Invalidate all in-flight source, hydration, browse, and search tasks.
         self.hydrate_gen.with(|g| *g = g.wrapping_add(1));
         self.invalidate_browse_cache();
-        self.search_gen.with(|g| *g = g.wrapping_add(1));
-        self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
 
         // Stop active audio, clear queue/radio refill/OS media controls/Now Playing/lyrics/comments.
         self.reset_playback_state(true);
@@ -1923,13 +1925,7 @@ impl AppStore {
                 self.podcasts.set(Vec::new());
             }
 
-            self.search_query.set(String::new());
-            self.search_tab.set(SearchKind::Tracks);
-            self.search_suggestions.set(Vec::new());
-            self.search_suggest_open.set(false);
-            self.search_results.set(SearchResult::default());
-            self.search_loading.set(false);
-            self.search_loading_more.set(false);
+            self.clear_search();
 
             self.active_playlist.set(None);
             self.active_album.set(None);
@@ -4205,155 +4201,197 @@ impl AppStore {
     // Search & Debounced Live Suggestions
     // -------------------------------------------------------------------------
 
-    pub fn update_search_query(&self, query: String) {
-        self.update_search_query_opts(query, true);
+    /// The sidebar edits a draft. Only a submission replaces the displayed
+    /// query, so a pending suggestion cannot relabel old results or pages.
+    pub fn edit_sidebar_search(&self, query: String) {
+        if query.trim().is_empty() {
+            self.clear_search();
+        } else {
+            self.sidebar_query.set(query);
+        }
+        self.request_suggestions();
     }
 
-    pub fn update_search_query_opts(&self, query: String, open_suggestions: bool) {
-        self.search_query.set(query.clone());
-        let next_gen = self.search_suggest_gen.with(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
+    pub fn edit_search_page(&self, query: &str, suggest: bool) {
+        self.request_search(query, SearchRequest::Typing);
+        if suggest && !query.trim().is_empty() && self.active_can("suggest") {
+            self.request_suggestions();
+        }
+    }
 
-        let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() {
-            self.search_gen.with(|g| *g = g.wrapping_add(1));
-            let show_recent =
-                open_suggestions && !self.recent_searches.with_untracked(Vec::is_empty);
-            batch(|| {
-                self.search_suggestions.set(Vec::new());
-                self.search_suggest_open.set(show_recent);
-                self.search_results.set(SearchResult::default());
-                self.search_loading.set(false);
-                self.search_loading_more.set(false);
-            });
+    fn invalidate_suggestions(&self) {
+        self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
+        self.search_suggestions.set(Vec::new());
+    }
+
+    pub fn dismiss_search_suggestions(&self) {
+        self.search_suggest_open.set(false);
+        self.invalidate_suggestions();
+    }
+
+    pub fn request_suggestions(&self) {
+        let query = self.sidebar_query.get_untracked().trim().to_owned();
+        self.invalidate_suggestions();
+        if query.is_empty() {
+            self.search_suggest_open
+                .set(!self.recent_searches.with_untracked(Vec::is_empty));
             return;
         }
-        if !open_suggestions || !self.active_can("suggest") {
-            batch(|| {
-                self.search_suggestions.set(Vec::new());
-                self.search_suggest_open.set(false);
-            });
+        // The typed term is itself a selectable option, even without a provider.
+        self.search_suggest_open.set(true);
+        if !self.active_can("suggest") {
             return;
         }
-
-        let src = self.active_source();
-        let src_gen = self.source_gen.get_untracked();
+        let generation = self.search_suggest_gen.get();
         let store = *self;
         self.spawn_app(async move {
-            background(async {
-                tokio::time::sleep(Duration::from_millis(220)).await;
-            })
-            .await
-            .ok();
-            if store.source_gen.get_untracked() != src_gen
-                || store.search_suggest_gen.with(|g| *g != next_gen)
-            {
+            timer(Duration::from_millis(220)).await;
+            if store.search_suggest_gen.get() != generation {
                 return;
             }
-            if let Ok(Ok(suggestions)) = blocking(move || src.suggest(&trimmed)).await
-                && store.source_gen.get_untracked() == src_gen
-                && store.search_suggest_gen.with(|g| *g == next_gen)
+            let src = store.active_source();
+            if let Ok(Ok(items)) = blocking(move || src.suggest(&query)).await
+                && store.search_suggest_gen.get() == generation
             {
-                let open = !suggestions.is_empty();
-                batch(|| {
-                    store.search_suggestions.set(suggestions);
-                    store.search_suggest_open.set(open);
-                });
+                let mut seen = HashSet::new();
+                let suggestions = items
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                    .take(10)
+                    .collect();
+                store.search_suggestions.set(suggestions);
             }
         });
     }
 
-    /// Clears the active search query, suggestions popover, loading flags, and
-    /// results, invalidating any in-flight search or suggestion requests.
+    /// Forget the previous kind when the field is cleared. While editing a
+    /// nonempty search, preserve the user's explicit category.
     pub fn clear_search(&self) {
-        self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
         self.search_gen.with(|g| *g = g.wrapping_add(1));
         batch(|| {
+            self.dismiss_search_suggestions();
+            self.sidebar_query.set(String::new());
             self.search_query.set(String::new());
-            self.search_suggestions.set(Vec::new());
-            self.search_suggest_open.set(false);
+            self.search_tab.set(SearchKind::Tracks);
             self.search_results.set(SearchResult::default());
+            self.search_error.set(None);
             self.search_loading.set(false);
             self.search_loading_more.set(false);
         });
     }
 
     pub fn search(&self, query: &str) {
-        let trimmed = query.trim().to_owned();
-        self.search_suggest_gen.with(|g| *g = g.wrapping_add(1));
-        let req_gen = self.search_gen.with(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
-        batch(|| {
-            self.search_query.set(trimmed.clone());
-            self.search_suggest_open.set(false);
-            self.search_loading_more.set(false);
-        });
-        if trimmed.is_empty() {
-            batch(|| {
-                self.search_suggestions.set(Vec::new());
-                self.search_results.set(SearchResult::default());
-                self.search_loading.set(false);
-            });
+        self.request_search(query, SearchRequest::Submit);
+    }
+
+    pub fn set_search_tab(&self, kind: SearchKind) {
+        if kind == self.search_tab.get_untracked() {
             return;
         }
-
-        self.session.with(|s| {
-            s.record_search(&trimmed);
-        });
-        self.persist_session();
-        self.recent_searches
-            .set(self.session.with(|s| s.recent_searches.clone()));
-
-        let kind = self.search_tab.get_untracked();
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let src = self.active_source();
-        self.search_loading.set(true);
-        let store = *self;
-        self.spawn_app(async move {
-            let res = blocking(move || src.search(&trimmed, kind, 0)).await;
-            if store.source_gen.get_untracked() != src_gen
-                || store.active_source_id.get_untracked() != source_id
-                || store.search_gen.with(|g| *g != req_gen)
-            {
-                return;
-            }
-            store.search_loading.set(false);
-            match res {
-                Ok(Ok(result)) => {
-                    store.search_results.set(result);
-                    if source_id != LocalMusicSource::SOURCE_ID
-                        && store.plugins.with_untracked(|list| {
-                            list.iter()
-                                .any(|p| p.id == source_id && p.runtime_error.is_some())
-                        })
-                    {
-                        store.refresh_plugin_summaries();
-                    }
-                }
-                Ok(Err(err)) => {
-                    if source_id != LocalMusicSource::SOURCE_ID {
-                        store.refresh_plugin_summaries();
-                    }
-                    store.toasts.error(format!("{source_id}: {err}"));
-                }
-                Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
-                }
+        batch(|| {
+            self.search_tab.set(kind);
+            let query = self.search_query.get_untracked();
+            if !query.trim().is_empty() {
+                self.request_search(&query, SearchRequest::Reload);
             }
         });
     }
 
-    pub fn set_search_tab(&self, kind: SearchKind) {
-        self.search_tab.set(kind);
-        let query = self.search_query.get_untracked();
-        if !query.trim().is_empty() {
-            self.search(&query);
+    pub fn retry_search(&self) {
+        if self.search_results.with_untracked(SearchResult::is_empty) {
+            self.request_search(&self.search_query.get_untracked(), SearchRequest::Reload);
+        } else {
+            self.load_more_search();
         }
+    }
+
+    /// Both delayed typing and pagination belong to a single search generation.
+    /// Invalidate pending work on edit, before the next debounce timer fires.
+    fn request_search(&self, query: &str, request: SearchRequest) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.clear_search();
+            return;
+        }
+        let kind = self.search_tab.get_untracked();
+        let source_gen = self.source_gen.get_untracked();
+        let offset = match request {
+            SearchRequest::More(offset) => offset,
+            _ => 0,
+        };
+        let generation = self.search_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        batch(|| {
+            self.search_error.set(None);
+            self.search_loading.set(offset == 0);
+            self.search_loading_more.set(offset > 0);
+            if offset == 0 {
+                self.dismiss_search_suggestions();
+                self.search_results.set(SearchResult::default());
+                let field = if request == SearchRequest::Typing {
+                    query
+                } else {
+                    &trimmed
+                };
+                self.search_query.set(field.to_owned());
+                self.sidebar_query.set(field.to_owned());
+            }
+        });
+
+        let store = *self;
+        self.spawn_app(async move {
+            let current = || {
+                store.source_gen.get_untracked() == source_gen
+                    && store.search_gen.get() == generation
+                    && store.search_tab.get_untracked() == kind
+            };
+            if request == SearchRequest::Typing {
+                timer(Duration::from_millis(260)).await;
+            }
+            if !current() {
+                return;
+            }
+            if matches!(request, SearchRequest::Typing | SearchRequest::Submit) {
+                store.session.with(|s| s.record_search(&trimmed));
+                store.persist_session();
+                store
+                    .recent_searches
+                    .set(store.session.with(|s| s.recent_searches.clone()));
+            }
+            let src = store.active_source();
+            let res = blocking(move || src.search(&trimmed, kind, offset)).await;
+            if !current() {
+                return;
+            }
+            let source_id = store.active_source_id.get_untracked();
+            let result = match res {
+                Ok(Ok(page)) => Ok(page),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if source_id != LocalMusicSource::SOURCE_ID
+                && (result.is_err()
+                    || store.plugins.with_untracked(|list| {
+                        list.iter()
+                            .any(|p| p.id == source_id && p.runtime_error.is_some())
+                    }))
+            {
+                store.refresh_plugin_summaries();
+            }
+            batch(|| {
+                match result {
+                    Ok(page) => store
+                        .search_results
+                        .update(|cur| append_search_page(cur, page)),
+                    Err(message) => store.search_error.set(Some(message)),
+                }
+                store.search_loading.set(false);
+                store.search_loading_more.set(false);
+            });
+        });
     }
 
     pub fn clear_recent_searches(&self) {
@@ -4373,123 +4411,15 @@ impl AppStore {
         if self.search_loading.get_untracked() || self.search_loading_more.get_untracked() {
             return;
         }
-        let query = self.search_query.get_untracked();
-        let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
+        let offset = self
+            .search_results
+            .with_untracked(|r| r.more.then(|| r.len()));
+        if let Some(offset) = offset.filter(|n| *n > 0) {
+            self.request_search(
+                &self.search_query.get_untracked(),
+                SearchRequest::More(offset),
+            );
         }
-        let kind = self.search_tab.get_untracked();
-        let (has_more, offset) = self.search_results.with_untracked(|r| {
-            let len = match kind {
-                SearchKind::Tracks => r.tracks.len(),
-                SearchKind::Albums => r.albums.len(),
-                SearchKind::Artists => r.artists.len(),
-                SearchKind::Playlists => r.playlists.len(),
-                SearchKind::Shows => r.shows.len(),
-            };
-            (r.more, len)
-        });
-        if !has_more {
-            return;
-        }
-
-        let source_id = self.active_source_id.get_untracked();
-        let src_gen = self.source_gen.get_untracked();
-        let req_gen = self.search_gen.get();
-        let src = self.active_source();
-        self.search_loading_more.set(true);
-        let store = *self;
-        self.spawn_app(async move {
-            let q_bg = trimmed.clone();
-            let res = blocking(move || src.search(&q_bg, kind, offset)).await;
-            let still_current = store.source_gen.get_untracked() == src_gen
-                && store.active_source_id.get_untracked() == source_id
-                && store.search_gen.with(|g| *g == req_gen)
-                && store.search_query.get_untracked().trim() == trimmed
-                && store.search_tab.get_untracked() == kind;
-            if !still_current {
-                return;
-            }
-            store.search_loading_more.set(false);
-            match res {
-                Ok(Ok(page)) => {
-                    store.search_results.update(|cur| {
-                        let added = match kind {
-                            SearchKind::Tracks => {
-                                let mut seen: HashSet<String> =
-                                    cur.tracks.iter().map(|t| t.id.clone()).collect();
-                                let mut count = 0usize;
-                                for item in page.tracks {
-                                    if item.id.is_empty() || seen.insert(item.id.clone()) {
-                                        cur.tracks.push(item);
-                                        count += 1;
-                                    }
-                                }
-                                count
-                            }
-                            SearchKind::Albums => {
-                                let mut seen: HashSet<String> =
-                                    cur.albums.iter().map(|a| a.id.clone()).collect();
-                                let mut count = 0usize;
-                                for item in page.albums {
-                                    if item.id.is_empty() || seen.insert(item.id.clone()) {
-                                        cur.albums.push(item);
-                                        count += 1;
-                                    }
-                                }
-                                count
-                            }
-                            SearchKind::Artists => {
-                                let mut seen: HashSet<String> =
-                                    cur.artists.iter().map(|a| a.id.clone()).collect();
-                                let mut count = 0usize;
-                                for item in page.artists {
-                                    if item.id.is_empty() || seen.insert(item.id.clone()) {
-                                        cur.artists.push(item);
-                                        count += 1;
-                                    }
-                                }
-                                count
-                            }
-                            SearchKind::Playlists => {
-                                let mut seen: HashSet<String> =
-                                    cur.playlists.iter().map(|p| p.id.clone()).collect();
-                                let mut count = 0usize;
-                                for item in page.playlists {
-                                    if item.id.is_empty() || seen.insert(item.id.clone()) {
-                                        cur.playlists.push(item);
-                                        count += 1;
-                                    }
-                                }
-                                count
-                            }
-                            SearchKind::Shows => {
-                                let mut seen: HashSet<String> =
-                                    cur.shows.iter().map(|s| s.id.clone()).collect();
-                                let mut count = 0usize;
-                                for item in page.shows {
-                                    if item.id.is_empty() || seen.insert(item.id.clone()) {
-                                        cur.shows.push(item);
-                                        count += 1;
-                                    }
-                                }
-                                count
-                            }
-                        };
-                        cur.more = page.more && added > 0;
-                    });
-                }
-                Ok(Err(err)) => {
-                    if source_id != LocalMusicSource::SOURCE_ID {
-                        store.refresh_plugin_summaries();
-                    }
-                    store.toasts.error(format!("{source_id}: {err}"));
-                }
-                Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
-                }
-            }
-        });
     }
 
     /// Loads the next page of liked tracks for the active source, deduplicating by ID.
@@ -6965,6 +6895,31 @@ impl AppStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchRequest {
+    Typing,
+    Submit,
+    Reload,
+    More(usize),
+}
+
+fn append_search_page(cur: &mut SearchResult, page: SearchResult) {
+    fn extend<T>(items: &mut Vec<T>, page: Vec<T>, id: impl Fn(&T) -> &str) {
+        let mut seen: HashSet<String> = items.iter().map(|item| id(item).to_owned()).collect();
+        items.extend(page.into_iter().filter(|item| {
+            let key = id(item);
+            key.is_empty() || seen.insert(key.to_owned())
+        }));
+    }
+    let before = cur.len();
+    extend(&mut cur.tracks, page.tracks, |t| &t.id);
+    extend(&mut cur.albums, page.albums, |t| &t.id);
+    extend(&mut cur.artists, page.artists, |t| &t.id);
+    extend(&mut cur.playlists, page.playlists, |t| &t.id);
+    extend(&mut cur.shows, page.shows, |t| &t.id);
+    cur.more = page.more && cur.len() > before;
+}
+
 fn probe_capabilities(src: &dyn MusicSource) -> HashSet<String> {
     CAPABILITY_KEYS
         .iter()
@@ -7619,6 +7574,8 @@ impl AppStore {
             search_tab: signal(SearchKind::Tracks),
             search_results: signal(SearchResult::default()),
             search_loading: signal(false),
+            search_error: signal(None),
+            sidebar_query: signal(String::new()),
             search_loading_more: signal(false),
             recent_searches: signal(Vec::new()),
             search_suggestions: signal(Vec::new()),
@@ -8497,6 +8454,8 @@ mod tests {
             ..Default::default()
         });
         store.search_query.set("old query".into());
+        store.sidebar_query.set("unsubmitted draft".into());
+        store.search_error.set(Some("old error".into()));
         store.search_tab.set(SearchKind::Shows);
         store.search_suggestions.set(vec!["old hint".into()]);
         store.search_suggest_open.set(true);
@@ -8648,6 +8607,8 @@ mod tests {
         });
 
         assert!(store.search_query.get_untracked().is_empty());
+        assert!(store.sidebar_query.get_untracked().is_empty());
+        assert!(store.search_error.get_untracked().is_none());
         assert_eq!(store.search_tab.get_untracked(), SearchKind::Tracks);
         assert!(store.search_results.with_untracked(|r| r.tracks.is_empty()));
         assert!(store.search_suggestions.get_untracked().is_empty());
