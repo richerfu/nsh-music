@@ -218,12 +218,17 @@ fn pad_left_rail(store: AppStore) -> View {
                         Route::Library,
                         "pad-nav-library",
                     ))
-                    .child(pad_rail_item(
-                        store,
-                        Icon::Search,
-                        "nav.search",
-                        Route::Search,
-                        "pad-nav-search",
+                    .child(when(
+                        move || store.active_can("search"),
+                        move || {
+                            pad_rail_item(
+                                store,
+                                Icon::Search,
+                                "nav.search",
+                                Route::Search,
+                                "pad-nav-search",
+                            )
+                        },
                     )),
             ),
         )
@@ -262,7 +267,7 @@ fn pad_rail_item(
 
     navigation_button(active)
         .test_id(test_id)
-        .accessibility_label(move || Some(store.t(label_key)))
+        .accessibility_label(move || Some(store.nav_label(label_key)))
         .on_press(move || store.navigate(target.clone()))
         .min_w(px(44.0))
         .min_h(px(52.0))
@@ -270,15 +275,19 @@ fn pad_rail_item(
         .px_0p5()
         .justify_center()
         .gap_1()
-        .child(icon_reactive(glyph, 20.0, move || {
-            if active.get() {
-                theme::selected_fg()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(icon_reactive(
+            move || super::nav_icon(store, label_key, glyph),
+            20.0,
+            move || {
+                if active.get() {
+                    theme::selected_fg()
+                } else {
+                    theme::muted_fg()
+                }
+            },
+        ))
         .child(
-            text(move || store.t(label_key))
+            text(move || store.nav_label(label_key))
                 .number_of_lines(1)
                 .text_size(px(font_size::CAPTION))
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
@@ -317,13 +326,17 @@ fn pad_rail_custom_item(store: AppStore, item: ReadSignal<NavItem>) -> impl Into
         .px_0p5()
         .justify_center()
         .gap_1()
-        .child(icon_reactive(Icon::Compass, 20.0, move || {
-            if active.get() {
-                theme::selected_fg()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(icon_reactive(
+            move || item.with(|i| Icon::from_nav(&i.icon, Icon::Compass)),
+            20.0,
+            move || {
+                if active.get() {
+                    theme::selected_fg()
+                } else {
+                    theme::muted_fg()
+                }
+            },
+        ))
         .child(
             text(move || item.with(|i| SharedString::from(i.title.clone())))
                 .number_of_lines(1)
@@ -441,21 +454,24 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
-                .child(
-                    icon_button_tinted(
-                        Icon::Search,
-                        move || {
-                            if store.route.get() == Route::Search {
-                                theme::primary()
-                            } else {
-                                theme::fg()
-                            }
-                        },
-                        move || store.t("nav.search"),
-                        move || store.navigate(Route::Search),
-                    )
-                    .test_id("pad-search-btn"),
-                )
+                .child(when(
+                    move || store.active_can("search"),
+                    move || {
+                        icon_button_tinted(
+                            Icon::Search,
+                            move || {
+                                if store.route.get() == Route::Search {
+                                    theme::primary()
+                                } else {
+                                    theme::fg()
+                                }
+                            },
+                            move || store.t("nav.search"),
+                            move || store.navigate(Route::Search),
+                        )
+                        .test_id("pad-search-btn")
+                    },
+                ))
                 .child(
                     icon_button_tinted(
                         Icon::Settings,
@@ -501,7 +517,7 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
     let track_liked = computed(move || {
         store
             .current_track
-            .with(|t| t.as_ref().is_some_and(|tr| store.is_liked(&tr.id)))
+            .with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
     });
 
     let is_loading = computed(move || store.playback_status.with(PlaybackStatus::is_loading));
@@ -706,7 +722,7 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
                                     },
                                     move || store.toggle_like_current(),
                                 )
-                                .disabled(move || !has_track.get()),
+                                .disabled(move || !store.can_like_current()),
                             )
                             .child(
                                 icon_button(
@@ -897,7 +913,10 @@ fn pad_navigation_panel(store: AppStore, pinned: bool) -> View {
                         |item: &NavItem| format!("{}:{}", item.page, item.title),
                         move |item, _| drawer_custom_row(store, item),
                     ))
-                    .child(drawer_row(store, Icon::Search, "nav.search", Route::Search))
+                    .child(when(
+                        move || store.active_can("search"),
+                        move || drawer_row(store, Icon::Search, "nav.search", Route::Search),
+                    ))
                     .child(drawer_row(
                         store,
                         Icon::Library,
@@ -1029,15 +1048,19 @@ fn drawer_row(
         .px_3()
         .flex_row()
         .gap_3()
-        .child(icon_reactive(glyph, 19.0, move || {
-            if active.get() {
-                theme::selected_fg()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(icon_reactive(
+            move || super::nav_icon(store, label_key, glyph),
+            19.0,
+            move || {
+                if active.get() {
+                    theme::selected_fg()
+                } else {
+                    theme::muted_fg()
+                }
+            },
+        ))
         .child(
-            text(move || store.t(label_key))
+            text(move || store.nav_label(label_key))
                 .flex_1()
                 .min_w(px(0.0))
                 .number_of_lines(1)
@@ -1076,13 +1099,17 @@ fn drawer_custom_row(store: AppStore, item: ReadSignal<NavItem>) -> impl IntoEle
         .px_3()
         .flex_row()
         .gap_3()
-        .child(icon_reactive(Icon::Compass, 19.0, move || {
-            if active.get() {
-                theme::selected_fg()
-            } else {
-                theme::muted_fg()
-            }
-        }))
+        .child(icon_reactive(
+            move || item.with(|i| Icon::from_nav(&i.icon, Icon::Compass)),
+            19.0,
+            move || {
+                if active.get() {
+                    theme::selected_fg()
+                } else {
+                    theme::muted_fg()
+                }
+            },
+        ))
         .child(
             text(move || item.with(|i| SharedString::from(i.title.clone())))
                 .flex_1()

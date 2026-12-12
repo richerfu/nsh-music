@@ -123,8 +123,9 @@ pub fn render_route(store: AppStore, form: DeviceForm) -> View {
                 let page_view = match route {
                     Route::Home => home::home_page(store, form),
                     Route::Browse { page, title } => browse::browse_page(store, form, page, title),
-                    Route::Search => search::search_page(store, form),
+                    Route::Search | Route::SearchVisit { .. } => search::search_page(store, form),
                     Route::Library => liked::library_page(store, form),
+                    Route::SavedAlbums => liked::saved_albums_page(store, form),
                     Route::Liked => liked::liked_page(store, form),
                     Route::Playlists => liked::playlists_page(store, form),
                     Route::PlaylistDetail { id } => playlist::playlist_page(store, form, id),
@@ -1004,8 +1005,8 @@ pub(crate) fn build_track_context_menu(
         .icon(Icon::Plus),
     ];
 
-    if store.active_can("like") || store.active_can("likeEpisode") {
-        let liked = store.is_liked(&tr.id);
+    if store.can_like_track(&tr) {
+        let liked = store.track_is_liked(&tr);
         actions.push(
             ContextMenuAction::new(
                 if liked {
@@ -1073,46 +1074,37 @@ pub(crate) fn build_track_context_menu(
         .as_ref()
         .map(|ctx| ctx.playlist_id.as_str())
         .unwrap_or("");
-    let can_add_pl = store.active_can("addToPlaylist");
-    let can_create_pl = store.active_can("createPlaylist");
-    if can_add_pl || can_create_pl {
-        let mut first_pl_item = true;
-        if can_create_pl {
+    if store.active_can("addToPlaylist") {
+        let at = actions.len();
+        if store.active_can("createPlaylist") {
             let tid = tr.id.clone();
-            let mut act = ContextMenuAction::new(store.t("playlist.new_and_add"), move || {
-                store.open_modal(ActiveModal::CreatePlaylist {
-                    initial_track_id: Some(tid.clone()),
-                });
+            actions.push(
+                ContextMenuAction::new(store.t("playlist.new_and_add"), move || {
+                    store.open_modal(ActiveModal::CreatePlaylist {
+                        initial_track_id: Some(tid.clone()),
+                    });
+                })
+                .icon(Icon::Plus)
+                .separator_before(),
+            );
+        }
+        let user_playlists = store.playlists.with_untracked(|list| {
+            list.iter()
+                .filter(|p| p.mine && !p.fixed && p.id != current_pid)
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect::<Vec<_>>()
+        });
+        for (pid, name) in user_playlists {
+            let label = SharedString::from(format!("{} · {}", store.t("playlist.add_to"), name));
+            let t = tr.clone();
+            let mut act = ContextMenuAction::new(label, move || {
+                store.add_to_playlist(&pid, t.clone());
             })
-            .icon(Icon::Plus);
-            if first_pl_item {
+            .icon(Icon::Library);
+            if actions.len() == at {
                 act = act.separator_before();
-                first_pl_item = false;
             }
             actions.push(act);
-        }
-        if can_add_pl {
-            let user_playlists = store.playlists.with_untracked(|list| {
-                list.iter()
-                    .filter(|p| p.mine && !p.fixed && p.id != current_pid)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
-            for pl in user_playlists {
-                let pid = pl.id.clone();
-                let label =
-                    SharedString::from(format!("{} · {}", store.t("playlist.add_to"), pl.name));
-                let t = tr.clone();
-                let mut act = ContextMenuAction::new(label, move || {
-                    store.add_to_playlist(&pid, t.clone());
-                })
-                .icon(Icon::Library);
-                if first_pl_item {
-                    act = act.separator_before();
-                    first_pl_item = false;
-                }
-                actions.push(act);
-            }
         }
     }
 
@@ -1333,8 +1325,7 @@ pub(crate) fn virtual_track_list(
         });
         let is_active_playing = computed(move || is_active.get() && store.is_playing.get());
         let is_liked = computed(move || {
-            let tid = tr_memo.with(|t| t.as_ref().map(|tr| tr.id.clone()).unwrap_or_default());
-            !tid.is_empty() && store.is_liked(&tid)
+            tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
         });
         let is_unavailable =
             computed(move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| tr.unavailable)));
@@ -1659,22 +1650,29 @@ pub(crate) fn virtual_track_list(
         });
 
         // Adjacent physical targets avoid overlapping hit slop on touch screens.
-        let trailing_like = heart_button(
-            is_liked,
+        let trailing_like = when(
+            move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.can_like_track(tr))),
             move || {
-                store.t(if is_liked.get() {
-                    "player.unlike"
-                } else {
-                    "player.like"
-                })
-            },
-            move || {
-                if let Some(tr) = tracks_like.get(at.index()).cloned() {
-                    store.toggle_like(tr);
-                }
+                let tracks_like = Rc::clone(&tracks_like);
+                heart_button(
+                    is_liked,
+                    move || {
+                        store.t(if is_liked.get() {
+                            "player.unlike"
+                        } else {
+                            "player.like"
+                        })
+                    },
+                    move || {
+                        if let Some(tr) = tracks_like.get(at.index()).cloned() {
+                            store.toggle_like(tr);
+                        }
+                    },
+                )
+                .test_id("track-row-like")
             },
         )
-        .test_id("track-row-like");
+        .otherwise(move || view().w(px(form.min_touch_target())));
 
         let trailing = view()
             .flex_row()

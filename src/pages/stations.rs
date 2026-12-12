@@ -43,7 +43,7 @@ pub fn stations_page(store: AppStore, form: DeviceForm) -> View {
                         .gap_2p5()
                         .child(icon(Icon::Radio, 22.0, colors::AMBER))
                         .child(
-                            text(move || store.t("nav.stations"))
+                            text(move || store.nav_label("nav.stations"))
                                 .role(AccessibilityRole::Header)
                                 .text_size(px(font_size::DISPLAY))
                                 .font_weight(FontWeight::BOLD)
@@ -114,7 +114,7 @@ pub fn stations_page(store: AppStore, form: DeviceForm) -> View {
                             .w_full()
                             .gap_3()
                             .child(section_header(
-                                move || store.t("nav.stations"),
+                                move || store.nav_label("nav.stations"),
                                 None,
                                 None,
                                 None,
@@ -271,10 +271,10 @@ fn tilted_radio_hero(
 
     let details = match live_track {
         Some(tr) => {
-            let tr_id = tr.id.clone();
+            let tr_check = tr.clone();
             let tr_for_like = tr.clone();
             let st_next = station.clone();
-            let liked = computed(move || store.is_liked(&tr_id));
+            let liked = computed(move || store.track_is_liked(&tr_check));
 
             view()
                 .flex_1()
@@ -348,11 +348,19 @@ fn tilted_radio_hero(
                         .when(is_phone, |v| v.w_full().justify_center())
                         .flex_wrap()
                         .gap_3()
-                        .child(heart_button(
-                            liked,
-                            move || store.t("player.like"),
-                            move || store.toggle_like(tr_for_like.clone()),
-                        ))
+                        .children(store.can_like_track(&tr_for_like).then(move || {
+                            heart_button(
+                                liked,
+                                move || {
+                                    store.t(if liked.get() {
+                                        "player.unlike"
+                                    } else {
+                                        "player.like"
+                                    })
+                                },
+                                move || store.toggle_like(tr_for_like.clone()),
+                            )
+                        }))
                         .child(play_pause_button_buffering(
                             store.is_playing,
                             is_buffering,

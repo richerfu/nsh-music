@@ -120,6 +120,8 @@ define_translations! {
     "nav.my_playlists" => ("我的歌单", "My Playlists"),
     "nav.saved_playlists" => ("收藏的歌单", "Saved Playlists"),
     "nav.liked" => ("我喜欢的音乐", "Liked Songs"),
+    "nav.search_results" => ("搜索结果", "Search Results"),
+    "nav.saved_albums" => ("收藏的专辑", "Saved Albums"),
     "nav.albums" => ("专辑", "Albums"),
     "nav.artists" => ("艺人", "Artists"),
     "nav.recent" => ("最近播放", "Recently Played"),

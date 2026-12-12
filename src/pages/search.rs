@@ -433,13 +433,24 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                 };
             }
 
-            if results.is_empty()
-                && let Some(message) = error.as_ref()
-            {
+            if results.is_empty() {
+                let (glyph, title, detail) = match error {
+                    Some(message) => (Icon::Info, "search.failed", message),
+                    None => {
+                        let icon = match tab_kind {
+                            SearchKind::Tracks => Icon::Search,
+                            SearchKind::Albums => Icon::Disc,
+                            SearchKind::Artists => Icon::User,
+                            SearchKind::Playlists => Icon::Library,
+                            SearchKind::Shows => Icon::Podcast,
+                        };
+                        (icon, "search.no_results", query)
+                    }
+                };
                 return empty_state_with_actions(
-                    Icon::Info,
-                    move || store.t("search.failed"),
-                    SharedString::from(message.clone()),
+                    glyph,
+                    move || store.t(title),
+                    SharedString::from(detail),
                     view().child(ghost_button(
                         move || store.t("common.retry"),
                         move || store.retry_search(),
@@ -450,18 +461,10 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
 
             let results_view: AnyElement = match tab_kind {
                 SearchKind::Tracks => {
-                    if results.tracks.is_empty() {
-                        return empty_state(Icon::Search, store.t("search.no_results"), query)
-                            .into_element();
-                    }
                     let queue = Rc::new(results.tracks);
                     virtual_track_list(store, form, queue, true, true, None, None).into_element()
                 }
                 SearchKind::Albums => {
-                    if results.albums.is_empty() {
-                        return empty_state(Icon::Disc, store.t("search.no_results"), query)
-                            .into_element();
-                    }
                     let cards: Vec<AnyElement> = results
                         .albums
                         .iter()
@@ -503,10 +506,6 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     card_grid(store, form, cards).into_element()
                 }
                 SearchKind::Artists => {
-                    if results.artists.is_empty() {
-                        return empty_state(Icon::User, store.t("search.no_results"), query)
-                            .into_element();
-                    }
                     let cards: Vec<AnyElement> = results
                         .artists
                         .iter()
@@ -538,10 +537,6 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     card_grid(store, form, cards).into_element()
                 }
                 SearchKind::Playlists => {
-                    if results.playlists.is_empty() {
-                        return empty_state(Icon::Library, store.t("search.no_results"), query)
-                            .into_element();
-                    }
                     let cards: Vec<AnyElement> = results
                         .playlists
                         .iter()
@@ -591,10 +586,6 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                     card_grid(store, form, cards).into_element()
                 }
                 SearchKind::Shows => {
-                    if results.shows.is_empty() {
-                        return empty_state(Icon::Podcast, store.t("search.no_results"), query)
-                            .into_element();
-                    }
                     let cards: Vec<AnyElement> = results
                         .shows
                         .iter()

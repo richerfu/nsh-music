@@ -71,6 +71,9 @@ pub enum Icon {
     Keyboard,
     Shield,
     Music,
+    Chart,
+    Calendar,
+    Star,
 }
 
 nsh_core::static_reactive!(Icon: Icon);
@@ -112,9 +115,45 @@ fn circle(p: Painter, cx: f32, cy: f32, r: f32, filled: bool) -> Painter {
 }
 
 impl Icon {
+    pub(crate) fn from_nav(name: &str, fallback: Self) -> Self {
+        match name {
+            "home" => Self::Home,
+            "note" => Self::Music,
+            "album" => Self::Disc,
+            "artist" => Self::User,
+            "playlist" => Self::Queue,
+            "radio" => Self::Radio,
+            "podcast" => Self::Podcast,
+            "chart" => Self::Chart,
+            "calendar" => Self::Calendar,
+            "heart" => Self::Heart,
+            "search" => Self::Search,
+            "star" => Self::Star,
+            _ => fallback,
+        }
+    }
+
     /// Draws this icon into a `24 × 24` logical viewport.
     pub fn draw(self, p: Painter) -> Painter {
         match self {
+            Icon::Chart => {
+                let p = fill_round_rect(p, 4., 11., 3.5, 10., 1.);
+                let p = fill_round_rect(p, 10.25, 3., 3.5, 18., 1.);
+                fill_round_rect(p, 16.5, 7., 3.5, 14., 1.)
+            }
+            Icon::Calendar => {
+                let p = stroke_round_rect(p, 3., 5., 18., 16., 3.);
+                let p = polyline(p, &[3., 10., 21., 10.]);
+                let p = polyline(p, &[8., 3., 8., 7.]);
+                polyline(p, &[16., 3., 16., 7.])
+            }
+            Icon::Star => polyline(
+                p,
+                &[
+                    12., 2., 15., 8.5, 22., 9.5, 17., 14.5, 18., 21.5, 12., 18., 6., 21.5, 7.,
+                    14.5, 2., 9.5, 9., 8.5, 12., 2.,
+                ],
+            ),
             Icon::Play => p
                 .begin_path()
                 .move_to(7.5, 4.8)

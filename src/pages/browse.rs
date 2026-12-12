@@ -55,12 +55,8 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
 
         // Collect dynamic browse tabs from active source navigation or browse section links.
         let mut tabs: Vec<(String, String)> = Vec::new();
-        if let Some(src_entry) = entry {
-            for nav in src_entry.info.navigation {
-                if !nav.page.is_empty() && !tabs.iter().any(|(p, _)| p == &nav.page) {
-                    tabs.push((nav.page, nav.title));
-                }
-            }
+        for item in crate::shell::active_custom_nav(store) {
+            tabs.push((item.page, item.title));
         }
         if tabs.is_empty() {
             store.browse_data.with(|data| {
@@ -118,7 +114,7 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
 
             if spec.show_radio {
                 let mut pill = pill_button(
-                    move || store.t("nav.radio"),
+                    move || store.nav_label("nav.radio"),
                     spec.active == Some(BrowseActivePill::Radio),
                     move || store.navigate(Route::Radio),
                 );
@@ -130,7 +126,7 @@ pub fn browse_page(store: AppStore, form: DeviceForm, page: String, title: Strin
 
             if spec.show_podcasts {
                 let mut pill = pill_button(
-                    move || store.t("nav.podcasts"),
+                    move || store.nav_label("nav.podcasts"),
                     spec.active == Some(BrowseActivePill::Podcasts),
                     move || store.navigate(Route::Podcasts),
                 );

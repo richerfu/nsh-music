@@ -8,8 +8,8 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 
 use crate::pages::{
-    PagesOwner, detail_hero, hero_play_shuffle_buttons, page_scroll, shimmer_detail_hero,
-    shimmer_track_list, shuffle_and_play, virtual_track_list,
+    detail_hero, hero_play_shuffle_buttons, page_scroll, shimmer_detail_hero, shimmer_track_list,
+    shuffle_and_play, virtual_track_list,
 };
 use crate::state::{ActiveModal, AppStore};
 use crate::ui::{
@@ -18,7 +18,6 @@ use crate::ui::{
 
 pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
     let edit_order = signal(false);
-    let tasks = PagesOwner::capture();
 
     let body = view().w_full().child(dynamic(move || {
         let active = store.active_playlist.get();
@@ -57,7 +56,6 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
             let tracks_for_play = pl.tracks.clone();
             let tracks_for_shuffle = pl.tracks.clone();
             let tracks_for_queue = pl.tracks.clone();
-            let pl_id_save = pl.id.clone();
             let saved_now = pl.saved
                 || store
                     .playlists
@@ -107,29 +105,7 @@ pub fn playlist_page(store: AppStore, form: DeviceForm, id: String) -> View {
                             }
                         },
                         move || {
-                            let next = !saved_now;
-                            let mut updated = pl_for_save.clone();
-                            updated.saved = next;
-                            store.active_playlist.set(Some(updated.clone()));
-                            store.playlists.update(|list| {
-                                list.retain(|p| p.id != updated.id);
-                                if next {
-                                    list.push(updated.clone());
-                                }
-                            });
-                            let src = store.active_source();
-                            let pid = pl_id_save.clone();
-                            tasks.spawn(async move {
-                                let res = blocking(move || src.save_playlist(&pid, next)).await;
-                                if !matches!(res, Ok(Ok(()))) {
-                                    store.toasts.error(store.t("common.error"));
-                                }
-                            });
-                            store.toasts.info(if next {
-                                store.t("library.unsave_playlist")
-                            } else {
-                                store.t("library.save_playlist")
-                            });
+                            store.save_playlist(pl_for_save.clone(), !saved_now);
                         },
                     )
                     .min_h(min_h)

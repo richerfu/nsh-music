@@ -287,20 +287,23 @@ fn phone_top_header(store: AppStore) -> View {
                                         .test_id("phone-source-switcher"),
                                 )
                                 .child(when(show_root_refresh, move || phone_refresh_button(store)))
-                                .child(
-                                    icon_button_tinted(
-                                        Icon::Search,
-                                        theme::fg,
-                                        move || store.t("nav.search"),
-                                        move || {
-                                            motion::haptic_selection();
-                                            store.navigate(Route::Search);
-                                        },
-                                    )
-                                    .min_w(px(44.0))
-                                    .min_h(px(44.0))
-                                    .test_id("phone-search-btn"),
-                                ),
+                                .child(when(
+                                    move || store.active_can("search"),
+                                    move || {
+                                        icon_button_tinted(
+                                            Icon::Search,
+                                            theme::fg,
+                                            move || store.t("nav.search"),
+                                            move || {
+                                                motion::haptic_selection();
+                                                store.navigate(Route::Search);
+                                            },
+                                        )
+                                        .min_w(px(44.0))
+                                        .min_h(px(44.0))
+                                        .test_id("phone-search-btn")
+                                    },
+                                )),
                         )
                 })
             }),
@@ -851,23 +854,32 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                     |r| matches!(r, Route::Home),
                     || Route::Home,
                 ))
-                .child(phone_tab_item(
-                    store,
-                    Icon::Compass,
-                    "nav.browse",
-                    "tab-browse",
-                    |r| {
-                        matches!(
-                            r,
-                            Route::Browse { .. }
-                                | Route::Radio
-                                | Route::Podcasts
-                                | Route::ShowDetail { .. }
-                        )
+                .child(when(
+                    move || {
+                        store.active_can("browse")
+                            || store.active_can("stations")
+                            || store.active_can("shows")
                     },
-                    || Route::Browse {
-                        page: String::new(),
-                        title: String::new(),
+                    move || {
+                        phone_tab_item(
+                            store,
+                            Icon::Compass,
+                            "nav.browse",
+                            "tab-browse",
+                            |r| {
+                                matches!(
+                                    r,
+                                    Route::Browse { .. }
+                                        | Route::Radio
+                                        | Route::Podcasts
+                                        | Route::ShowDetail { .. }
+                                )
+                            },
+                            || Route::Browse {
+                                page: String::new(),
+                                title: String::new(),
+                            },
+                        )
                     },
                 ))
                 .child(phone_tab_item(
@@ -948,7 +960,7 @@ fn phone_tab_item(
     button()
         .test_id(test_id)
         .selected(active)
-        .accessibility_label(move || Some(store.t(label_key)))
+        .accessibility_label(move || Some(store.nav_label(label_key)))
         .on_press(move || {
             motion::haptic_selection();
             store.switch_tab(make_route());
@@ -981,16 +993,20 @@ fn phone_tab_item(
                 .transition_colors()
                 .duration(move || motion::transition_ms(160.0))
                 .bind_scale(&icon_scale)
-                .child(icon_reactive(glyph, 20.0, move || {
-                    if active.get() {
-                        theme::selected_fg()
-                    } else {
-                        theme::muted_fg()
-                    }
-                })),
+                .child(icon_reactive(
+                    move || super::nav_icon(store, label_key, glyph),
+                    20.0,
+                    move || {
+                        if active.get() {
+                            theme::selected_fg()
+                        } else {
+                            theme::muted_fg()
+                        }
+                    },
+                )),
         )
         .child(
-            text(move || store.t(label_key))
+            text(move || store.nav_label(label_key))
                 .number_of_lines(1)
                 .text_size(px(font_size::CAPTION))
                 .font_weight(FontWeight::MEDIUM)
@@ -1042,6 +1058,6 @@ fn resolve_phone_route_title(store: AppStore) -> SharedString {
                     .map(|p| SharedString::from(p.name.clone()))
             })
             .unwrap_or_else(|| store.t("settings.section.plugins")),
-        other => store.t(other.title_key()),
+        other => store.nav_label(other.title_key()),
     }
 }

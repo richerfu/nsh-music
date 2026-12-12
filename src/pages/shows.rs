@@ -45,7 +45,7 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
                 .gap_2p5()
                 .child(icon(Icon::Podcast, 22.0, colors::PRIMARY))
                 .child(
-                    text(move || store.t("nav.podcasts"))
+                    text(move || store.nav_label("nav.podcasts"))
                         .role(AccessibilityRole::Header)
                         .text_size(px(if form.is_phone() {
                             font_size::TITLE_LG
@@ -76,7 +76,7 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
                 return empty_state(
                     Icon::Podcast,
                     store.t("common.empty"),
-                    store.t("nav.podcasts"),
+                    store.nav_label("nav.podcasts"),
                 )
                 .into_element();
             }
@@ -92,7 +92,7 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
                     } else if show.episode_count > 0 {
                         store.t_fmt("library.episodes_count", &[("count", &count_str)])
                     } else {
-                        store.t("nav.podcasts")
+                        store.nav_label("nav.podcasts")
                     };
                     let sub = if !show.publisher.is_empty() {
                         show.publisher.clone()
@@ -141,7 +141,6 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
 /// Podcast Show detail page (`Route::ShowDetail`) showing show metadata,
 /// clickable publisher link, Subscribe button, and virtualized episode cards.
 pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
-    let tasks = PagesOwner::capture();
     // Per-episode expanded show-notes state stored outside recycled virtual_list cells.
     let expanded_ids = signal(HashSet::<String>::new());
 
@@ -197,8 +196,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
 
             let episodes_play = page.episodes.clone();
             let subscribed_now = show.subscribed;
-            let show_id_sub = show.id.clone();
-            let page_for_sub = page.clone();
+            let subscription = show.clone();
             let can_subscribe = store.active_can("subscribeShow");
 
             let primary_actions = hero_play_shuffle_buttons(
@@ -222,32 +220,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                             store.t("podcast.subscribe")
                         }
                     },
-                    move || {
-                        let next = !subscribed_now;
-                        let mut updated = page_for_sub.clone();
-                        updated.show.subscribed = next;
-                        let updated_show = updated.show.clone();
-                        store.active_show.set(Some(updated));
-                        store.podcasts.update(|list| {
-                            list.retain(|s| s.id != updated_show.id);
-                            if next {
-                                list.insert(0, updated_show.clone());
-                            }
-                        });
-                        let src = store.active_source();
-                        let sid = show_id_sub.clone();
-                        tasks.spawn(async move {
-                            let res = blocking(move || src.subscribe_show(&sid, next)).await;
-                            if !matches!(res, Ok(Ok(()))) {
-                                store.toasts.error(store.t("common.error"));
-                            }
-                        });
-                        store.toasts.info(if next {
-                            store.t("podcast.subscribed")
-                        } else {
-                            store.t("podcast.subscribe")
-                        });
-                    },
+                    move || store.set_show_subscription(subscription.clone(), !subscribed_now),
                 )
                 .min_h(min_h)
             });
@@ -278,7 +251,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
             let hero = detail_hero_custom_subtitle(
                 store,
                 form,
-                store.t("nav.podcasts"),
+                store.nav_label("nav.podcasts"),
                 show.name.clone().into(),
                 subtitle_view,
                 meta,
@@ -382,10 +355,8 @@ fn episode_card_cell(
                 .with(|t| t.as_ref().is_some_and(|c| c.id == id))
     });
     let is_active_playing = computed(move || is_active.get() && store.is_playing.get());
-    let is_liked = computed(move || {
-        let id = ep_memo.with(|e| e.as_ref().map(|t| t.id.clone()).unwrap_or_default());
-        !id.is_empty() && store.is_liked(&id)
-    });
+    let is_liked =
+        computed(move || ep_memo.with(|e| e.as_ref().is_some_and(|t| store.track_is_liked(t))));
     let has_notes = computed(move || {
         ep_memo.with(|e| e.as_ref().is_some_and(|t| !t.description.trim().is_empty()))
     });
@@ -610,13 +581,27 @@ fn episode_card_cell(
                     .flex_row()
                     .items_center()
                     .gap(px(if form.is_phone() { 6.0 } else { 4.0 }))
-                    .child(heart_button(
-                        is_liked,
-                        move || store.t("player.like"),
+                    .child(when(
                         move || {
-                            if let Some(ep) = q_like.get(at.index()).cloned() {
-                                store.toggle_like(ep);
-                            }
+                            ep_memo.with(|e| e.as_ref().is_some_and(|t| store.can_like_track(t)))
+                        },
+                        move || {
+                            let q_like = Rc::clone(&q_like);
+                            heart_button(
+                                is_liked,
+                                move || {
+                                    store.t(if is_liked.get() {
+                                        "player.unlike"
+                                    } else {
+                                        "player.like"
+                                    })
+                                },
+                                move || {
+                                    if let Some(ep) = q_like.get(at.index()).cloned() {
+                                        store.toggle_like(ep);
+                                    }
+                                },
+                            )
                         },
                     ))
                     .child(icon_button_sized(
