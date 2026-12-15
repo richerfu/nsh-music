@@ -583,10 +583,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Cache nsh-platform-harmonyos CLI binary
+      - name: Restore cached nsh-platform-harmonyos CLI binary
         if: matrix.platform == 'harmonyos'
         id: cache-nsh-harmonyos
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/nsh-platform-harmonyos
           key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-linux-x64
@@ -637,10 +637,6 @@ jobs:
             echo "OHOS_NDK_HOME=$HOS_SDK_HOME/default/openharmony"
             echo "HARMONYOS_RESTOOL_LD_LIBRARY_PATH=$SDK_LIB_DIRS"
             echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=$HOS_SDK_HOME/default/openharmony/native/sysroot -D__MUSL__"
-            # Prevent `nsh-platform-harmonyos` 0.8.0 from resolving its own unpacked Cargo registry
-            # directory as a `path` dependency, which splits `nsh-platform-harmonyos` into two
-            # crate copies alongside `nsh-music-platforms`/`nsh-web-signin` and white-screens on boot.
-            echo "NSH_HARMONYOS_SOURCE=/nonexistent"
           } >> "$GITHUB_ENV"
 
           rustup target add aarch64-unknown-linux-ohos
@@ -663,6 +659,13 @@ jobs:
           npm install -g "@ohos-rs/arkdown@${ARKDOWN_VERSION}"
           arkdown --version
 
+      - name: Save nsh-platform-harmonyos CLI binary cache
+        if: matrix.platform == 'harmonyos' && steps.cache-nsh-harmonyos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/nsh-platform-harmonyos
+          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-linux-x64
+
       - name: Package HarmonyOS HAP (arm64)
         if: matrix.platform == 'harmonyos'
         shell: bash
@@ -684,91 +687,63 @@ jobs:
             exit 1
           fi
 
-          # 1b. Ensure HarmonyOS NEXT / PC (`2in1`) layered icon, EntryAbility `backgroundModes`,
-          # and mobile edge-to-edge full-screen layout are staged consistently (idempotent with
-          # both `nsh-platform-harmonyos` 0.8.0 and newer releases that emit them natively).
-          MEDIA_DIR="$PROJ_DIR/AppScope/resources/base/media"
-          cp assets/app-icon.png "$MEDIA_DIR/app_icon.png"
-          cp assets/app-icon-android-background.png "$MEDIA_DIR/app_icon_background.png"
-          cp assets/app-icon-android-foreground.png "$MEDIA_DIR/app_icon_foreground.png"
-          rm -f "$MEDIA_DIR/app_icon.svg"
-          python3 - "$PROJ_DIR" <<'PY'
+          # 1b. Verify generated HarmonyOS manifest, layered icon, themed launch screen,
+          # background audio mode, and edge-to-edge EntryAbility emitted by nsh-platform-harmonyos.
+          python3 - "$PROJ_DIR" "$VERSION" <<'PY'
           import json, pathlib, sys
 
           proj = pathlib.Path(sys.argv[1])
-          media = proj / "AppScope/resources/base/media"
-          (media / "layered_image.json").write_text(
-              json.dumps(
-                  {
-                      "layered-image": {
-                          "background": "$media:app_icon_background",
-                          "foreground": "$media:app_icon_foreground",
-                      }
-                  },
-                  indent=2,
-              )
-              + "\n",
-              encoding="utf-8",
+          expected_version = sys.argv[2]
+
+          app_media = proj / "AppScope/resources/base/media"
+          for name in ("layered_image.json", "app_icon_background.png", "app_icon_foreground.png"):
+              assert (app_media / name).is_file(), f"missing AppScope media asset: {name}"
+          assert not (app_media / "app_icon.svg").exists(), "legacy app_icon.svg should not be staged"
+
+          layered = json.loads((app_media / "layered_image.json").read_text(encoding="utf-8"))
+          assert layered.get("layered-image") == {
+              "background": "$media:app_icon_background",
+              "foreground": "$media:app_icon_foreground",
+          }, f"unexpected layered_image.json: {layered}"
+
+          app_cfg = json.loads((proj / "AppScope/app.json5").read_text(encoding="utf-8"))["app"]
+          assert app_cfg.get("icon") == "$media:layered_image", f"unexpected app.icon: {app_cfg.get('icon')}"
+          assert app_cfg.get("versionName") == expected_version, (
+              f"unexpected app.versionName: {app_cfg.get('versionName')} != {expected_version}"
           )
 
-          app_json_path = proj / "AppScope/app.json5"
-          app_cfg = json.loads(app_json_path.read_text(encoding="utf-8"))
-          app_cfg["app"]["icon"] = "$media:layered_image"
-          app_json_path.write_text(json.dumps(app_cfg, indent=2) + "\n", encoding="utf-8")
-
-          mod_json_path = proj / "entry/src/main/module.json5"
-          mod_cfg = json.loads(mod_json_path.read_text(encoding="utf-8"))
-          abilities = mod_cfg["module"].get("abilities", [])
-          assert abilities, "expected at least one ability in module.json5"
+          mod_cfg = json.loads((proj / "entry/src/main/module.json5").read_text(encoding="utf-8"))["module"]
+          abilities = mod_cfg.get("abilities", [])
+          entry_ability = next((a for a in abilities if a.get("name") == "EntryAbility"), None)
+          assert entry_ability is not None, "EntryAbility missing from module.json5"
           for ability in abilities:
-              ability["icon"] = "$media:layered_image"
-              assert ability.get("startWindowIcon") == "$media:app_icon", (
+              assert ability.get("icon") == "$media:layered_image", (
+                  f"unexpected icon in {ability.get('name')}: {ability.get('icon')}"
+              )
+              assert ability.get("startWindowIcon") == "$media:start_window_icon", (
                   f"unexpected startWindowIcon in {ability.get('name')}: {ability.get('startWindowIcon')}"
               )
-              if ability.get("name") == "EntryAbility":
-                  modes = list(ability.get("backgroundModes", []))
-                  if "audioPlayback" not in modes:
-                      modes.append("audioPlayback")
-                  ability["backgroundModes"] = modes
-          mod_json_path.write_text(json.dumps(mod_cfg, indent=2) + "\n", encoding="utf-8")
+              assert ability.get("startWindowBackground") == "$color:start_window_background", (
+                  f"unexpected startWindowBackground in {ability.get('name')}: {ability.get('startWindowBackground')}"
+              )
+          assert "audioPlayback" in entry_ability.get("backgroundModes", []), (
+              f"EntryAbility missing audioPlayback backgroundMode: {entry_ability.get('backgroundModes')}"
+          )
 
-          ea_path = proj / "entry/src/main/ets/entryability/EntryAbility.ets"
-          ea_src = ea_path.read_text(encoding="utf-8")
-          if "setWindowLayoutFullScreen" not in ea_src:
-              ea_src = 'import { deviceInfo } from "@kit.BasicServicesKit";\n' + ea_src
-              target = '  onWindowStageCreate(windowStage: window.WindowStage): void {\n    windowStage.loadContent("pages/Index");\n  }'
-              replacement = "\n".join([
-                  '  onWindowStageCreate(windowStage: window.WindowStage): void {',
-                  '    try {',
-                  '      windowStage',
-                  '        .loadContent("pages/Index")',
-                  '        .then((): void => {',
-                  '          const deviceType = (deviceInfo.deviceType ?? "").trim();',
-                  '          if (deviceType === "2in1" || deviceType === "pc" || deviceType === "desktop") {',
-                  '            return;',
-                  '          }',
-                  '          try {',
-                  '            windowStage',
-                  '              .getMainWindowSync()',
-                  '              .setWindowLayoutFullScreen(true)',
-                  '              .catch((): void => {});',
-                  '          } catch {}',
-                  '        })',
-                  '        .catch((): void => {});',
-                  '    } catch {}',
-                  '  }',
-              ])
-              if target in ea_src:
-                  ea_src = ea_src.replace(target, replacement, 1)
-                  ea_path.write_text(ea_src, encoding="utf-8")
+          entry_res = proj / "entry/src/main/resources"
+          for rel in (
+              "base/media/start_window_icon.png",
+              "dark/media/start_window_icon.png",
+              "base/element/color.json",
+              "dark/element/color.json",
+          ):
+              assert (entry_res / rel).is_file(), f"missing launch screen resource: {rel}"
+
+          ea_src = (proj / "entry/src/main/ets/entryability/EntryAbility.ets").read_text(encoding="utf-8")
+          assert "setWindowLayoutFullScreen" in ea_src, "EntryAbility.ets missing setWindowLayoutFullScreen"
+
+          print("Verified HarmonyOS project metadata, layered icon, themed launch screen, and EntryAbility")
           PY
-          grep -q '"icon": *"\$media:layered_image"' "$PROJ_DIR/AppScope/app.json5"
-          grep -q '"icon": *"\$media:layered_image"' "$PROJ_DIR/entry/src/main/module.json5"
-          grep -q '"startWindowIcon": *"\$media:app_icon"' "$PROJ_DIR/entry/src/main/module.json5"
-          grep -q '"audioPlayback"' "$PROJ_DIR/entry/src/main/module.json5"
-          grep -q 'setWindowLayoutFullScreen' "$PROJ_DIR/entry/src/main/ets/entryability/EntryAbility.ets"
-          test -f "$MEDIA_DIR/layered_image.json"
-          test ! -e "$MEDIA_DIR/app_icon.svg"
 
           # 2. Install OHPM workspace/module dependencies via ohpm-rs
           (cd "$PROJ_DIR" && ohpm-rs install --all)
