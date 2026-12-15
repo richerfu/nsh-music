@@ -2,96 +2,50 @@
 //! (`1280x800`), Pad Landscape (`1024x768`), Pad Portrait (`768x1024`), and
 //! Phone (`390x844`) viewports.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nsh_core::geometry::{Edges, Points, Size};
 use nsh_core::platform::{Idiom, Os};
+use nsh_core::storage::{StorageBackend, StorageChange};
 use nsh_engine::{EngineConfig, Environment, Root};
-use nsh_music_core::local::LocalMusicSource;
 use nsh_music_core::session::PlaybackSession;
 use nsh_music_core::settings::AppSettings;
 use nsh_testing::Headless;
+
+struct EphemeralStorage;
+
+impl StorageBackend for EphemeralStorage {
+    fn load(&self) -> Result<BTreeMap<String, String>, String> {
+        Ok(BTreeMap::new())
+    }
+
+    fn write(&self, _change: StorageChange) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 const GONE_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_TOUCH_TARGET_PT: f32 = 44.0;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes headless UI tests and snapshots/restores all persisted user files
-/// (`settings.json`, `session.json`, `library.json`, `plugins/`, `plugin-data/`)
-/// so every test starts completely empty (zero mock data) and leaves the host
-/// directories untouched.
+/// Serializes headless UI tests (which may toggle process-scoped env vars) and
+/// isolates every test inside a fresh temporary storage root under
+/// `std::env::temp_dir()`.
+///
+/// Host user directories (`~/Library/Application Support/nsh-music`,
+/// `~/.config/nsh-music`, `~/Library/Caches/nsh-music`, etc.) are never read,
+/// written, renamed, or deleted — even if a test process is abruptly killed.
 static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
-
-struct FileBackup {
-    path: PathBuf,
-    prev: Option<Vec<u8>>,
-}
-
-impl FileBackup {
-    fn stash(path: PathBuf) -> Self {
-        let prev = fs::read(&path).ok();
-        let _ = fs::remove_file(&path);
-        Self { path, prev }
-    }
-
-    fn restore(&self) {
-        match &self.prev {
-            Some(bytes) => {
-                if let Some(parent) = self.path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(&self.path, bytes);
-            }
-            None => {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
-struct DirBackup {
-    path: PathBuf,
-    backup: Option<PathBuf>,
-}
-
-impl DirBackup {
-    fn stash(path: PathBuf, suffix: u64) -> Self {
-        let backup = if path.exists() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("dir");
-            let dest = path.with_file_name(format!(
-                "{name}.nsh-test-backup-{}-{suffix}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&dest);
-            fs::rename(&path, &dest).expect("stash existing directory for test isolation");
-            Some(dest)
-        } else {
-            None
-        };
-        Self { path, backup }
-    }
-
-    fn restore(&self) {
-        let _ = fs::remove_dir_all(&self.path);
-        if let Some(backup) = &self.backup {
-            let _ = fs::rename(backup, &self.path);
-        }
-    }
-}
 
 struct IsolatedStateGuard {
     _lock: MutexGuard<'static, ()>,
-    settings: FileBackup,
-    session: FileBackup,
-    library: FileBackup,
-    plugins_dir: DirBackup,
-    plugin_data_dir: DirBackup,
-    cache_dirs: Vec<DirBackup>,
+    storage_root: PathBuf,
     temp_dirs: Vec<PathBuf>,
 }
 
@@ -100,46 +54,31 @@ impl IsolatedStateGuard {
         let lock = TEST_STATE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let suffix = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-
-        let library_path = LocalMusicSource::default_library_path();
-        let data_base = library_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| std::env::temp_dir().join("nsh-music"));
-
-        let settings = FileBackup::stash(AppSettings::default_path());
-        let session = FileBackup::stash(PlaybackSession::default_path());
-        let library = FileBackup::stash(library_path);
-        let plugins_dir = DirBackup::stash(data_base.join("plugins"), suffix);
-        let plugin_data_dir = DirBackup::stash(data_base.join("plugin-data"), suffix);
-
-        let mut cache_roots = vec![
-            data_base.clone(),
-            data_base.with_file_name("com.richerfu.nshmusic.test"),
-        ];
-        let temp_root = std::env::temp_dir().join("nsh-music");
-        if !cache_roots.contains(&temp_root) {
-            cache_roots.push(temp_root);
-        }
-        let mut cache_dirs = Vec::new();
-        for root in cache_roots {
-            for leaf in ["catalog-cache", "lyrics-cache"] {
-                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                cache_dirs.push(DirBackup::stash(root.join(leaf), seq));
-            }
-        }
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let storage_root = std::env::temp_dir().join(format!(
+            "nsh-music-app-flow-state-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&storage_root);
+        fs::create_dir_all(&storage_root).expect("create isolated test storage root");
 
         Self {
             _lock: lock,
-            settings,
-            session,
-            library,
-            plugins_dir,
-            plugin_data_dir,
-            cache_dirs,
+            storage_root,
             temp_dirs: Vec::new(),
         }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.storage_root.join("settings.json")
+    }
+
+    fn session_path(&self) -> PathBuf {
+        self.storage_root.join("session.json")
+    }
+
+    fn plugins_dir(&self) -> PathBuf {
+        self.storage_root.join("plugins")
     }
 
     fn make_temp_dir(&mut self, label: &str) -> PathBuf {
@@ -153,6 +92,61 @@ impl IsolatedStateGuard {
         self.temp_dirs.push(dir.clone());
         dir
     }
+
+    fn start_viewport(&self, width: f32, height: f32, os: Os, idiom: Idiom) -> Headless {
+        self.start_viewport_with_env(
+            width,
+            height,
+            os,
+            idiom,
+            Edges::default(),
+            Points(0.0),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_viewport_with_env(
+        &self,
+        width: f32,
+        height: f32,
+        os: Os,
+        idiom: Idiom,
+        safe_area: Edges<Points>,
+        keyboard_height: Points,
+        reduce_motion: bool,
+    ) -> Headless {
+        let viewport = Size::new(Points(width), Points(height));
+        let root = Root::of::<nsh_app_music::App>()
+            .tokens(nsh_app_music::app_tokens())
+            .app_id("com.richerfu.nshmusic.test")
+            .url_schemes(["nsh-music", "mygo-music"]);
+        let env = Environment {
+            window: viewport,
+            os,
+            idiom,
+            safe_area,
+            keyboard_height,
+            reduce_motion,
+            ..Environment::default()
+        };
+
+        let mut config = EngineConfig::new(root);
+        config.viewport = viewport;
+        config.environment = env;
+        config.data_dir = Some(self.storage_root.clone());
+        config.storage = Some(Arc::new(EphemeralStorage));
+        config.context = config
+            .context
+            .with(nsh_app_music::state::StorageRootOverride(
+                self.storage_root.clone(),
+            ));
+
+        let mut app = Headless::start(config).expect("headless nsh-music engine starts");
+        app.wait_for_within("id:nsh-music-root", Duration::from_secs(15))
+            .expect("root container mounts");
+        app
+    }
 }
 
 impl Drop for IsolatedStateGuard {
@@ -160,14 +154,7 @@ impl Drop for IsolatedStateGuard {
         for dir in &self.temp_dirs {
             let _ = fs::remove_dir_all(dir);
         }
-        for backup in self.cache_dirs.iter().rev() {
-            backup.restore();
-        }
-        self.plugins_dir.restore();
-        self.plugin_data_dir.restore();
-        self.library.restore();
-        self.session.restore();
-        self.settings.restore();
+        let _ = fs::remove_dir_all(&self.storage_root);
     }
 }
 
@@ -431,52 +418,6 @@ export async function account() {
     .expect("write fixture phone auth index.js");
 }
 
-fn start_viewport(width: f32, height: f32, os: Os, idiom: Idiom) -> Headless {
-    start_viewport_with_env(
-        width,
-        height,
-        os,
-        idiom,
-        Edges::default(),
-        Points(0.0),
-        false,
-    )
-}
-
-fn start_viewport_with_env(
-    width: f32,
-    height: f32,
-    os: Os,
-    idiom: Idiom,
-    safe_area: Edges<Points>,
-    keyboard_height: Points,
-    reduce_motion: bool,
-) -> Headless {
-    let viewport = Size::new(Points(width), Points(height));
-    let root = Root::of::<nsh_app_music::App>()
-        .tokens(nsh_app_music::app_tokens())
-        .app_id("com.richerfu.nshmusic.test")
-        .url_schemes(["nsh-music", "mygo-music"]);
-    let env = Environment {
-        window: viewport,
-        os,
-        idiom,
-        safe_area,
-        keyboard_height,
-        reduce_motion,
-        ..Environment::default()
-    };
-
-    let mut config = EngineConfig::new(root);
-    config.viewport = viewport;
-    config.environment = env;
-
-    let mut app = Headless::start(config).expect("headless nsh-music engine starts");
-    app.wait_for_within("id:nsh-music-root", Duration::from_secs(15))
-        .expect("root container mounts");
-    app
-}
-
 fn node_bounds(app: &Headless, test_id: &str) -> Result<(f32, f32, f32, f32), String> {
     let nodes = app.screen().layout_nodes();
     let Some(node) = nodes
@@ -531,8 +472,8 @@ fn check_min_touch_targets(app: &Headless, test_ids: &[&str]) -> Vec<String> {
 
 #[test]
 fn desktop_zero_mock_empty_boot_settings_and_locale() {
-    let _guard = IsolatedStateGuard::acquire();
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let guard = IsolatedStateGuard::acquire();
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
 
     // 1. Desktop shell mounts cleanly with zero fake/mock tracks and actionable CTAs.
     app.wait_for("id:desktop-shell").unwrap();
@@ -655,7 +596,7 @@ fn desktop_local_wav_scan_playback_and_capability_gated_now_playing() {
     let music_dir = guard.make_temp_dir("wav-scan");
     write_fixture_local_wavs(&music_dir);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
     app.wait_for("还没有音乐").unwrap();
 
@@ -763,7 +704,7 @@ fn desktop_modal_layout_regression_and_staged_plugin_install() {
     let plugin_dir = guard.make_temp_dir("fixture-plugin");
     write_fixture_js_plugin(&plugin_dir);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
     assert!(!app.screen().matches("id:nav-plugins").unwrap());
 
@@ -912,8 +853,8 @@ fn desktop_modal_layout_regression_and_staged_plugin_install() {
 
 #[test]
 fn pad_pins_navigation_only_when_the_content_still_fits() {
-    let _guard = IsolatedStateGuard::acquire();
-    let mut app = start_viewport_with_env(
+    let guard = IsolatedStateGuard::acquire();
+    let mut app = guard.start_viewport_with_env(
         1024.0,
         768.0,
         Os::Android,
@@ -955,8 +896,8 @@ fn pad_pins_navigation_only_when_the_content_still_fits() {
 
 #[test]
 fn desktop_search_shortcut_survives_sidebar_and_layout_changes() {
-    let _guard = IsolatedStateGuard::acquire();
-    let mut app = start_viewport_with_env(
+    let guard = IsolatedStateGuard::acquire();
+    let mut app = guard.start_viewport_with_env(
         1120.0,
         760.0,
         Os::Linux,
@@ -995,7 +936,7 @@ fn pad_landscape_and_portrait_adaptive_flows() {
     let music_dir = guard.make_temp_dir("pad-wav");
     write_fixture_local_wavs(&music_dir);
 
-    let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+    let mut app = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
 
     // 1. Pad Landscape (1024x768): left icon rail + floating player dock + zero-mock boot.
     app.wait_for("id:shell-pad-landscape").unwrap();
@@ -1134,7 +1075,7 @@ fn phone_flows_back_press_sheet_dismiss_and_touch_targets() {
     let music_dir = guard.make_temp_dir("phone-wav");
     write_fixture_local_wavs(&music_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
 
     // 1. Phone shell boots cleanly in zero-mock empty state without duplicate top gear, header, or back arrow.
     app.wait_for("id:shell-phone").unwrap();
@@ -1337,7 +1278,7 @@ fn phone_single_header_and_web_sign_in_refresh() {
     let plugin_dir = guard.make_temp_dir("phone-auth-plugin");
     write_fixture_phone_auth_plugin(&plugin_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.wait_for("id:shell-phone").unwrap();
     app.wait_for("id:phone-header").unwrap();
     app.wait_for("id:phone-source-switcher").unwrap();
@@ -1560,7 +1501,7 @@ fn phone_browse_tab_cache_and_idempotent_switch() {
     let plugin_dir = guard.make_temp_dir("phone-browse-cache-plugin");
     write_fixture_phone_auth_plugin(&plugin_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.wait_for("id:shell-phone").unwrap();
     app.wait_for("id:phone-tab-bar").unwrap();
 
@@ -1653,8 +1594,8 @@ fn phone_browse_tab_cache_and_idempotent_switch() {
 
 #[test]
 fn desktop_linux_closing_settings_keeps_main_alive_and_closing_main_quits() {
-    let _guard = IsolatedStateGuard::acquire();
-    let mut app = start_viewport(1280.0, 800.0, Os::Linux, Idiom::Desktop);
+    let guard = IsolatedStateGuard::acquire();
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::Linux, Idiom::Desktop);
 
     app.wait_for("id:desktop-shell").unwrap();
     assert!(
@@ -1760,7 +1701,7 @@ fn phone_source_switcher_and_reactive_plugin_card_status() {
     let plugin_dir = guard.make_temp_dir("phone-source-switcher-plugin");
     write_fixture_phone_auth_plugin(&plugin_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.wait_for("id:shell-phone").unwrap();
     app.wait_for("id:phone-source-switcher").unwrap();
 
@@ -1854,7 +1795,7 @@ fn phone_mobile_virtual_compat_toggle_and_plugin_runtime_error_banner() {
     let plugin_dir = guard.make_temp_dir("phone-virtual-cli-plugin");
     write_fixture_virtual_cli_plugin(&plugin_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.wait_for("id:shell-phone").unwrap();
 
     // 1. Navigate to Settings -> Plugins and verify the Mobile Virtualization Compatibility switch defaults ON.
@@ -1922,14 +1863,14 @@ fn phone_mobile_virtual_compat_toggle_and_plugin_runtime_error_banner() {
     app.wait_for("id:phone-settings-detail >> text:需要桌面外部程序")
         .unwrap();
 
-    let raw_settings = fs::read_to_string(AppSettings::default_path())
+    let raw_settings = fs::read_to_string(guard.settings_path())
         .expect("settings.json should be persisted after toggling mobile_virtual_compat");
     assert!(
         raw_settings.contains("\"mobileVirtualCompat\": false"),
         "persisted settings.json must contain mobileVirtualCompat=false, got:\n{raw_settings}"
     );
     assert!(
-        !AppSettings::load()
+        !AppSettings::load_from(guard.settings_path())
             .expect("reload settings.json")
             .mobile_virtual_compat,
         "reloaded AppSettings.mobile_virtual_compat must be false"
@@ -1962,7 +1903,7 @@ fn phone_mobile_virtual_compat_toggle_and_plugin_runtime_error_banner() {
     app.wait_for("id:phone-settings-detail >> text:移动端虚拟化兼容")
         .unwrap();
     assert!(
-        AppSettings::load()
+        AppSettings::load_from(guard.settings_path())
             .expect("reload settings.json")
             .mobile_virtual_compat,
         "reloaded AppSettings.mobile_virtual_compat must be true after re-enabling"
@@ -1975,7 +1916,7 @@ fn phone_now_playing_more_tab_and_song_more_sheet() {
     let music_dir = guard.make_temp_dir("phone-np-more-wav");
     write_fixture_local_wavs(&music_dir);
 
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.wait_for("id:shell-phone").unwrap();
     app.wait_for("还没有音乐").unwrap();
 
@@ -2278,7 +2219,7 @@ fn pad_pagination_load_more_dedup_and_stop() {
     let plugin_dir = guard.make_temp_dir("pad-paged-plugin");
     write_fixture_paged_lyrics_plugin(&plugin_dir, &wav_path);
 
-    let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+    let mut app = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
     install_and_select_paged_plugin_on_pad(&mut app, &plugin_dir);
 
     // 1. Search pagination (`load_more_search`): auto-loads deduplicated page 2 and stops.
@@ -2398,7 +2339,7 @@ fn pad_structured_lyrics_render_and_stale_clear_on_track_change() {
     let plugin_dir = guard.make_temp_dir("pad-lyrics-plugin");
     write_fixture_paged_lyrics_plugin(&plugin_dir, &wav_path);
 
-    let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+    let mut app = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
     install_and_select_paged_plugin_on_pad(&mut app, &plugin_dir);
 
     // 1. Play Track A (`pg-1`), which returns structured `Lyrics { lines, lrc: "" }`.
@@ -2443,7 +2384,7 @@ fn form_factor_parity_source_switcher_virtual_compat_and_now_playing() {
     // 1. Desktop (1280x800): source switcher, Settings -> Plugins virtual compat switch,
     //    Now Playing open/tab switch/lazy song menu/close.
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
 
         app.press("id:desktop-source-switcher").unwrap();
@@ -2503,7 +2444,7 @@ fn form_factor_parity_source_switcher_virtual_compat_and_now_playing() {
     // 2. Pad Landscape (1024x768) & Pad Portrait (768x1024): source switcher, Settings -> Plugins
     //    virtual compat switch, Now Playing open/close, lazy song menu, and >= 44pt touch bounds.
     {
-        let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+        let mut app = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
         app.wait_for("id:shell-pad-landscape").unwrap();
         let mut touch_violations = Vec::new();
 
@@ -2633,7 +2574,7 @@ fn form_factor_parity_source_switcher_virtual_compat_and_now_playing() {
     // 3. Phone (390x844): source switcher, Settings -> Plugins virtual compat switch,
     //    and Now Playing open/lazy song menu/close.
     {
-        let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+        let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
         app.wait_for("id:shell-phone").unwrap();
         let mut touch_violations = Vec::new();
 
@@ -2723,7 +2664,7 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
     // 1. Desktop (1280x800): Now Playing open -> hierarchical & opaque deep links close Now Playing,
     //    open/focus Desktop Settings child window on Plugins, and open ConfirmPluginInstall cleanly.
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
 
         app.on_pick_paths(vec![music_dir.clone()]).unwrap();
@@ -2798,7 +2739,7 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
     // 2. Pad (1024x768): Now Playing open -> hierarchical & opaque deep links close Now Playing,
     //    navigate to Route::Settings (Plugins split section), and open ConfirmPluginInstall cleanly.
     {
-        let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+        let mut app = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
         app.wait_for("id:shell-pad-landscape").unwrap();
         app.wait_for("id:pad-main-viewport >> text:Acoustic Sunrise")
             .unwrap();
@@ -2834,7 +2775,7 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
     // 3. Phone (390x844): Now Playing open -> hierarchical & opaque deep links close Now Playing,
     //    navigate to Route::SettingsDetail(Plugins), and open ConfirmPluginInstall cleanly.
     {
-        let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+        let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
         app.wait_for("id:shell-phone").unwrap();
         app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
             .unwrap();
@@ -2884,7 +2825,7 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
 
 #[test]
 fn mobile_ime_and_four_edge_safe_area_avoidance() {
-    let _guard = IsolatedStateGuard::acquire();
+    let guard = IsolatedStateGuard::acquire();
 
     // (a) & (b) Portrait Phone (390x844, safe_area top=47, bottom=34):
     // Verify 4-edge safe-area clearance, modal IME lift, and Phone shell IME avoidance.
@@ -2895,7 +2836,7 @@ fn mobile_ime_and_four_edge_safe_area_avoidance() {
             bottom: Points(34.0),
             left: Points(0.0),
         };
-        let mut app = start_viewport_with_env(
+        let mut app = guard.start_viewport_with_env(
             390.0,
             844.0,
             Os::Android,
@@ -3057,7 +2998,7 @@ fn mobile_ime_and_four_edge_safe_area_avoidance() {
             bottom: Points(bottom),
             left: Points(left),
         };
-        let mut app = start_viewport_with_env(
+        let mut app = guard.start_viewport_with_env(
             width,
             height,
             os,
@@ -3153,7 +3094,7 @@ fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
     // 1. Open on spacious Desktop (1440x900), verify Cover/Vinyl/Cassette, then dynamically
     //    resize down to compact heights (1100x660, 1100x680, 1024x620, 960x560) while open.
     {
-        let mut app = start_viewport_with_env(
+        let mut app = guard.start_viewport_with_env(
             1440.0,
             900.0,
             Os::MacOs,
@@ -3226,7 +3167,7 @@ fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
 
     // 2. Fresh start directly on compact Desktop viewports (1100x680 and 1024x620).
     for (w, h) in [(1100.0_f32, 680.0_f32), (1024.0_f32, 620.0_f32)] {
-        let mut app = start_viewport_with_env(
+        let mut app = guard.start_viewport_with_env(
             w,
             h,
             Os::MacOs,
@@ -3254,7 +3195,7 @@ fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
     // 3. Pad Landscape (1024x768 -> resized to compact 860x600): verify zero top-bar collision,
     //    bottom volume clearance, and >= 44pt touch targets preserved.
     {
-        let mut app = start_viewport_with_env(
+        let mut app = guard.start_viewport_with_env(
             1024.0,
             768.0,
             Os::Ios,
@@ -3331,7 +3272,7 @@ fn search_bar_clear_icons_clear_focused_inputs_suggestions_and_results() {
     let plugin_dir = guard.make_temp_dir("search-clear-plugin");
     write_fixture_js_plugin(&plugin_dir);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     // Install & select the JS plugin (supports `suggest` + `search`) so the
@@ -3485,7 +3426,7 @@ fn search_bar_clear_icons_clear_focused_inputs_suggestions_and_results() {
 
     // 5. Phone Search page clear icon clears focused `search-page-input`.
     drop(app);
-    let mut phone = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut phone = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     phone.wait_for("id:phone-search-btn").unwrap();
     phone.press("id:phone-search-btn").unwrap();
     phone.wait_for("id:search-page-input").unwrap();
@@ -3660,7 +3601,7 @@ fn switching_music_source_clears_browsing_category_search_playback_and_now_playi
         "Beta synced lyric",
     );
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     // Seed Local Music so same-route Home -> Home switch later has observable local tracks.
@@ -3901,7 +3842,7 @@ fn track_table_lossless_badge_and_header_alignment() {
         ),
     );
 
-    let mut app = start_viewport(1000.0, 720.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1000.0, 720.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
     app.on_pick_paths(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
@@ -4008,7 +3949,7 @@ fn track_table_lossless_badge_and_header_alignment() {
         ),
         ("ios-pad-landscape", 1024.0, 768.0, Os::Ios, Idiom::Pad),
     ] {
-        let mut target = start_viewport(w, h, os, idiom);
+        let mut target = guard.start_viewport(w, h, os, idiom);
         target.wait_for("text:Acoustic Sunrise").unwrap();
         target.wait_for("id:track-header-duration").unwrap();
         target.wait_for("id:track-row-lossless").unwrap();
@@ -4072,7 +4013,7 @@ fn track_table_lossless_badge_and_header_alignment() {
 
     // Android Phone (`390x844`): short title badge stays adjacent to title, and long title
     // truncates cleanly so the lossless badge remains intact inside the narrow mobile viewport.
-    let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+    let mut phone = guard.start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
     phone.wait_for("text:Acoustic Sunrise").unwrap();
     phone.wait_for("id:track-row-lossless").unwrap();
     let collect_phone = |id: &str| -> Vec<(f32, f32, f32, f32)> {
@@ -4114,7 +4055,7 @@ fn track_table_lossless_badge_and_header_alignment() {
 }
 
 fn seed_capability_source(guard: &IsolatedStateGuard, code: &str) {
-    let dir = guard.plugins_dir.path.join("test-capabilities");
+    let dir = guard.plugins_dir().join("test-capabilities");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("plugin.json"),
@@ -4132,7 +4073,7 @@ fn seed_capability_source(guard: &IsolatedStateGuard, code: &str) {
         recent_searches: vec!["one".into()],
         ..Default::default()
     }
-    .save()
+    .save_to(guard.session_path())
     .unwrap();
 }
 
@@ -4162,7 +4103,7 @@ fn shared_plugin_source_help_requires_user_choice_and_keeps_failed_like_unset() 
         (1024., 768., Os::Ios, Idiom::Pad, "pad-nav-search"),
         (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
     ] {
-        let mut app = start_viewport(w, h, os, idiom);
+        let mut app = guard.start_viewport(w, h, os, idiom);
         app.press(&format!("id:{entry}")).unwrap();
         app.press("text:one").unwrap();
         app.wait_for("id:track-row-like").unwrap();
@@ -4183,7 +4124,7 @@ fn shared_plugin_source_help_requires_user_choice_and_keeps_failed_like_unset() 
 #[test]
 fn shared_plugin_remote_manifest_routes_queue_to_the_source_and_follows_track_changes() {
     let guard = IsolatedStateGuard::acquire();
-    let dir = guard.plugins_dir.path.join("test-remote");
+    let dir = guard.plugins_dir().join("test-remote");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("plugin.json"),r#"{"id":"test-remote","name":"Speaker","main":"index.js","version":"1.0.0","playback":"remote","permissions":{}}"#).unwrap();
     fs::write(dir.join("index.js"),r#"
@@ -4203,9 +4144,9 @@ fn shared_plugin_remote_manifest_routes_queue_to_the_source_and_follows_track_ch
         recent_searches: vec!["one".into()],
         ..Default::default()
     }
-    .save()
+    .save_to(guard.session_path())
     .unwrap();
-    let mut app = start_viewport(390., 844., Os::Android, Idiom::Phone);
+    let mut app = guard.start_viewport(390., 844., Os::Android, Idiom::Phone);
     app.press("id:phone-search-btn").unwrap();
     app.press("text:one").unwrap();
     app.wait_for("text:Remote A").unwrap();
@@ -4235,7 +4176,7 @@ fn shared_plugin_qr_only_source_signs_in_after_polling_without_a_direct_export()
         }
     "#,
     );
-    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-account-row").unwrap();
     app.press("id:desktop-account-row").unwrap();
     app.wait_for("text:Scan to continue").unwrap();
@@ -4279,7 +4220,7 @@ fn shared_plugin_search_capability_gates_every_entry_point() {
         (390., 844., Os::Ios, Idiom::Phone, "phone-search-btn"),
         (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
     ] {
-        let mut app = start_viewport(w, h, os, idiom);
+        let mut app = guard.start_viewport(w, h, os, idiom);
         app.wait_for("text:Test capabilities").unwrap();
         assert!(
             !app.screen().matches(&format!("id:{button}")).unwrap(),
@@ -4319,7 +4260,7 @@ fn shared_plugin_likes_use_visible_ids_and_rollback_failed_writes() {
         (1024., 768., Os::Ios, Idiom::Pad, "pad-nav-search"),
         (390., 844., Os::Android, Idiom::Phone, "phone-search-btn"),
     ] {
-        let mut app = start_viewport(w, h, os, idiom);
+        let mut app = guard.start_viewport(w, h, os, idiom);
         if os.is_desktop() {
             app.wait_for("id:nav-liked >> text:My favorites").unwrap();
         }
@@ -4350,7 +4291,7 @@ fn shared_plugin_legacy_exports_and_history_stay_scoped_to_the_source() {
         }
         "#,
     );
-    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
     app.press("id:nav-saved-albums").unwrap();
     app.wait_for("text:Record").unwrap();
     app.press("id:desktop-search-input").unwrap();
@@ -4397,14 +4338,15 @@ fn shared_plugin_episode_actions_are_independent_of_song_likes() {
         }
         "#,
     );
-    let mut app = start_viewport(1280., 800., Os::Windows, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280., 800., Os::Windows, Idiom::Desktop);
     app.press("id:desktop-search-input").unwrap();
     app.press("text:one").unwrap();
     app.wait_for("text:Episode").unwrap();
     assert_eq!(app.screen().count("id:track-row-like").unwrap(), 1);
     app.press("id:track-row-like").unwrap();
     app.wait_until("episode persisted", GONE_TIMEOUT, |_| {
-        PlaybackSession::load().is_ok_and(|s| s.liked_tracks.iter().any(|t| t.id == "ep"))
+        PlaybackSession::load_from(guard.session_path())
+            .is_ok_and(|s| s.liked_tracks.iter().any(|t| t.id == "ep"))
     })
     .unwrap();
     app.press("id:desktop-main-viewport >> text:播客").unwrap();
@@ -4437,7 +4379,7 @@ fn shared_plugin_playlist_rejection_leaves_the_previous_state_and_allows_retry()
         }
     "#,
     );
-    let mut app = start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280., 800., Os::MacOs, Idiom::Desktop);
     app.press("id:desktop-search-input").unwrap();
     app.press("text:one").unwrap();
     app.press("id:desktop-main-viewport >> text:歌单").unwrap();
@@ -4470,7 +4412,7 @@ fn shared_plugin_empty_tab_can_retry_and_uses_only_visible_items_for_paging() {
         }
         "#,
     );
-    let mut app = start_viewport(390., 844., Os::Android, Idiom::Phone);
+    let mut app = guard.start_viewport(390., 844., Os::Android, Idiom::Phone);
     app.press("id:phone-search-btn").unwrap();
     app.press("text:one").unwrap();
     app.wait_for("未找到匹配结果").unwrap();
@@ -4499,7 +4441,7 @@ fn shared_plugin_history_restores_terms_and_pages_without_duplicate_calls() {
         }
     "#,
     );
-    let mut app = start_viewport(1280., 800., Os::Linux, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280., 800., Os::Linux, Idiom::Desktop);
     app.press("id:desktop-search-input").unwrap();
     app.press("text:one").unwrap();
     app.wait_for("id:track-row >> text:one call 1").unwrap();
@@ -4525,7 +4467,7 @@ fn shared_plugin_history_restores_terms_and_pages_without_duplicate_calls() {
 }
 
 fn seed_plugin_search_history(guard: &IsolatedStateGuard) {
-    let dir = guard.plugins_dir.path.join("history-search");
+    let dir = guard.plugins_dir().join("history-search");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("plugin.json"),
@@ -4576,7 +4518,7 @@ export async function search({ query, kind, offset }) {
         recent_searches: vec!["晴天".into(), "雨天".into(), "retry".into()],
         ..Default::default()
     }
-    .save()
+    .save_to(guard.session_path())
     .unwrap();
 }
 
@@ -4584,7 +4526,7 @@ export async function search({ query, kind, offset }) {
 fn plugin_history_search_starts_with_tracks_from_both_desktop_entries() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.press("id:nav-search").unwrap();
     app.press("id:desktop-search-suggestions >> text:晴天")
         .unwrap();
@@ -4612,7 +4554,7 @@ fn plugin_history_search_starts_with_tracks_from_both_desktop_entries() {
 fn plugin_history_search_ignores_the_previous_request_after_clearing() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.type_text("id:desktop-search-input", "slow").unwrap();
     app.submit("id:desktop-search-input").unwrap();
     app.wait_for("id:desktop-main-viewport >> text:“slow”")
@@ -4630,7 +4572,7 @@ fn plugin_history_search_ignores_the_previous_request_after_clearing() {
 fn plugin_history_search_distinguishes_failure_from_empty_results() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.press("id:desktop-search-input").unwrap();
     app.press("id:desktop-search-suggestions >> text:retry")
         .unwrap();
@@ -4645,7 +4587,7 @@ fn plugin_history_search_distinguishes_failure_from_empty_results() {
 fn plugin_history_search_keyboard_selection_and_sidebar_draft() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.press("id:desktop-search-input").unwrap();
     app.wait_for("id:desktop-search-suggestions >> text:晴天")
         .unwrap();
@@ -4686,7 +4628,7 @@ fn plugin_history_search_keyboard_selection_and_sidebar_draft() {
 fn plugin_history_search_ime_and_dismissal_keep_suggestions_in_the_sidebar() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.press("id:nav-search").unwrap();
     app.wait_for("id:desktop-search-suggestions >> text:最近搜索")
         .unwrap();
@@ -4720,7 +4662,7 @@ fn plugin_history_search_ime_and_dismissal_keep_suggestions_in_the_sidebar() {
 fn plugin_history_search_submit_cancels_debounce_and_page_retry_preserves_tracks() {
     let guard = IsolatedStateGuard::acquire();
     seed_plugin_search_history(&guard);
-    let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     app.press("id:phone-search-btn").unwrap();
     app.type_text("id:search-page-input", "pages").unwrap();
     app.submit("id:search-page-input").unwrap();
@@ -4751,7 +4693,7 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
     let plugin_dir = guard.make_temp_dir("sidebar-search-history-plugin");
     write_fixture_js_plugin(&plugin_dir);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     // Install & switch to fixture plugin supporting `suggest` + `search`.
@@ -4848,7 +4790,7 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
     //    Windows & Linux desktop shells (reusing persisted `recent_searches` in session).
     drop(app);
     for os in [Os::Windows, Os::Linux] {
-        let mut desktop = start_viewport(1280.0, 800.0, os, Idiom::Desktop);
+        let mut desktop = guard.start_viewport(1280.0, 800.0, os, Idiom::Desktop);
         desktop.wait_for("id:desktop-shell").unwrap();
         desktop.press("id:desktop-search-input").unwrap();
         desktop
@@ -4881,7 +4823,7 @@ fn desktop_sidebar_search_focus_shows_recent_history() {
         ),
         (1024.0, 768.0, Os::Ios, Idiom::Pad, "id:pad-nav-search"),
     ] {
-        let mut mobile = start_viewport(w, h, os, idiom);
+        let mut mobile = guard.start_viewport(w, h, os, idiom);
         mobile.wait_for(search_btn).unwrap();
         mobile.press(search_btn).unwrap();
         mobile.wait_for("id:search-page-input").unwrap();
@@ -5044,7 +4986,7 @@ fn spawn_mock_rate_limited_release_server(
 #[cfg(feature = "update")]
 #[test]
 fn app_update_check_flows_across_desktop_pad_and_phone() {
-    let _guard = IsolatedStateGuard::acquire();
+    let guard = IsolatedStateGuard::acquire();
 
     // 1. Update-available flow across Desktop, Pad, and Phone (3 checks total).
     let (api_url, server) =
@@ -5053,7 +4995,7 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
 
     // 1a. Desktop Settings child window -> About -> Check for Updates -> Software Update modal.
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
         app.press("id:nav-settings").unwrap();
         app.wait_for("id:settings-nav-about").unwrap();
@@ -5090,7 +5032,7 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
 
     // 1b. Pad (1024x768) Settings -> About -> touch-sized check button & modal.
     {
-        let mut pad = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
+        let mut pad = guard.start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
         pad.wait_for("id:pad-nav-settings").unwrap();
         pad.press("id:pad-nav-settings").unwrap();
         pad.wait_for("id:settings-nav-about").unwrap();
@@ -5108,7 +5050,7 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
 
     // 1c. Phone (390x844, Android) Settings -> About -> bottom sheet modal & Level-1 badge.
     {
-        let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+        let mut phone = guard.start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
         phone.wait_for("id:tab-settings").unwrap();
         phone.press("id:tab-settings").unwrap();
         phone.wait_for("id:phone-settings-about").unwrap();
@@ -5145,7 +5087,7 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
         spawn_mock_release_server(&current_tag, "Current release", 1);
     let _env_guard_2 = UpdateApiEnvGuard::set(&up_to_date_url);
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
         app.press("id:nav-settings").unwrap();
         app.wait_for("id:settings-nav-about").unwrap();
@@ -5177,11 +5119,11 @@ fn app_update_check_flows_across_desktop_pad_and_phone() {
 #[cfg(not(feature = "update"))]
 #[test]
 fn app_update_ui_removed_when_update_feature_disabled() {
-    let _guard = IsolatedStateGuard::acquire();
+    let guard = IsolatedStateGuard::acquire();
 
     // Desktop Settings -> About renders version without the check-for-updates button.
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
         app.press("id:nav-settings").unwrap();
         app.wait_for("id:settings-nav-about").unwrap();
@@ -5199,7 +5141,7 @@ fn app_update_ui_removed_when_update_feature_disabled() {
 
     // Phone Settings -> About list row and detail page render version without update controls.
     {
-        let mut phone = start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
+        let mut phone = guard.start_viewport(390.0, 844.0, Os::Android, Idiom::Phone);
         phone.wait_for("id:tab-settings").unwrap();
         phone.press("id:tab-settings").unwrap();
         phone
@@ -5282,7 +5224,7 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
     )
     .unwrap();
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     app.press("id:nav-settings").unwrap();
@@ -5380,7 +5322,7 @@ fn desktop_macos_lx_style_multiline_plugin_settings_and_save() {
 
     // Phone viewport: verify Level-2 Plugins list shows only standard card content and tapping
     // `设置 ›` pushes Level-3 `Route::PluginDetail` with `<` back navigation.
-    let mut phone = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+    let mut phone = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
     phone.wait_for("id:shell-phone").unwrap();
     phone.press("id:tab-settings").unwrap();
     phone.wait_for("id:phone-settings-plugins").unwrap();
@@ -5430,7 +5372,7 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
     //    - Modal opened in Settings -> closing Settings dismisses it without leaking into Main.
     //    - Modal opened in Main while Settings is open -> closing Settings keeps Main's modal open.
     {
-        let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
         app.press("id:nav-settings").unwrap();
         app.wait_for("id:settings-nav-about").unwrap();
@@ -5523,7 +5465,7 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
     // 2. Narrow desktop viewport (< 900pt where detect_device_form() returns Pad) on macOS:
     //    Settings child window + InstallPlugin modal must still render ONCE without duplication.
     {
-        let mut app = start_viewport(800.0, 700.0, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(800.0, 700.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:pad-nav-settings").unwrap();
         app.press("id:pad-nav-settings").unwrap();
         app.wait_for("id:settings-nav-plugins").unwrap();
@@ -5541,7 +5483,7 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
 
 #[test]
 fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
-    let _guard = IsolatedStateGuard::acquire();
+    let guard = IsolatedStateGuard::acquire();
 
     // 1. Desktop player bar stays completely unclipped across narrow/short/wide viewports
     //    both with the sidebar expanded and collapsed.
@@ -5551,7 +5493,7 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
         (1120.0, 760.0),
         (1280.0, 800.0),
     ] {
-        let mut app = start_viewport(w, h, Os::MacOs, Idiom::Desktop);
+        let mut app = guard.start_viewport(w, h, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:player-bar").unwrap();
         app.wait_for("id:desktop-expand-btn").unwrap();
 
@@ -5607,7 +5549,7 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
     #[cfg(feature = "update")]
     let _env_guard = UpdateApiEnvGuard::set(&up_to_date_url);
     {
-        let mut app = start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
+        let mut app = guard.start_viewport(390.0, 844.0, Os::Ios, Idiom::Phone);
         app.wait_for("id:shell-phone").unwrap();
         app.press("id:tab-settings").unwrap();
         app.wait_for("id:phone-settings-list").unwrap();
@@ -5679,7 +5621,7 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
 }
 
 fn seed_long_paged_plugin(guard: &mut IsolatedStateGuard, wav_path: &Path) {
-    let plugin_dir = guard.plugins_dir.path.join("long-paged");
+    let plugin_dir = guard.plugins_dir().join("long-paged");
     fs::create_dir_all(&plugin_dir).unwrap();
     fs::write(
         plugin_dir.join("plugin.json"),
@@ -5760,7 +5702,7 @@ export async function stream() {{
         active_source_id: "long-paged".into(),
         ..Default::default()
     }
-    .save()
+    .save_to(guard.session_path())
     .unwrap();
 }
 
@@ -5773,7 +5715,7 @@ fn desktop_scroll_to_bottom_auto_loads_long_paginated_lists() {
     write_minimal_wav(&wav_path);
     seed_long_paged_plugin(&mut guard, &wav_path);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     // 1. Liked Songs: page 1 (28 tracks) overflows viewport -> page 2 does NOT load at y=0,
@@ -5848,7 +5790,7 @@ fn desktop_paginated_list_playback_continues_into_next_page() {
     write_minimal_wav(&wav_path);
     seed_long_paged_plugin(&mut guard, &wav_path);
 
-    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
 
     // 1. Liked Songs: play from page 1 (28 tracks, page 2 NOT loaded yet), jump to track 28

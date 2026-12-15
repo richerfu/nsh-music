@@ -9,7 +9,8 @@ pub mod web_cookies;
 pub use artwork::{ArtworkLoader, ResolvedArtwork};
 pub use store::{
     ActiveModal, AppStore, AppWindow, NowPlayingMode, NowPlayingPanel, NowPlayingStageStyle,
-    PluginUpdateCheckState, Route, SettingsSection, SourceEntry, provide_store, use_store,
+    PluginUpdateCheckState, Route, SettingsSection, SourceEntry, StorageRootOverride,
+    provide_store, use_store,
 };
 #[cfg(feature = "update")]
 pub use updater::{AppUpdateInfo, AppUpdateState, RelaunchStrategy, UpdateAction};

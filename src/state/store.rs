@@ -757,6 +757,15 @@ pub struct AppStore {
     root_owner: Owner,
 }
 
+/// Optional per-engine storage root override injected via `EngineConfig::context`.
+///
+/// When present, [`AppStore::new`] stores all settings, playback session, local
+/// library, plugins, plugin data, downloads, and caches under this directory
+/// instead of the host user's default OS directories (used by integration tests
+/// so they never touch real user data, even on abrupt process termination).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageRootOverride(pub PathBuf);
+
 /// Provides an [`AppStore`] to the current NSH component subtree.
 pub fn provide_store(store: AppStore) {
     provide_context(store);
@@ -778,13 +787,22 @@ impl AppStore {
     /// `LocalMusicSource`, `PluginManager`, `AudioEngine`, and `ArtworkLoader`,
     /// starts deep-link handling, and runs the audio engine sync ticker.
     pub fn new() -> Self {
-        let sandbox_root = sandbox_root_dir();
+        let explicit_sandbox_root = nsh_core::element::engine_context::<StorageRootOverride>()
+            .map(|override_root| override_root.0.clone());
+        let sandbox_root = match explicit_sandbox_root.clone() {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            }
+            None => sandbox_root_dir(),
+        };
         let sandbox = sandbox_paths_from_root(&sandbox_root);
-        let use_sandbox = cfg!(any(
-            target_env = "ohos",
-            target_os = "android",
-            target_os = "ios"
-        ));
+        let use_sandbox = explicit_sandbox_root.is_some()
+            || cfg!(any(
+                target_env = "ohos",
+                target_os = "android",
+                target_os = "ios"
+            ));
 
         let settings_path = if use_sandbox {
             sandbox.settings_path.clone()
@@ -797,8 +815,8 @@ impl AppStore {
             PlaybackSession::default_path()
         };
 
-        let mut settings = AppSettings::load_from(&settings_path).unwrap_or_default();
-        let mut session = PlaybackSession::load_from(&session_path).unwrap_or_default();
+        let mut settings = load_or_backup_corrupt(&settings_path, AppSettings::load_from);
+        let mut session = load_or_backup_corrupt(&session_path, PlaybackSession::load_from);
 
         if use_sandbox
             && sandbox.downloads_dir.is_dir()
@@ -8127,6 +8145,37 @@ struct SandboxPaths {
     downloads_dir: PathBuf,
 }
 
+fn load_or_backup_corrupt<'a, T, E, F>(path: &'a Path, loader: F) -> T
+where
+    T: Default,
+    E: std::fmt::Display,
+    F: FnOnce(&'a Path) -> Result<T, E>,
+{
+    match loader(path) {
+        Ok(value) => value,
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music",
+                "failed to load {}: {err}; falling back to defaults",
+                path.display()
+            );
+            if path.is_file() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("state.json");
+                let backup = path.with_file_name(format!("{name}.corrupt-{ts}.bak"));
+                let _ = std::fs::copy(path, &backup);
+            }
+            T::default()
+        }
+    }
+}
+
 fn sandbox_root_dir() -> PathBuf {
     if let Some(dir) = nsh_core::element::data_dir()
         && std::fs::create_dir_all(&dir).is_ok()
@@ -10166,5 +10215,108 @@ mod tests {
             }),
             2
         );
+    }
+
+    #[test]
+    fn load_or_backup_corrupt_preserves_unreadable_json_before_defaulting() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-corrupt-backup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, "{broken json").unwrap();
+
+        let loaded = load_or_backup_corrupt(&settings_path, AppSettings::load_from);
+        assert_eq!(loaded, AppSettings::default());
+        let backups: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("settings.json.corrupt-") && n.ends_with(".bak"))
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "expected 1 corrupt backup, got {backups:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(&backups[0])).unwrap(),
+            "{broken json"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[component]
+    fn StorageRootOverrideTestApp() -> impl IntoElement {
+        let store = AppStore::new();
+        let root = nsh_core::element::engine_context::<StorageRootOverride>()
+            .expect("StorageRootOverride injected")
+            .0
+            .clone();
+
+        assert_eq!(store.settings_path.get(), root.join("settings.json"));
+        assert_eq!(store.session_path.get(), root.join("session.json"));
+        assert_eq!(
+            store.plugin_mgr.with(|m| m.plugins_dir().to_path_buf()),
+            root.join("plugins")
+        );
+        assert_eq!(
+            store.plugin_mgr.with(|m| m.data_dir().to_path_buf()),
+            root.join("plugin-data")
+        );
+        assert_eq!(
+            store.audio.with(|a| a.cache().cache_dir().to_path_buf()),
+            root.join("audio-cache")
+        );
+        assert_eq!(
+            store.artwork.get().cache_dir().to_path_buf(),
+            root.join("artwork-cache")
+        );
+        assert_eq!(store.lyrics_cache_dir.get(), root.join("lyrics-cache"));
+        assert_eq!(store.catalog_cache_dir.get(), root.join("catalog-cache"));
+        assert_eq!(store.downloads_dir(), root.join("downloads"));
+
+        store.audio.with(|a| a.shutdown());
+
+        view()
+            .test_id("storage-root-override-ok")
+            .w(px(120.0))
+            .h(px(40.0))
+            .child(text("ok"))
+    }
+
+    #[test]
+    fn storage_root_override_isolates_all_app_store_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-storage-root-override-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(400.0),
+            nsh_core::geometry::Points(300.0),
+        );
+        let app_root = nsh_engine::Root::of::<StorageRootOverrideTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.storage_override_test");
+        let mut config = nsh_engine::EngineConfig::new(app_root);
+        config.viewport = viewport;
+        config.data_dir = Some(root.clone());
+        config.context = config.context.with(StorageRootOverride(root.clone()));
+        config.environment = nsh_engine::Environment {
+            window: viewport,
+            ..nsh_engine::Environment::default()
+        };
+
+        let mut app =
+            nsh_testing::Headless::start(config).expect("headless storage override test starts");
+        app.wait_for("id:storage-root-override-ok")
+            .expect("StorageRootOverride assertions passed");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
