@@ -787,51 +787,25 @@ impl AppStore {
     /// `LocalMusicSource`, `PluginManager`, `AudioEngine`, and `ArtworkLoader`,
     /// starts deep-link handling, and runs the audio engine sync ticker.
     pub fn new() -> Self {
-        let explicit_sandbox_root = nsh_core::element::engine_context::<StorageRootOverride>()
-            .map(|override_root| override_root.0.clone());
-        let sandbox_root = match explicit_sandbox_root.clone() {
-            Some(dir) => {
-                let _ = std::fs::create_dir_all(&dir);
-                dir
-            }
-            None => sandbox_root_dir(),
-        };
-        let sandbox = sandbox_paths_from_root(&sandbox_root);
-        let use_sandbox = explicit_sandbox_root.is_some()
-            || cfg!(any(
-                target_env = "ohos",
-                target_os = "android",
-                target_os = "ios"
-            ));
+        let layout = StorageLayout::resolve();
 
-        let settings_path = if use_sandbox {
-            sandbox.settings_path.clone()
-        } else {
-            AppSettings::default_path()
-        };
-        let session_path = if use_sandbox {
-            sandbox.session_path.clone()
-        } else {
-            PlaybackSession::default_path()
-        };
+        let mut settings = load_or_backup_corrupt(&layout.settings_path, AppSettings::load_from);
+        let mut session = load_or_backup_corrupt(&layout.session_path, PlaybackSession::load_from);
 
-        let mut settings = load_or_backup_corrupt(&settings_path, AppSettings::load_from);
-        let mut session = load_or_backup_corrupt(&session_path, PlaybackSession::load_from);
-
-        if use_sandbox
-            && sandbox.downloads_dir.is_dir()
-            && std::fs::read_dir(&sandbox.downloads_dir)
+        if layout.sandboxed
+            && layout.downloads_dir.is_dir()
+            && std::fs::read_dir(&layout.downloads_dir)
                 .ok()
                 .is_some_and(|mut it| it.next().is_some())
         {
-            settings.add_local_folder(sandbox.downloads_dir.clone());
+            settings.add_local_folder(layout.downloads_dir.clone());
         }
 
-        let local = Arc::new(if use_sandbox {
+        let local = Arc::new(if layout.sandboxed {
             LocalMusicSource::with_storage(
                 settings.local_folders.clone(),
-                sandbox.local_covers_dir.clone(),
-                Some(sandbox.local_library_path.clone()),
+                layout.local_covers_dir.clone(),
+                Some(layout.local_library_path.clone()),
             )
         } else {
             LocalMusicSource::with_default_storage(settings.local_folders.clone())
@@ -840,8 +814,8 @@ impl AppStore {
             settings.add_local_folder(f);
         }
 
-        let plugin_mgr = Arc::new(if use_sandbox {
-            PluginManager::new(&sandbox.plugins_dir, &sandbox.plugin_data_dir)
+        let plugin_mgr = Arc::new(if layout.sandboxed {
+            PluginManager::new(&layout.plugins_dir, &layout.plugin_data_dir)
                 .or_else(|_| {
                     let fallback = std::env::temp_dir().join("nsh-music-plugins");
                     PluginManager::new(fallback.join("installed"), fallback.join("data"))
@@ -849,7 +823,7 @@ impl AppStore {
                 .expect("initialize plugin manager")
         } else {
             PluginManager::with_default_dirs()
-                .or_else(|_| PluginManager::new(&sandbox.plugins_dir, &sandbox.plugin_data_dir))
+                .or_else(|_| PluginManager::new(&layout.plugins_dir, &layout.plugin_data_dir))
                 .or_else(|_| {
                     let fallback = std::env::temp_dir().join("nsh-music-plugins");
                     PluginManager::new(fallback.join("installed"), fallback.join("data"))
@@ -971,14 +945,14 @@ impl AppStore {
             prefetch_count,
             ..AudioEngineConfig::default()
         };
-        if use_sandbox {
-            audio_cfg.cache.cache_dir = sandbox.audio_cache_dir.clone();
+        if layout.sandboxed {
+            audio_cfg.cache.cache_dir = layout.audio_cache_dir.clone();
         }
         audio_cfg.cache.max_bytes = settings.cache_max_mb.max(128) * 1024 * 1024;
         let audio = AudioEngine::new(audio_cfg.clone())
             .or_else(|_| {
                 let mut retry_cfg = audio_cfg.clone();
-                retry_cfg.cache.cache_dir = sandbox.audio_cache_dir.clone();
+                retry_cfg.cache.cache_dir = layout.audio_cache_dir.clone();
                 AudioEngine::new(retry_cfg)
             })
             .or_else(|_| {
@@ -1032,14 +1006,16 @@ impl AppStore {
             }));
         }
 
-        let artwork = if use_sandbox {
-            ArtworkLoader::new(sandbox.artwork_cache_dir.clone())
+        let artwork = if layout.sandboxed {
+            ArtworkLoader::new(layout.artwork_cache_dir.clone())
         } else {
             ArtworkLoader::default_location()
         };
-        let lyrics_cache_dir = sandbox.lyrics_cache_dir.clone();
-        let catalog_cache_dir = sandbox.catalog_cache_dir.clone();
-        let downloads_dir = sandbox.downloads_dir.clone();
+        let lyrics_cache_dir = layout.lyrics_cache_dir.clone();
+        let catalog_cache_dir = layout.catalog_cache_dir.clone();
+        let downloads_dir = layout.downloads_dir.clone();
+        let settings_path = layout.settings_path;
+        let session_path = layout.session_path;
         let _ = std::fs::create_dir_all(&lyrics_cache_dir);
         let _ = std::fs::create_dir_all(&catalog_cache_dir);
         let initial_cache_bytes = audio.cache_used_bytes();
@@ -8131,7 +8107,8 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SandboxPaths {
+struct StorageLayout {
+    sandboxed: bool,
     settings_path: PathBuf,
     session_path: PathBuf,
     local_covers_dir: PathBuf,
@@ -8143,6 +8120,48 @@ struct SandboxPaths {
     lyrics_cache_dir: PathBuf,
     catalog_cache_dir: PathBuf,
     downloads_dir: PathBuf,
+}
+
+impl StorageLayout {
+    fn resolve() -> Self {
+        if let Some(override_root) = nsh_core::element::engine_context::<StorageRootOverride>() {
+            let root = override_root.0.clone();
+            let _ = std::fs::create_dir_all(&root);
+            return Self::sandbox(&root);
+        }
+
+        let nsh_root = sandbox_root_dir();
+        if cfg!(any(
+            target_env = "ohos",
+            target_os = "android",
+            target_os = "ios"
+        )) {
+            return Self::sandbox(&nsh_root);
+        }
+
+        let mut layout = Self::sandbox(&nsh_root);
+        layout.sandboxed = false;
+        layout.settings_path = AppSettings::default_path();
+        layout.session_path = PlaybackSession::default_path();
+        layout
+    }
+
+    fn sandbox(root: &Path) -> Self {
+        Self {
+            sandboxed: true,
+            settings_path: root.join("settings.json"),
+            session_path: root.join("session.json"),
+            local_covers_dir: root.join("local-covers"),
+            local_library_path: root.join("local-library.json"),
+            plugins_dir: root.join("plugins"),
+            plugin_data_dir: root.join("plugin-data"),
+            audio_cache_dir: root.join("audio-cache"),
+            artwork_cache_dir: root.join("artwork-cache"),
+            lyrics_cache_dir: root.join("lyrics-cache"),
+            catalog_cache_dir: root.join("catalog-cache"),
+            downloads_dir: root.join("downloads"),
+        }
+    }
 }
 
 fn load_or_backup_corrupt<'a, T, E, F>(path: &'a Path, loader: F) -> T
@@ -8159,18 +8178,7 @@ where
                 "failed to load {}: {err}; falling back to defaults",
                 path.display()
             );
-            if path.is_file() {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("state.json");
-                let backup = path.with_file_name(format!("{name}.corrupt-{ts}.bak"));
-                let _ = std::fs::copy(path, &backup);
-            }
+            nsh_music_core::settings::backup_corrupt_file(path);
             T::default()
         }
     }
@@ -8194,20 +8202,9 @@ fn sandbox_root_dir() -> PathBuf {
     fallback
 }
 
-fn sandbox_paths_from_root(root: &Path) -> SandboxPaths {
-    SandboxPaths {
-        settings_path: root.join("settings.json"),
-        session_path: root.join("session.json"),
-        local_covers_dir: root.join("local-covers"),
-        local_library_path: root.join("local-library.json"),
-        plugins_dir: root.join("plugins"),
-        plugin_data_dir: root.join("plugin-data"),
-        audio_cache_dir: root.join("audio-cache"),
-        artwork_cache_dir: root.join("artwork-cache"),
-        lyrics_cache_dir: root.join("lyrics-cache"),
-        catalog_cache_dir: root.join("catalog-cache"),
-        downloads_dir: root.join("downloads"),
-    }
+#[cfg(test)]
+fn sandbox_paths_from_root(root: &Path) -> StorageLayout {
+    StorageLayout::sandbox(root)
 }
 
 #[cfg(test)]
@@ -10316,6 +10313,193 @@ mod tests {
             nsh_testing::Headless::start(config).expect("headless storage override test starts");
         app.wait_for("id:storage-root-override-ok")
             .expect("StorageRootOverride assertions passed");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[component]
+    fn UpgradeRetentionTestApp() -> impl IntoElement {
+        let store = AppStore::new();
+        let root = nsh_core::element::engine_context::<StorageRootOverride>()
+            .expect("StorageRootOverride injected")
+            .0
+            .clone();
+
+        // 1. Settings migrated cleanly from v0.1.4 schema with user preferences preserved.
+        store.settings.with_untracked(|s| {
+            assert_eq!(s.cache_max_mb, 2048);
+            assert_eq!(s.locale, Locale::En);
+            assert_eq!(s.theme_mode, ThemeMode::Dark);
+            assert_eq!(
+                s.prefetch_count,
+                nsh_music_core::settings::DEFAULT_PREFETCH_COUNT
+            );
+        });
+
+        // 2. Installed user plugin survived container relocation with zero extra/fixture plugins.
+        let loaded_ids: Vec<String> = store
+            .plugin_mgr
+            .with(|m| m.plugins().into_iter().map(|p| p.id).collect());
+        assert_eq!(loaded_ids, vec!["kept-plugin".to_owned()]);
+        let plugin = store
+            .plugin_mgr
+            .with(|m| m.get("kept-plugin"))
+            .expect("kept-plugin loaded");
+        assert_eq!(
+            plugin.setting("scriptUrls"),
+            "https://example.invalid/source.js"
+        );
+        assert_eq!(
+            plugin.home().expect("plugin home").title,
+            "Kept User Session: tok-42"
+        );
+
+        // 3. Active source, liked tracks, and recent searches survived intact.
+        assert_eq!(store.active_source_id.get_untracked(), "kept-plugin");
+        assert_eq!(
+            store.recent_searches.get_untracked(),
+            vec!["my favorite song".to_owned()]
+        );
+        store.session.with(|sess| {
+            assert_eq!(sess.liked_tracks.len(), 1);
+            assert_eq!(sess.liked_tracks[0].id, "fav-1");
+            assert_eq!(sess.liked_tracks[0].name, "Saved Favorite");
+        });
+
+        // 4. Existing caches on disk were not cleared during startup.
+        assert!(root.join("audio-cache/kept.audio").is_file());
+        assert!(root.join("artwork-cache/kept.jpg").is_file());
+        assert!(root.join("lyrics-cache/kept.json").is_file());
+        assert!(root.join("catalog-cache/kept.json").is_file());
+
+        store.audio.with(|a| a.shutdown());
+
+        view()
+            .test_id("upgrade-retention-ok")
+            .w(px(120.0))
+            .h(px(40.0))
+            .child(text("ok"))
+    }
+
+    #[test]
+    fn upgrade_preserves_settings_session_plugins_favorites_and_caches_without_extra_data() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-upgrade-retention-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Seed v0.1.4-era settings (omitting newer v0.1.5 fields like prefetchCount / pluginUpdates).
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"themeMode":"dark","locale":"en","cacheMaxMb":2048,"replayGain":true}"#,
+        )
+        .unwrap();
+
+        // Seed persisted playback session with liked track & recent search.
+        std::fs::write(
+            root.join("session.json"),
+            r#"{
+                "activeSourceId": "kept-plugin",
+                "recentSearches": ["my favorite song"],
+                "likedTracks": [
+                    {
+                        "id": "fav-1",
+                        "source": "kept-plugin",
+                        "name": "Saved Favorite",
+                        "artists": [{"id": "a1", "name": "Artist One"}],
+                        "album": {"id": "al1", "name": "Album One"},
+                        "duration": 210000
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        // Seed installed plugin + plugin data + stale absolute path in registry.json.
+        let plugin_dir = root.join("plugins/kept-plugin");
+        let plugin_data_dir = root.join("plugin-data/kept-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&plugin_data_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "id": "kept-plugin",
+                "name": "Kept Plugin",
+                "version": "1.0.0",
+                "main": "index.js",
+                "settings": [{"key": "scriptUrls", "label": "Scripts", "type": "text"}]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("index.js"),
+            r#"export function home() {
+                const tok = host.storage.get("token") || "missing";
+                return { title: "Kept User Session: " + tok, sections: [] };
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugins/registry.json"),
+            r#"{
+                "plugins": [{
+                    "id": "kept-plugin",
+                    "name": "Kept Plugin",
+                    "version": "1.0.0",
+                    "enabled": true,
+                    "granted": true,
+                    "source": {"kind": "discovered"},
+                    "dir": "/stale/previous-container/plugins/kept-plugin",
+                    "installedAt": 1700000000
+                }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_data_dir.join("storage.json"),
+            r#"{"token":"tok-42"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_data_dir.join("settings.json"),
+            r#"{"scriptUrls":"https://example.invalid/source.js"}"#,
+        )
+        .unwrap();
+
+        // Seed pre-existing caches across audio, artwork, lyrics, and catalog.
+        for (dir, file, body) in [
+            ("audio-cache", "kept.audio", b"audio-bytes".as_slice()),
+            ("artwork-cache", "kept.jpg", b"jpg-bytes".as_slice()),
+            ("lyrics-cache", "kept.json", b"{}".as_slice()),
+            ("catalog-cache", "kept.json", b"{}".as_slice()),
+        ] {
+            let d = root.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), body).unwrap();
+        }
+
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(400.0),
+            nsh_core::geometry::Points(300.0),
+        );
+        let app_root = nsh_engine::Root::of::<UpgradeRetentionTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.upgrade_retention_test");
+        let mut config = nsh_engine::EngineConfig::new(app_root);
+        config.viewport = viewport;
+        config.data_dir = Some(root.clone());
+        config.context = config.context.with(StorageRootOverride(root.clone()));
+        config.environment = nsh_engine::Environment {
+            window: viewport,
+            ..nsh_engine::Environment::default()
+        };
+
+        let mut app =
+            nsh_testing::Headless::start(config).expect("headless upgrade retention test starts");
+        app.wait_for("id:upgrade-retention-ok")
+            .expect("upgrade retention assertions passed");
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -15,7 +15,7 @@ use crate::model::{
     Album, AlbumPage, Artist, ArtistPage, Browse, Lyrics, PlaybackMode, Playlist, Quality,
     SearchKind, SearchResult, Section, SourceError, SourceInfo, StreamInfo, Track, TrackPage,
 };
-use crate::settings::atomic_write_bytes;
+use crate::settings::{atomic_write_bytes, backup_corrupt_file};
 use crate::source::{MusicSource, PluginCompatLevel, SourceCompat};
 
 /// Audio file extensions recognized by the local library scanner.
@@ -777,8 +777,31 @@ fn default_library_path() -> PathBuf {
 }
 
 fn load_persisted_library(path: &Path) -> Option<PersistedLibrary> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PersistedLibrary>(&raw).ok()
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_core",
+                "failed to read local library {}: {err}",
+                path.display()
+            );
+            backup_corrupt_file(path);
+            return None;
+        }
+    };
+    match serde_json::from_str::<PersistedLibrary>(&raw) {
+        Ok(lib) => Some(lib),
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_core",
+                "failed to parse local library {}: {err}; preserving backup before falling back",
+                path.display()
+            );
+            backup_corrupt_file(path);
+            None
+        }
+    }
 }
 
 fn persist_state(state: &LocalLibraryState) {
@@ -1398,6 +1421,33 @@ mod tests {
         assert_eq!(embedded_lyrics.lines[0].text, "From embedded tag");
 
         let _ = fs::remove_dir_all(&music_dir);
+        let _ = fs::remove_dir_all(&cover_dir);
+    }
+
+    #[test]
+    fn corrupt_library_json_is_backed_up_before_falling_back() {
+        let lib_dir = temp_dir("corrupt-lib");
+        let cover_dir = temp_dir("corrupt-covers");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let lib_path = lib_dir.join("library.json");
+        fs::write(&lib_path, "{corrupt local library").unwrap();
+
+        let src = LocalMusicSource::with_storage(Vec::new(), cover_dir.clone(), Some(lib_path));
+        assert!(src.all_tracks().is_empty());
+
+        let backups: Vec<_> = fs::read_dir(&lib_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("library.json.corrupt-") && n.ends_with(".bak"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected 1 backup, got {backups:?}");
+        assert_eq!(
+            fs::read_to_string(lib_dir.join(&backups[0])).unwrap(),
+            "{corrupt local library"
+        );
+
+        let _ = fs::remove_dir_all(&lib_dir);
         let _ = fs::remove_dir_all(&cover_dir);
     }
 }
