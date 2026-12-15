@@ -42,7 +42,7 @@ pub(super) fn modal(store: AppStore) -> View {
             let has_entries = store.community.with(|c| !c.entries.is_empty());
             untracked(move || {
                 let entries_view = if has_entries {
-                    virtual_list(
+                    list(
                         move || store.community.with(|c| c.entries.len()),
                         move |at: Position| {
                             let entry_memo = computed(move || {

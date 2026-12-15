@@ -985,13 +985,18 @@ pub fn toast_overlay_for_window(
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
         .pt(move || {
+            let form = theme::detect_device_form();
             let top = theme::top_chrome_inset();
-            let extra = if theme::detect_device_form().is_touch() {
-                10.0
-            } else {
-                12.0
+            // Clear the Phone/Pad top header so a top-center toast never
+            // covers the back button or header actions (nsh 0.9 routes a
+            // press under an interactive toast to the toast).
+            let header = match form {
+                DeviceForm::Phone => 52.0,
+                DeviceForm::Pad { .. } => 62.0,
+                DeviceForm::Desktop => 0.0,
             };
-            px(top + extra)
+            let extra = if form.is_touch() { 10.0 } else { 12.0 };
+            px(top + header + extra)
         })
         .pl(move || px(safe_area().left.0 + 16.0))
         .pr(move || px(safe_area().right.0 + 16.0))

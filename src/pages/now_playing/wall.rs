@@ -406,7 +406,7 @@ fn wall_cover_grid(store: AppStore, form: DeviceForm) -> View {
                     )
             })
             .otherwise(move || {
-                virtual_list(
+                list(
                     move || rows_memo.with(Vec::len),
                     move |at| {
                         wall_row_cell(

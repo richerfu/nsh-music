@@ -1432,7 +1432,7 @@ pub(crate) fn reactive_virtual_track_list(
     let keys_for_list = Rc::clone(&source.keys);
     let on_load_more = source.on_load_more;
 
-    let mut list_el = virtual_list(
+    let mut list_el = list(
         move || count_for_list(),
         move |at: Position| {
             let count_cell = Rc::clone(&count_for_cell);

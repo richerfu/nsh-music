@@ -158,7 +158,7 @@ pub fn queue_panel(store: AppStore, form: DeviceForm) -> View {
                 panel_empty_state(move || store.t("player.queue_empty"))
             })
             .otherwise(move || {
-                virtual_list(
+                list(
                     move || store.queue.with(Vec::len),
                     move |at| queue_row_cell(store, at, touch, is_phone),
                 )
@@ -536,7 +536,7 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
             })
             .otherwise(move || {
                 view().flex_1().w_full().min_h(px(0.0)).child(
-                    virtual_list(
+                    list(
                         move || store.comments.with(Vec::len) + 1,
                         move |at| {
                             let is_footer =

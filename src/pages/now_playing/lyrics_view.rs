@@ -286,7 +286,7 @@ pub fn lyrics_view(store: AppStore, form: DeviceForm) -> View {
                                 .otherwise(move || lyrics_empty_state(store, compact))
                             })
                             .otherwise(move || {
-                                virtual_list(
+                                list(
                                     move || store.lyrics.with(|l| l.lines.len()),
                                     move |at| {
                                         lyric_row_cell(

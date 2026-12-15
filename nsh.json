@@ -23,7 +23,10 @@
   "rust": ".",
   "root": "App",
   "singleInstance": true,
-  "schemes": ["nsh-music", "mygo-music"],
+  "schemes": [
+    "nsh-music",
+    "mygo-music"
+  ],
   "capabilities": {
     "audio": true,
     "windows": true,
@@ -33,18 +36,26 @@
     "picker": true,
     "openUrl": true,
     "fs": {
-      "read": ["${dataDir}"]
+      "read": [
+        "${dataDir}"
+      ]
     },
     "network": {
-      "hosts": ["*"]
+      "hosts": [
+        "*"
+      ]
     },
     "webview": {
-      "hosts": ["*"]
+      "hosts": [
+        "*"
+      ]
     }
   },
   "ios": {
     "infoPlist": {
-      "UIBackgroundModes": ["audio"]
+      "UIBackgroundModes": [
+        "audio"
+      ]
     },
     "launchScreen": {
       "background": {
@@ -88,8 +99,13 @@
         "dark": "assets/launch-screen-dark.png"
       }
     },
-    "querySchemes": ["https", "http"],
-    "backgroundModes": ["audioPlayback"],
+    "querySchemes": [
+      "https",
+      "http"
+    ],
+    "backgroundModes": [
+      "audioPlayback"
+    ],
     "permissions": [
       {
         "name": "ohos.permission.INTERNET",
@@ -102,5 +118,8 @@
         "when": "always"
       }
     ]
+  },
+  "dependencies": {
+    "nsh-platform-harmonyos": "0.9.0"
   }
 }
