@@ -296,7 +296,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                 let count_id = show_id.clone();
                 let keys_id = show_id.clone();
                 let cell_id = show_id.clone();
-                let list_el = virtual_list(
+                let list_el = list(
                     move || {
                         store.active_show.with(|opt| {
                             opt.as_ref()

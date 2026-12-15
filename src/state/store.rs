@@ -5445,7 +5445,7 @@ impl AppStore {
         if !track.name.is_empty() {
             let name = track.name.clone();
             self.spawn_app(async move {
-                let _ = set_clipboard(name).await;
+                let _ = set_clipboard_text(name).await;
             });
             self.toasts.info(self.t("common.copied"));
         }
@@ -5460,7 +5460,7 @@ impl AppStore {
         };
         if !text.is_empty() {
             self.spawn_app(async move {
-                let _ = set_clipboard(text).await;
+                let _ = set_clipboard_text(text).await;
             });
             self.toasts.info(self.t("common.copied"));
         }
@@ -5470,7 +5470,7 @@ impl AppStore {
         if !track.url.is_empty() {
             let url = track.url.clone();
             self.spawn_app(async move {
-                let _ = set_clipboard(url).await;
+                let _ = set_clipboard_text(url).await;
             });
             self.toasts.info(self.t("common.copied"));
         }
