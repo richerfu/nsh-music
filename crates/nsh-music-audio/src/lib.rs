@@ -79,8 +79,8 @@ pub use output::{
     OutputEventEmitter, RenderCallback, default_audio_output,
 };
 pub use player::{
-    AudioEngine, AudioEngineConfig, PlaybackSnapshot, PlaybackStatus, RadioRefillCallback,
-    StateChangeCallback, StreamResolver,
+    AudioEngine, AudioEngineConfig, PlaybackSnapshot, PlaybackStatus, QueueRefillBatch,
+    QueueRefillCallback, RadioRefillCallback, StateChangeCallback, StreamResolver,
 };
 pub use remote::{
     DefaultPlatformRemoteDriver, NowPlayingMetadata, PlatformRemoteDriver, RemoteBackend,

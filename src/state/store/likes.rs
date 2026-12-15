@@ -36,6 +36,7 @@ impl AppStore {
                 self.liked_tracks.set(Vec::new());
                 self.liked_more.set(false);
                 self.liked_loading_more.set(false);
+                self.liked_error.set(None);
             }
         });
     }
@@ -243,6 +244,7 @@ impl AppStore {
                             list.insert(0, track.clone());
                         }
                     });
+                    store.notify_liked_mutated(&source, &track.id, liked);
                 }
             });
             if success {

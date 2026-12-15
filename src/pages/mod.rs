@@ -809,7 +809,18 @@ pub(crate) fn shimmer_detail_hero(form: DeviceForm, circular: bool) -> View {
 /// deduplicated scroll-edge header reporting (`store.page_scrolled`), and bottom
 /// clearance so desktop/floating player bars never occlude the last row or card.
 pub(crate) fn page_scroll(form: DeviceForm, content: View) -> View {
-    page_scroll_inner(form, content, None)
+    page_scroll_inner(form, content, None, None)
+}
+
+/// Same as [`page_scroll`], additionally invoking `on_near_bottom` when the
+/// user scrolls within ~1 viewport of the bottom of the page (aligned with
+/// `mygo-music`'s infinite-scroll pagination).
+pub(crate) fn page_scroll_paginated(
+    form: DeviceForm,
+    content: View,
+    on_near_bottom: impl Fn() + 'static,
+) -> View {
+    page_scroll_inner(form, content, None, Some(Rc::new(on_near_bottom)))
 }
 
 /// Same as [`page_scroll`], additionally enabling native mobile pull-to-refresh
@@ -822,16 +833,21 @@ pub(crate) fn page_scroll_refreshable(
     on_refresh: impl Fn() + 'static,
 ) -> View {
     if form.is_desktop() {
-        return page_scroll_inner(form, content, None);
+        return page_scroll_inner(form, content, None, None);
     }
     let rx = refreshing.into_reactive();
     let cb: Rc<dyn Fn()> = Rc::new(on_refresh);
-    page_scroll_inner(form, content, Some((rx, cb)))
+    page_scroll_inner(form, content, Some((rx, cb)), None)
 }
 
 type PullRefresh = (Reactive<bool>, Rc<dyn Fn()>);
 
-fn page_scroll_inner(form: DeviceForm, content: View, pull_refresh: Option<PullRefresh>) -> View {
+fn page_scroll_inner(
+    form: DeviceForm,
+    content: View,
+    pull_refresh: Option<PullRefresh>,
+    on_near_bottom: Option<Rc<dyn Fn()>>,
+) -> View {
     let store = crate::state::use_store();
     let pad_x = form.page_padding_x();
     let pad_top = match form {
@@ -853,6 +869,17 @@ fn page_scroll_inner(form: DeviceForm, content: View, pull_refresh: Option<PullR
             let scrolled = ev.offset.y.0 > 18.0;
             if store.page_scrolled.get_untracked() != scrolled {
                 store.page_scrolled.set(scrolled);
+            }
+            if let Some(ref load_more) = on_near_bottom {
+                let content_h = ev.content_size.height.0;
+                let viewport_h = ev.size.height.0;
+                if content_h > 0.0 && viewport_h > 0.0 {
+                    let remaining = content_h - (ev.offset.y.0 + viewport_h);
+                    let threshold = (viewport_h * 0.8).max(400.0);
+                    if remaining <= threshold {
+                        load_more();
+                    }
+                }
             }
         });
 
@@ -1036,17 +1063,17 @@ pub(crate) fn inline_nav_link(
         )
 }
 
-/// Builds the full `mygo-music`-aligned action list for a track (`songItems`).
-pub(crate) fn build_track_context_menu(
+/// Builds the full `mygo-music`-aligned action list for a track (`songItems`),
+/// using `on_play` so paginated lists attach queue auto-continuation.
+pub(crate) fn build_track_context_menu_with_play(
     store: AppStore,
     tr: Track,
-    queue_tracks: Rc<Vec<Track>>,
-    queue_index: usize,
+    on_play: Rc<dyn Fn()>,
     playlist_ctx: Option<PlaylistTrackContext>,
 ) -> Vec<ContextMenuAction> {
     let mut actions = vec![
         ContextMenuAction::new(store.t("player.play"), move || {
-            store.play_list((*queue_tracks).clone(), queue_index);
+            on_play();
         })
         .icon(Icon::Play),
         ContextMenuAction::new(store.t("player.play_next"), {
@@ -1318,6 +1345,17 @@ pub(crate) fn lazy_more_menu_button(
     styled_lazy_menu(trigger, build_actions)
 }
 
+/// Reactive track backing for [`reactive_virtual_track_list`], allowing pages
+/// like Liked Songs and Search Tracks to grow incrementally in place without
+/// tearing down the virtualized `list(...)` or resetting scroll position.
+pub(crate) struct ReactiveTrackListSource {
+    pub count: Rc<dyn Fn() -> usize>,
+    pub track_at: Rc<dyn Fn(usize) -> Option<Track>>,
+    pub keys: Rc<dyn Fn() -> Vec<String>>,
+    pub on_play: Rc<dyn Fn(usize)>,
+    pub on_load_more: Option<Rc<dyn Fn()>>,
+}
+
 /// Virtualized, cell-recycled track list rendered inside `page_scroll` via
 /// [`ListViewport::Parent`].
 ///
@@ -1338,6 +1376,42 @@ pub(crate) fn virtual_track_list(
     edit_order: Option<Signal<bool>>,
 ) -> View {
     let total = tracks.len();
+    let keys: Vec<String> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{i}:{}", t.id))
+        .collect();
+    let tracks_at = Rc::clone(&tracks);
+    let tracks_play = Rc::clone(&tracks);
+    reactive_virtual_track_list(
+        store,
+        form,
+        ReactiveTrackListSource {
+            count: Rc::new(move || total),
+            track_at: Rc::new(move |i| tracks_at.get(i).cloned()),
+            keys: Rc::new(move || keys.clone()),
+            on_play: Rc::new(move |idx| store.play_list((*tracks_play).clone(), idx)),
+            on_load_more: None,
+        },
+        show_cover,
+        show_album,
+        editable_playlist_id,
+        edit_order,
+    )
+}
+
+/// Reactive variant of [`virtual_track_list`] supporting in-place pagination
+/// appends, native `on_load_more` scroll-to-bottom triggers, and custom
+/// continuation-aware play actions.
+pub(crate) fn reactive_virtual_track_list(
+    store: AppStore,
+    form: DeviceForm,
+    source: ReactiveTrackListSource,
+    show_cover: bool,
+    show_album: bool,
+    editable_playlist_id: Option<String>,
+    edit_order: Option<Signal<bool>>,
+) -> View {
     let row_h = form.track_row_height();
     // A fixed album lane would squeeze the title and lossless badge in narrow splits.
     let show_album_col = computed(move || {
@@ -1351,460 +1425,501 @@ pub(crate) fn virtual_track_list(
     let can_remove = editable_playlist_id.is_some() && store.active_can("removeFromPlaylist");
     let has_inline_edit = editable_playlist_id.is_some() && (can_move || can_remove);
 
-    let keys: Vec<String> = tracks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| format!("{i}:{}", t.id))
-        .collect();
-    let tracks_for_cell = Rc::clone(&tracks);
+    let count_for_list = Rc::clone(&source.count);
+    let count_for_cell = Rc::clone(&source.count);
+    let track_at_for_cell = Rc::clone(&source.track_at);
+    let on_play_for_cell = Rc::clone(&source.on_play);
+    let keys_for_list = Rc::clone(&source.keys);
+    let on_load_more = source.on_load_more;
 
-    let list = virtual_list(total, move |at: Position| {
-        let tracks_cell = Rc::clone(&tracks_for_cell);
-        let tracks_play = Rc::clone(&tracks_for_cell);
-        let tracks_like = Rc::clone(&tracks_for_cell);
-        let tracks_menu_ctx = Rc::clone(&tracks_for_cell);
-        let tracks_menu_more = Rc::clone(&tracks_for_cell);
-        let tracks_rm = Rc::clone(&tracks_for_cell);
-        let pid_ctx = editable_playlist_id.clone();
-        let pid_more = editable_playlist_id.clone();
-        let pid_up = editable_playlist_id.clone();
-        let pid_dn = editable_playlist_id.clone();
-        let pid_rm = editable_playlist_id.clone();
+    let mut list_el = virtual_list(
+        move || count_for_list(),
+        move |at: Position| {
+            let count_cell = Rc::clone(&count_for_cell);
+            let count_menu_more = Rc::clone(&count_for_cell);
+            let count_menu_ctx = Rc::clone(&count_for_cell);
+            let track_at_cell = Rc::clone(&track_at_for_cell);
+            let track_at_play = Rc::clone(&track_at_for_cell);
+            let track_at_like = Rc::clone(&track_at_for_cell);
+            let track_at_menu_ctx = Rc::clone(&track_at_for_cell);
+            let track_at_menu_more = Rc::clone(&track_at_for_cell);
+            let track_at_rm = Rc::clone(&track_at_for_cell);
+            let on_play_row = Rc::clone(&on_play_for_cell);
+            let on_play_menu_more = Rc::clone(&on_play_for_cell);
+            let on_play_menu_ctx = Rc::clone(&on_play_for_cell);
+            let pid_ctx = editable_playlist_id.clone();
+            let pid_more = editable_playlist_id.clone();
+            let pid_up = editable_playlist_id.clone();
+            let pid_dn = editable_playlist_id.clone();
+            let pid_rm = editable_playlist_id.clone();
 
-        let tr_memo = computed(move || tracks_cell.get(at.index()).cloned());
-        let is_active = computed(move || {
-            let tid = tr_memo.with(|t| t.as_ref().map(|tr| tr.id.clone()).unwrap_or_default());
-            !tid.is_empty()
-                && store
-                    .current_track
-                    .with(|cur| cur.as_ref().is_some_and(|c| c.id == tid))
-        });
-        let is_active_playing = computed(move || is_active.get() && store.is_playing.get());
-        let is_liked = computed(move || {
-            tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
-        });
-        let is_unavailable =
-            computed(move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| tr.unavailable)));
-        let is_lossless =
-            computed(move || tr_memo.with(|t| t.as_ref().is_some_and(is_lossless_track)));
+            let tr_memo = computed(move || track_at_cell(at.index()));
+            let is_active = computed(move || {
+                let tid = tr_memo.with(|t| t.as_ref().map(|tr| tr.id.clone()).unwrap_or_default());
+                !tid.is_empty()
+                    && store
+                        .current_track
+                        .with(|cur| cur.as_ref().is_some_and(|c| c.id == tid))
+            });
+            let is_active_playing = computed(move || is_active.get() && store.is_playing.get());
+            let is_liked = computed(move || {
+                tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.track_is_liked(tr)))
+            });
+            let is_unavailable =
+                computed(move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| tr.unavailable)));
+            let is_lossless =
+                computed(move || tr_memo.with(|t| t.as_ref().is_some_and(is_lossless_track)));
 
-        let play_action: Rc<dyn Fn()> = Rc::new(move || {
-            let idx = at.index();
-            if let Some(tr) = tracks_play.get(idx)
-                && !tr.unavailable
-            {
-                motion::haptic_selection();
-                store.play_list((*tracks_play).clone(), idx);
-            }
-        });
-        let play_leading = Rc::clone(&play_action);
-        let play_title = Rc::clone(&play_action);
+            let play_action: Rc<dyn Fn()> = Rc::new(move || {
+                let idx = at.index();
+                if let Some(tr) = untracked(|| track_at_play(idx))
+                    && !tr.unavailable
+                {
+                    motion::haptic_selection();
+                    on_play_row(idx);
+                }
+            });
+            let play_leading = Rc::clone(&play_action);
+            let play_title = Rc::clone(&play_action);
 
-        let is_phone = form.is_phone();
-        let show_leading_index = !is_phone || !show_cover;
-        let leading_index = show_leading_index.then(|| {
-            view()
-                .test_id("track-row-index")
-                .w(px(if is_phone { 22.0 } else { 28.0 }))
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    when(is_active_playing, move || {
-                        mini_equalizer(store.spectrum, store.is_playing)
-                    })
-                    .otherwise(move || {
-                        when(is_active, || icon(Icon::Play, 13.0, colors::PRIMARY)).otherwise(
-                            move || {
-                                text(move || format!("{}", at.index() + 1))
-                                    .tabular_nums()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(theme::muted_fg)
-                            },
-                        )
-                    }),
-                )
-        });
-
-        let cover_thumb = show_cover.then(|| {
-            let size_pt = if form.is_desktop() { 40.0 } else { 42.0 };
-            let corner = if is_phone { 8.0 } else { radius::SM };
-            let thumb = artwork_box(
-                move || {
-                    tr_memo.with(|t| {
-                        t.as_ref()
-                            .map(|tr| sized_track_cover(tr, ARTWORK_SIZE_THUMB))
-                            .unwrap_or_default()
-                    })
-                },
-                SharedString::from("track-row-cover"),
-                size_pt,
-                corner,
-            );
-            if is_phone {
-                // On Phone, overlay live equalizer directly on active cover art instead of wasting 28pt on a track index column.
+            let is_phone = form.is_phone();
+            let show_leading_index = !is_phone || !show_cover;
+            let leading_index = show_leading_index.then(|| {
                 view()
-                    .relative()
-                    .size(px(size_pt))
-                    .flex_shrink_0()
-                    .child(thumb)
-                    .child(when(is_active, move || {
-                        view()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(corner))
-                            .bg(colors::MEDIA_BADGE_BG)
-                            .items_center()
-                            .justify_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                when(is_active_playing, move || {
-                                    mini_equalizer(store.spectrum, store.is_playing)
-                                })
-                                .otherwise(|| icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND)),
-                            )
-                    }))
-            } else {
-                thumb
-            }
-        });
-
-        let leading_btn = button()
-            .disabled(is_unavailable)
-            .accessibility_label(move || {
-                let name =
-                    tr_memo.with(|t| t.as_ref().map(|tr| tr.name.clone()).unwrap_or_default());
-                Some(SharedString::from(format!(
-                    "{} {name}",
-                    store.t("player.play")
-                )))
-            })
-            .on_press(move || play_leading())
-            .min_h(px(form.min_touch_target()))
-            .flex_row()
-            .items_center()
-            .gap(px(if is_phone { 8.0 } else { 12.0 }))
-            .flex_shrink_0()
-            .active(|s| s.opacity(0.75))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-            .children(leading_index)
-            .children(cover_thumb);
-
-        let title_btn = button()
-            .disabled(is_unavailable)
-            .on_press(move || play_title())
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_start()
-            .gap_1p5()
-            .min_w(px(0.0))
-            .active(|s| s.opacity(0.75))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
-            .child(
-                text(move || {
-                    tr_memo.with(|t| {
-                        t.as_ref()
-                            .map(|tr| SharedString::from(tr.name.clone()))
-                            .unwrap_or_default()
-                    })
-                })
-                .test_id("track-row-title")
-                .flex_grow(0.0)
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .number_of_lines(1)
-                .text_size(px(if form.is_touch() {
-                    font_size::BODY_MOBILE
-                } else {
-                    font_size::BODY
-                }))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if is_active.get() {
-                        theme::primary()
-                    } else {
-                        theme::fg()
-                    }
-                }),
-            )
-            .child(when(is_lossless, move || {
-                view()
-                    .test_id("track-row-lossless")
-                    .px_1p5()
-                    .py_0p5()
+                    .test_id("track-row-index")
+                    .w(px(if is_phone { 22.0 } else { 28.0 }))
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.0))
-                    .bg(theme::amber_soft)
                     .child(
-                        text(move || store.t("player.lossless"))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::amber),
-                    )
-            }));
-
-        let artists_row = view().w_full().min_w(px(0.0)).child(dynamic(move || {
-            let maybe = tr_memo.get();
-            let fallback = store.t("track.unknown_artist");
-            untracked(move || match maybe {
-                Some(tr) => artist_links_row(
-                    store,
-                    &tr.artists,
-                    &tr.show_id,
-                    fallback,
-                    font_size::CAPTION,
-                    form,
-                )
-                .into_element(),
-                None => view().into_element(),
-            })
-        }));
-
-        let title_col = view()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap_0p5()
-            .child(title_btn)
-            .child(artists_row);
-
-        let album_col = when(show_album_col, move || {
-            view()
-                .test_id("track-row-album")
-                .w(px(180.0))
-                .flex_shrink_0()
-                .pr_3()
-                .min_w(px(0.0))
-                .child(dynamic(move || {
-                    let maybe = tr_memo.get();
-                    untracked(move || {
-                        let Some(tr) = maybe else {
-                            return view().into_element();
-                        };
-                        if tr.album.name.is_empty() {
-                            return view().into_element();
-                        }
-                        if !tr.show_id.is_empty() && store.active_can("show") {
-                            let sid = tr.show_id.clone();
-                            inline_nav_link(tr.album.name, font_size::CAPTION, form, move || {
-                                store.navigate(Route::ShowDetail { id: sid.clone() });
-                            })
-                            .into_element()
-                        } else if !tr.album.id.is_empty() && store.active_can("album") {
-                            let aid = tr.album.id.clone();
-                            inline_nav_link(tr.album.name, font_size::CAPTION, form, move || {
-                                store.navigate(Route::AlbumDetail { id: aid.clone() });
-                            })
-                            .into_element()
-                        } else {
-                            text(tr.album.name)
-                                .number_of_lines(1)
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(theme::muted_fg)
-                                .into_element()
-                        }
-                    })
-                }))
-        });
-
-        let more_menu = lazy_more_menu_button(
-            form,
-            move || store.t("common.more"),
-            move || {
-                let idx = at.index();
-                let Some(tr) = tracks_menu_more.get(idx).cloned() else {
-                    return Vec::new();
-                };
-                let ctx = pid_more.as_ref().map(|pid| PlaylistTrackContext {
-                    playlist_id: pid.clone(),
-                    index: idx,
-                    total: tracks_menu_more.len(),
-                });
-                build_track_context_menu(store, tr, Rc::clone(&tracks_menu_more), idx, ctx)
-            },
-        );
-
-        let inline_edit_controls = (has_inline_edit && edit_order.is_some()).then(|| {
-            let edit_sig = edit_order.expect("checked is_some");
-            when(
-                move || edit_sig.get(),
-                move || {
-                    let pid_up = pid_up.clone();
-                    let pid_dn = pid_dn.clone();
-                    let pid_rm = pid_rm.clone();
-                    let tracks_rm = Rc::clone(&tracks_rm);
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .children(can_move.then(move || {
-                            let pid_up = pid_up.clone();
-                            let pid_dn = pid_dn.clone();
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(
-                                    icon_button_sized(
-                                        Icon::ArrowUp,
-                                        32.0,
-                                        15.0,
-                                        theme::muted_fg,
-                                        move || store.t("playlist.move_up"),
-                                        move || {
-                                            let idx = at.index();
-                                            if idx > 0
-                                                && let Some(pid) = &pid_up
-                                            {
-                                                store.move_playlist_track(pid, idx, idx - 1);
-                                            }
-                                        },
-                                    )
-                                    .disabled(move || at.index() == 0),
-                                )
-                                .child(
-                                    icon_button_sized(
-                                        Icon::ArrowDown,
-                                        32.0,
-                                        15.0,
-                                        theme::muted_fg,
-                                        move || store.t("playlist.move_down"),
-                                        move || {
-                                            let idx = at.index();
-                                            if idx + 1 < total
-                                                && let Some(pid) = &pid_dn
-                                            {
-                                                store.move_playlist_track(pid, idx, idx + 1);
-                                            }
-                                        },
-                                    )
-                                    .disabled(move || at.index() + 1 >= total),
-                                )
-                        }))
-                        .children(can_remove.then(move || {
-                            let pid_rm = pid_rm.clone();
-                            let tracks_rm = Rc::clone(&tracks_rm);
-                            icon_button_sized(
-                                Icon::Trash,
-                                32.0,
-                                15.0,
-                                theme::danger,
-                                move || store.t("playlist.remove_track"),
+                        when(is_active_playing, move || {
+                            mini_equalizer(store.spectrum, store.is_playing)
+                        })
+                        .otherwise(move || {
+                            when(is_active, || icon(Icon::Play, 13.0, colors::PRIMARY)).otherwise(
                                 move || {
-                                    let idx = at.index();
-                                    if let (Some(pid), Some(tr)) = (&pid_rm, tracks_rm.get(idx)) {
-                                        store.remove_from_playlist(pid, &tr.id);
-                                    }
+                                    text(move || format!("{}", at.index() + 1))
+                                        .tabular_nums()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(theme::muted_fg)
                                 },
                             )
-                        }))
-                },
-            )
-        });
+                        }),
+                    )
+            });
 
-        // Adjacent physical targets avoid overlapping hit slop on touch screens.
-        let trailing_like = when(
-            move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.can_like_track(tr))),
-            move || {
-                let tracks_like = Rc::clone(&tracks_like);
-                heart_button(
-                    is_liked,
+            let cover_thumb = show_cover.then(|| {
+                let size_pt = if form.is_desktop() { 40.0 } else { 42.0 };
+                let corner = if is_phone { 8.0 } else { radius::SM };
+                let thumb = artwork_box(
                     move || {
-                        store.t(if is_liked.get() {
-                            "player.unlike"
-                        } else {
-                            "player.like"
+                        tr_memo.with(|t| {
+                            t.as_ref()
+                                .map(|tr| sized_track_cover(tr, ARTWORK_SIZE_THUMB))
+                                .unwrap_or_default()
                         })
                     },
-                    move || {
-                        if let Some(tr) = tracks_like.get(at.index()).cloned() {
-                            store.toggle_like(tr);
+                    SharedString::from("track-row-cover"),
+                    size_pt,
+                    corner,
+                );
+                if is_phone {
+                    // On Phone, overlay live equalizer directly on active cover art instead of wasting 28pt on a track index column.
+                    view()
+                        .relative()
+                        .size(px(size_pt))
+                        .flex_shrink_0()
+                        .child(thumb)
+                        .child(when(is_active, move || {
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(corner))
+                                .bg(colors::MEDIA_BADGE_BG)
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    when(is_active_playing, move || {
+                                        mini_equalizer(store.spectrum, store.is_playing)
+                                    })
+                                    .otherwise(|| {
+                                        icon(Icon::Play, 14.0, colors::PRIMARY_FOREGROUND)
+                                    }),
+                                )
+                        }))
+                } else {
+                    thumb
+                }
+            });
+
+            let leading_btn = button()
+                .disabled(is_unavailable)
+                .accessibility_label(move || {
+                    let name =
+                        tr_memo.with(|t| t.as_ref().map(|tr| tr.name.clone()).unwrap_or_default());
+                    Some(SharedString::from(format!(
+                        "{} {name}",
+                        store.t("player.play")
+                    )))
+                })
+                .on_press(move || play_leading())
+                .min_h(px(form.min_touch_target()))
+                .flex_row()
+                .items_center()
+                .gap(px(if is_phone { 8.0 } else { 12.0 }))
+                .flex_shrink_0()
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .children(leading_index)
+                .children(cover_thumb);
+
+            let title_btn = button()
+                .disabled(is_unavailable)
+                .on_press(move || play_title())
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .gap_1p5()
+                .min_w(px(0.0))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(theme::ring))
+                .child(
+                    text(move || {
+                        tr_memo.with(|t| {
+                            t.as_ref()
+                                .map(|tr| SharedString::from(tr.name.clone()))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .test_id("track-row-title")
+                    .flex_grow(0.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_size(px(if form.is_touch() {
+                        font_size::BODY_MOBILE
+                    } else {
+                        font_size::BODY
+                    }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if is_active.get() {
+                            theme::primary()
+                        } else {
+                            theme::fg()
                         }
+                    }),
+                )
+                .child(when(is_lossless, move || {
+                    view()
+                        .test_id("track-row-lossless")
+                        .px_1p5()
+                        .py_0p5()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .bg(theme::amber_soft)
+                        .child(
+                            text(move || store.t("player.lossless"))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::amber),
+                        )
+                }));
+
+            let artists_row = view().w_full().min_w(px(0.0)).child(dynamic(move || {
+                let maybe = tr_memo.get();
+                let fallback = store.t("track.unknown_artist");
+                untracked(move || match maybe {
+                    Some(tr) => artist_links_row(
+                        store,
+                        &tr.artists,
+                        &tr.show_id,
+                        fallback,
+                        font_size::CAPTION,
+                        form,
+                    )
+                    .into_element(),
+                    None => view().into_element(),
+                })
+            }));
+
+            let title_col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(title_btn)
+                .child(artists_row);
+
+            let album_col = when(show_album_col, move || {
+                view()
+                    .test_id("track-row-album")
+                    .w(px(180.0))
+                    .flex_shrink_0()
+                    .pr_3()
+                    .min_w(px(0.0))
+                    .child(dynamic(move || {
+                        let maybe = tr_memo.get();
+                        untracked(move || {
+                            let Some(tr) = maybe else {
+                                return view().into_element();
+                            };
+                            if tr.album.name.is_empty() {
+                                return view().into_element();
+                            }
+                            if !tr.show_id.is_empty() && store.active_can("show") {
+                                let sid = tr.show_id.clone();
+                                inline_nav_link(
+                                    tr.album.name,
+                                    font_size::CAPTION,
+                                    form,
+                                    move || {
+                                        store.navigate(Route::ShowDetail { id: sid.clone() });
+                                    },
+                                )
+                                .into_element()
+                            } else if !tr.album.id.is_empty() && store.active_can("album") {
+                                let aid = tr.album.id.clone();
+                                inline_nav_link(
+                                    tr.album.name,
+                                    font_size::CAPTION,
+                                    form,
+                                    move || {
+                                        store.navigate(Route::AlbumDetail { id: aid.clone() });
+                                    },
+                                )
+                                .into_element()
+                            } else {
+                                text(tr.album.name)
+                                    .number_of_lines(1)
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(theme::muted_fg)
+                                    .into_element()
+                            }
+                        })
+                    }))
+            });
+
+            let more_menu = lazy_more_menu_button(
+                form,
+                move || store.t("common.more"),
+                move || {
+                    let idx = at.index();
+                    let Some(tr) = untracked(|| track_at_menu_more(idx)) else {
+                        return Vec::new();
+                    };
+                    let total = untracked(|| count_menu_more());
+                    let ctx = pid_more.as_ref().map(|pid| PlaylistTrackContext {
+                        playlist_id: pid.clone(),
+                        index: idx,
+                        total,
+                    });
+                    let play_cb = Rc::clone(&on_play_menu_more);
+                    build_track_context_menu_with_play(
+                        store,
+                        tr,
+                        Rc::new(move || play_cb(idx)),
+                        ctx,
+                    )
+                },
+            );
+
+            let inline_edit_controls = (has_inline_edit && edit_order.is_some()).then(|| {
+                let edit_sig = edit_order.expect("checked is_some");
+                when(
+                    move || edit_sig.get(),
+                    move || {
+                        let pid_up = pid_up.clone();
+                        let pid_dn = pid_dn.clone();
+                        let pid_rm = pid_rm.clone();
+                        let count_dn = Rc::clone(&count_cell);
+                        let count_dn_dis = Rc::clone(&count_cell);
+                        let track_at_rm = Rc::clone(&track_at_rm);
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .children(can_move.then(move || {
+                                let pid_up = pid_up.clone();
+                                let pid_dn = pid_dn.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        icon_button_sized(
+                                            Icon::ArrowUp,
+                                            32.0,
+                                            15.0,
+                                            theme::muted_fg,
+                                            move || store.t("playlist.move_up"),
+                                            move || {
+                                                let idx = at.index();
+                                                if idx > 0
+                                                    && let Some(pid) = &pid_up
+                                                {
+                                                    store.move_playlist_track(pid, idx, idx - 1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || at.index() == 0),
+                                    )
+                                    .child(
+                                        icon_button_sized(
+                                            Icon::ArrowDown,
+                                            32.0,
+                                            15.0,
+                                            theme::muted_fg,
+                                            move || store.t("playlist.move_down"),
+                                            move || {
+                                                let idx = at.index();
+                                                let total = untracked(|| count_dn());
+                                                if idx + 1 < total
+                                                    && let Some(pid) = &pid_dn
+                                                {
+                                                    store.move_playlist_track(pid, idx, idx + 1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || at.index() + 1 >= count_dn_dis()),
+                                    )
+                            }))
+                            .children(can_remove.then(move || {
+                                let pid_rm = pid_rm.clone();
+                                let track_at_rm = Rc::clone(&track_at_rm);
+                                icon_button_sized(
+                                    Icon::Trash,
+                                    32.0,
+                                    15.0,
+                                    theme::danger,
+                                    move || store.t("playlist.remove_track"),
+                                    move || {
+                                        let idx = at.index();
+                                        if let (Some(pid), Some(tr)) =
+                                            (&pid_rm, untracked(|| track_at_rm(idx)))
+                                        {
+                                            store.remove_from_playlist(pid, &tr.id);
+                                        }
+                                    },
+                                )
+                            }))
                     },
                 )
-                .test_id("track-row-like")
-            },
-        )
-        .otherwise(move || view().w(px(form.min_touch_target())));
-
-        let trailing = view()
-            .flex_row()
-            .items_center()
-            .gap(px(if is_phone { 0.0 } else { 4.0 }))
-            .flex_shrink_0()
-            .child(trailing_like)
-            .children((!is_phone).then(|| {
-                text(move || {
-                    tr_memo.with(|t| {
-                        t.as_ref()
-                            .map(|tr| SharedString::from(format_duration_ms(tr.duration)))
-                            .unwrap_or_default()
-                    })
-                })
-                .test_id("track-row-duration")
-                .tabular_nums()
-                .w(px(44.0))
-                .text_center()
-                .text_size(px(font_size::CAPTION))
-                .text_color(theme::muted_fg)
-            }))
-            .child(more_menu)
-            .children(inline_edit_controls);
-
-        let row_view = view()
-            .test_id("track-row")
-            .w_full()
-            .min_h(px(row_h))
-            .px(px(if is_phone { 6.0 } else { 10.0 }))
-            .py_1()
-            .flex_row()
-            .items_center()
-            .gap(px(if is_phone { 10.0 } else { 12.0 }))
-            .rounded(px(radius::CONTROL))
-            .bg(move || {
-                if is_active.get() {
-                    theme::selected()
-                } else {
-                    colors::TRANSPARENT
-                }
-            })
-            .opacity(move || {
-                if is_unavailable.get() {
-                    0.45_f32
-                } else {
-                    1.0_f32
-                }
-            })
-            .transition_colors()
-            .duration(move || motion::transition_ms(120.0))
-            .hover(|s| s.bg(theme::hover))
-            .active(|s| s.bg(theme::press))
-            .child(leading_btn)
-            .child(title_col)
-            .child(album_col)
-            .child(trailing);
-
-        lazy_context_menu(row_view, move || {
-            let idx = at.index();
-            let Some(tr) = tracks_menu_ctx.get(idx).cloned() else {
-                return Vec::new();
-            };
-            let ctx = pid_ctx.as_ref().map(|pid| PlaylistTrackContext {
-                playlist_id: pid.clone(),
-                index: idx,
-                total: tracks_menu_ctx.len(),
             });
-            build_track_context_menu(store, tr, Rc::clone(&tracks_menu_ctx), idx, ctx)
-        })
-    })
+
+            // Adjacent physical targets avoid overlapping hit slop on touch screens.
+            let trailing_like = when(
+                move || tr_memo.with(|t| t.as_ref().is_some_and(|tr| store.can_like_track(tr))),
+                move || {
+                    let track_at_like = Rc::clone(&track_at_like);
+                    heart_button(
+                        is_liked,
+                        move || {
+                            store.t(if is_liked.get() {
+                                "player.unlike"
+                            } else {
+                                "player.like"
+                            })
+                        },
+                        move || {
+                            if let Some(tr) = untracked(|| track_at_like(at.index())) {
+                                store.toggle_like(tr);
+                            }
+                        },
+                    )
+                    .test_id("track-row-like")
+                },
+            )
+            .otherwise(move || view().w(px(form.min_touch_target())));
+
+            let trailing = view()
+                .flex_row()
+                .items_center()
+                .gap(px(if is_phone { 0.0 } else { 4.0 }))
+                .flex_shrink_0()
+                .child(trailing_like)
+                .children((!is_phone).then(|| {
+                    text(move || {
+                        tr_memo.with(|t| {
+                            t.as_ref()
+                                .map(|tr| SharedString::from(format_duration_ms(tr.duration)))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .test_id("track-row-duration")
+                    .tabular_nums()
+                    .w(px(44.0))
+                    .text_center()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(theme::muted_fg)
+                }))
+                .child(more_menu)
+                .children(inline_edit_controls);
+
+            let row_view = view()
+                .test_id("track-row")
+                .w_full()
+                .min_h(px(row_h))
+                .px(px(if is_phone { 6.0 } else { 10.0 }))
+                .py_1()
+                .flex_row()
+                .items_center()
+                .gap(px(if is_phone { 10.0 } else { 12.0 }))
+                .rounded(px(radius::CONTROL))
+                .bg(move || {
+                    if is_active.get() {
+                        theme::selected()
+                    } else {
+                        colors::TRANSPARENT
+                    }
+                })
+                .opacity(move || {
+                    if is_unavailable.get() {
+                        0.45_f32
+                    } else {
+                        1.0_f32
+                    }
+                })
+                .transition_colors()
+                .duration(move || motion::transition_ms(120.0))
+                .hover(|s| s.bg(theme::hover))
+                .active(|s| s.bg(theme::press))
+                .child(leading_btn)
+                .child(title_col)
+                .child(album_col)
+                .child(trailing);
+
+            lazy_context_menu(row_view, move || {
+                let idx = at.index();
+                let Some(tr) = untracked(|| track_at_menu_ctx(idx)) else {
+                    return Vec::new();
+                };
+                let total = untracked(|| count_menu_ctx());
+                let ctx = pid_ctx.as_ref().map(|pid| PlaylistTrackContext {
+                    playlist_id: pid.clone(),
+                    index: idx,
+                    total,
+                });
+                let play_cb = Rc::clone(&on_play_menu_ctx);
+                build_track_context_menu_with_play(store, tr, Rc::new(move || play_cb(idx)), ctx)
+            })
+        },
+    )
     .viewport(ListViewport::Parent)
-    .keys(move || keys.clone())
+    .keys(move || keys_for_list())
     .estimated_item_size(px(row_h))
     .row_gap(px(if form.is_phone() { 2.0 } else { 4.0 }))
     .w_full();
+
+    if let Some(load_more) = on_load_more {
+        list_el = list_el
+            .on_load_more(move || load_more())
+            .load_more_threshold(0.8);
+    }
 
     view()
         .w_full()
@@ -1815,7 +1930,7 @@ pub(crate) fn virtual_track_list(
         .border_1()
         .border_color(theme::border)
         .children((!form.is_phone()).then(|| track_table_header(store, form, show_album_col)))
-        .child(list)
+        .child(list_el)
 }
 
 /// Optional desktop column header bar placed above track tables.
@@ -2406,15 +2521,7 @@ pub(crate) fn render_browse_sections(
                             store.navigate(Route::ShowDetail { id: sid.clone() });
                         })
                         .on_play(move || {
-                            let src = store.active_source();
-                            let id = sid_play.clone();
-                            tasks.spawn(async move {
-                                if let Ok(Ok(page)) = blocking(move || src.show(&id, 0)).await
-                                    && !page.episodes.is_empty()
-                                {
-                                    store.play_list(page.episodes, 0);
-                                }
-                            });
+                            store.play_show(&sid_play);
                         })
                         .into_element()
                 })
@@ -2612,47 +2719,80 @@ pub(crate) fn refresh_pill_button(
         )
 }
 
-/// Compact, centered pagination footer rendering a touch-sized `ghost_button`
-/// (`Load More` / `Loading more...`) whenever additional pages exist or are
-/// currently loading, collapsing to an empty container once all items are loaded.
+/// Compact, centered pagination footer aligned with `mygo-music`'s `pageFoot`:
+/// - While loading more: animated spinner + `Loading more...` label
+/// - On page load error: error message + `Retry` button (auto-scroll pauses until retry)
+/// - While idle with more pages: touch-sized `Load More` fallback button
+/// - Once all pages are loaded: collapses cleanly to an empty container.
 pub(crate) fn pagination_footer(
     store: AppStore,
     form: DeviceForm,
     test_id: &'static str,
     has_more: impl Fn() -> bool + Copy + 'static,
     loading_more: impl Fn() -> bool + Copy + 'static,
+    error: impl Fn() -> Option<String> + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
     let on_press = Rc::new(on_press);
     let min_h = px(form.min_touch_target());
 
     view().w_full().child(when(
-        move || has_more() || loading_more(),
+        move || has_more() || loading_more() || error().is_some(),
         move || {
-            let press = Rc::clone(&on_press);
-            view()
-                .w_full()
-                .pt_3()
-                .pb_2()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(
-                    ghost_button(
+            let press_retry = Rc::clone(&on_press);
+            let press_more = Rc::clone(&on_press);
+            view().w_full().pt_3().pb_2().items_center().child(
+                when(loading_more, move || {
+                    view()
+                        .min_h(min_h)
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(crate::ui::loading_spinner(14.0, colors::PRIMARY))
+                        .child(
+                            text(move || store.t("common.loading_more"))
+                                .text_size(px(font_size::SUBTITLE))
+                                .text_color(theme::muted_fg),
+                        )
+                })
+                .otherwise(move || {
+                    let press_retry = Rc::clone(&press_retry);
+                    let press_more = Rc::clone(&press_more);
+                    when(
+                        move || error().is_some(),
                         move || {
-                            if loading_more() {
-                                store.t("common.loading_more")
-                            } else {
-                                store.t("common.load_more")
-                            }
+                            let press_retry = Rc::clone(&press_retry);
+                            view()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(move || SharedString::from(error().unwrap_or_default()))
+                                        .text_center()
+                                        .number_of_lines(2)
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(theme::muted_fg),
+                                )
+                                .child(
+                                    ghost_button(
+                                        move || store.t("common.retry"),
+                                        move || press_retry(),
+                                    )
+                                    .min_w(min_h)
+                                    .min_h(min_h),
+                                )
                         },
-                        move || press(),
                     )
-                    .test_id(test_id)
-                    .min_w(min_h)
-                    .min_h(min_h)
-                    .disabled(loading_more),
-                )
+                    .otherwise(move || {
+                        let press_more = Rc::clone(&press_more);
+                        ghost_button(move || store.t("common.load_more"), move || press_more())
+                            .test_id(test_id)
+                            .min_w(min_h)
+                            .min_h(min_h)
+                    })
+                }),
+            )
         },
     ))
 }

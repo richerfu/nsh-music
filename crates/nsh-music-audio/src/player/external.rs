@@ -155,6 +155,7 @@ impl EngineActor {
             }
             src.remote_play(&ids, start, 0).map(|_| None)
         });
+        self.maybe_refill_queue();
     }
 
     pub(super) fn external_volume(&mut self) {

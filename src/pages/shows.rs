@@ -13,9 +13,9 @@ use nsh_core::prelude::*;
 use nsh_music_core::model::Track;
 
 use crate::pages::{
-    ARTWORK_SIZE_CARD, ARTWORK_SIZE_THUMB, PagesOwner, build_track_context_menu, card_grid,
+    ARTWORK_SIZE_CARD, ARTWORK_SIZE_THUMB, build_track_context_menu_with_play, card_grid,
     detail_hero_custom_subtitle, hero_play_shuffle_buttons, inline_nav_link, lazy_context_menu,
-    lazy_more_menu_button, page_scroll, page_scroll_refreshable, pagination_footer,
+    lazy_more_menu_button, page_scroll_paginated, page_scroll_refreshable, pagination_footer,
     refresh_pill_button, shimmer_card_grid, shimmer_detail_hero, shimmer_track_list,
     sized_artwork_url, sized_track_cover,
 };
@@ -29,8 +29,6 @@ use crate::ui::{
 
 /// Podcast Shows directory (`Route::Podcasts`).
 pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
-    let tasks = PagesOwner::capture();
-
     let header = view()
         .w_full()
         .flex_row()
@@ -108,15 +106,7 @@ pub fn shows_page(store: AppStore, form: DeviceForm) -> View {
                             store.navigate(Route::ShowDetail { id: sid.clone() });
                         })
                         .on_play(move || {
-                            let src = store.active_source();
-                            let id = sid_play.clone();
-                            tasks.spawn(async move {
-                                if let Ok(Ok(page)) = blocking(move || src.show(&id, 0)).await
-                                    && !page.episodes.is_empty()
-                                {
-                                    store.play_list(page.episodes, 0);
-                                }
-                            });
+                            store.play_show(&sid_play);
                         })
                         .into_element()
                 })
@@ -144,25 +134,21 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
     // Per-episode expanded show-notes state stored outside recycled virtual_list cells.
     let expanded_ids = signal(HashSet::<String>::new());
 
-    let body = view().w_full().child(dynamic(move || {
+    let hero_id = id.clone();
+    let hero_section = view().w_full().child(dynamic(move || {
         let active = store.active_show.get();
-        let target_id = id.clone();
+        let target_id = hero_id.clone();
 
         untracked(move || {
             let Some(page) = active.filter(|s| s.show.id == target_id) else {
-                return view()
-                    .w_full()
-                    .gap_6()
-                    .child(shimmer_detail_hero(form, false))
-                    .child(shimmer_track_list(6))
-                    .into_element();
+                return shimmer_detail_hero(form, false).into_element();
             };
 
             let show = &page.show;
             let ep_count = if page.episodes.is_empty() {
                 show.episode_count
             } else {
-                page.episodes.len()
+                page.episodes.len().max(show.episode_count)
             };
             let ep_count_str = ep_count.to_string();
             let meta: SharedString =
@@ -194,7 +180,6 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                 }
             });
 
-            let episodes_play = page.episodes.clone();
             let subscribed_now = show.subscribed;
             let subscription = show.clone();
             let can_subscribe = store.active_can("subscribeShow");
@@ -204,9 +189,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                 form,
                 page.episodes.is_empty(),
                 move || {
-                    if !episodes_play.is_empty() {
-                        store.play_list(episodes_play.clone(), 0);
-                    }
+                    store.play_active_show(0);
                 },
                 None,
             );
@@ -248,7 +231,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                     .children(sub_btn)
             };
 
-            let hero = detail_hero_custom_subtitle(
+            detail_hero_custom_subtitle(
                 store,
                 form,
                 store.nav_label("nav.podcasts"),
@@ -260,37 +243,96 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                 show.id.clone().into(),
                 false,
                 actions,
-            );
+            )
+            .into_element()
+        })
+    }));
 
-            let fallback_show_cover = sized_artwork_url(&show.image_url, ARTWORK_SIZE_THUMB);
+    #[derive(Clone, PartialEq, Eq)]
+    enum EpisodesViewState {
+        Loading,
+        Empty,
+        Items {
+            source_id: String,
+            show_id: String,
+            fallback_cover: SharedString,
+        },
+    }
 
-            let episodes_view = if page.episodes.is_empty() {
-                empty_state(
-                    Icon::Podcast,
-                    store.t("common.empty"),
-                    store.t("podcast.episodes"),
+    let ep_target_id = id.clone();
+    let episodes_state = computed(move || {
+        let source_id = store.active_source_id.get();
+        store.active_show.with(|opt| match opt {
+            Some(page) if page.show.id == ep_target_id => {
+                if page.episodes.is_empty() {
+                    EpisodesViewState::Empty
+                } else {
+                    EpisodesViewState::Items {
+                        source_id,
+                        show_id: page.show.id.clone(),
+                        fallback_cover: sized_artwork_url(&page.show.image_url, ARTWORK_SIZE_THUMB),
+                    }
+                }
+            }
+            _ => EpisodesViewState::Loading,
+        })
+    });
+
+    let episodes_section = view().w_full().child(dynamic(move || {
+        let state = episodes_state.get();
+        untracked(move || match state {
+            EpisodesViewState::Loading => shimmer_track_list(6).into_element(),
+            EpisodesViewState::Empty => empty_state(
+                Icon::Podcast,
+                store.t("common.empty"),
+                store.t("podcast.episodes"),
+            )
+            .into_element(),
+            EpisodesViewState::Items {
+                source_id,
+                show_id,
+                fallback_cover,
+            } => {
+                let count_id = show_id.clone();
+                let keys_id = show_id.clone();
+                let cell_id = show_id.clone();
+                let list_el = virtual_list(
+                    move || {
+                        store.active_show.with(|opt| {
+                            opt.as_ref()
+                                .filter(|p| p.show.id == count_id)
+                                .map_or(0, |p| p.episodes.len())
+                        })
+                    },
+                    move |at: Position| {
+                        episode_card_cell(
+                            store,
+                            form,
+                            at,
+                            cell_id.clone(),
+                            fallback_cover.clone(),
+                            expanded_ids,
+                        )
+                    },
                 )
-            } else {
-                let queue = Rc::new(page.episodes.clone());
-                let total = queue.len();
-                let keys: Vec<String> = queue
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ep)| format!("{i}:{}", ep.id))
-                    .collect();
-
-                let list = virtual_list(total, move |at: Position| {
-                    episode_card_cell(
-                        store,
-                        form,
-                        at,
-                        Rc::clone(&queue),
-                        fallback_show_cover.clone(),
-                        expanded_ids,
-                    )
-                })
+                .key(format!("show-episodes:{source_id}:{show_id}"))
                 .viewport(ListViewport::Parent)
-                .keys(move || keys.clone())
+                .keys(move || {
+                    store.active_show.with(|opt| {
+                        opt.as_ref()
+                            .filter(|p| p.show.id == keys_id)
+                            .map(|p| {
+                                p.episodes
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, ep)| format!("{i}:{}", ep.id))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .on_load_more(move || store.load_more_show_episodes_auto())
+                .load_more_threshold(0.8)
                 .estimated_item_size(px(148.0))
                 .row_gap(px(12.0))
                 .w_full();
@@ -304,7 +346,7 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                         None,
                         None,
                     ))
-                    .child(list)
+                    .child(list_el)
                     .child(pagination_footer(
                         store,
                         form,
@@ -315,38 +357,47 @@ pub fn show_detail_page(store: AppStore, form: DeviceForm, id: String) -> View {
                                 .with(|p| p.as_ref().is_some_and(|s| s.more))
                         },
                         move || store.show_episodes_loading_more.get(),
+                        move || store.show_episodes_error.get(),
                         move || store.load_more_show_episodes(),
                     ))
-            };
-
-            view()
-                .w_full()
-                .gap_6()
-                .child(hero)
-                .child(episodes_view)
-                .into_element()
+                    .into_element()
+            }
         })
     }));
 
-    page_scroll(form, body)
+    let body = view()
+        .w_full()
+        .gap_6()
+        .child(hero_section)
+        .child(episodes_section);
+
+    page_scroll_paginated(form, body, move || {
+        store.load_more_show_episodes_auto();
+    })
 }
 
 fn episode_card_cell(
     store: AppStore,
     form: DeviceForm,
     at: Position,
-    queue: Rc<Vec<Track>>,
+    show_id: String,
     fallback_show_cover: SharedString,
     expanded_ids: Signal<HashSet<String>>,
 ) -> impl IntoElement {
-    let q_cell = Rc::clone(&queue);
-    let q_play = Rc::clone(&queue);
-    let q_like = Rc::clone(&queue);
-    let q_enq = Rc::clone(&queue);
-    let q_menu_more = Rc::clone(&queue);
-    let q_menu_ctx = Rc::clone(&queue);
+    let ep_at = Rc::new(move |idx: usize| -> Option<Track> {
+        store.active_show.with(|opt| {
+            opt.as_ref()
+                .filter(|p| p.show.id == show_id)
+                .and_then(|p| p.episodes.get(idx).cloned())
+        })
+    });
+    let ep_cell = Rc::clone(&ep_at);
+    let ep_like = Rc::clone(&ep_at);
+    let ep_enq = Rc::clone(&ep_at);
+    let ep_menu_more = Rc::clone(&ep_at);
+    let ep_menu_ctx = Rc::clone(&ep_at);
 
-    let ep_memo = computed(move || q_cell.get(at.index()).cloned());
+    let ep_memo = computed(move || ep_cell(at.index()));
     let is_active = computed(move || {
         let id = ep_memo.with(|e| e.as_ref().map(|t| t.id.clone()).unwrap_or_default());
         !id.is_empty()
@@ -538,10 +589,7 @@ fn episode_card_cell(
                 button()
                     .on_press(move || {
                         motion::haptic_light();
-                        let idx = at.index();
-                        if idx < q_play.len() {
-                            store.play_list((*q_play).clone(), idx);
-                        }
+                        store.play_active_show(at.index());
                     })
                     .hit_slop(if form.is_phone() {
                         theme::hit_slop_y(5.0)
@@ -586,7 +634,7 @@ fn episode_card_cell(
                             ep_memo.with(|e| e.as_ref().is_some_and(|t| store.can_like_track(t)))
                         },
                         move || {
-                            let q_like = Rc::clone(&q_like);
+                            let ep_like = Rc::clone(&ep_like);
                             heart_button(
                                 is_liked,
                                 move || {
@@ -597,7 +645,7 @@ fn episode_card_cell(
                                     })
                                 },
                                 move || {
-                                    if let Some(ep) = q_like.get(at.index()).cloned() {
+                                    if let Some(ep) = untracked(|| ep_like(at.index())) {
                                         store.toggle_like(ep);
                                     }
                                 },
@@ -611,7 +659,7 @@ fn episode_card_cell(
                         theme::muted_fg,
                         move || store.t("player.add_to_queue"),
                         move || {
-                            if let Some(ep) = q_enq.get(at.index()).cloned() {
+                            if let Some(ep) = untracked(|| ep_enq(at.index())) {
                                 store.enqueue(ep);
                             }
                         },
@@ -621,10 +669,15 @@ fn episode_card_cell(
                         move || store.t("common.more"),
                         move || {
                             let idx = at.index();
-                            let Some(ep) = q_menu_more.get(idx).cloned() else {
+                            let Some(ep) = untracked(|| ep_menu_more(idx)) else {
                                 return Vec::new();
                             };
-                            build_track_context_menu(store, ep, Rc::clone(&q_menu_more), idx, None)
+                            build_track_context_menu_with_play(
+                                store,
+                                ep,
+                                Rc::new(move || store.play_active_show(idx)),
+                                None,
+                            )
                         },
                     )),
             ),
@@ -632,9 +685,14 @@ fn episode_card_cell(
 
     lazy_context_menu(card, move || {
         let idx = at.index();
-        let Some(ep) = q_menu_ctx.get(idx).cloned() else {
+        let Some(ep) = untracked(|| ep_menu_ctx(idx)) else {
             return Vec::new();
         };
-        build_track_context_menu(store, ep, Rc::clone(&q_menu_ctx), idx, None)
+        build_track_context_menu_with_play(
+            store,
+            ep,
+            Rc::new(move || store.play_active_show(idx)),
+            None,
+        )
     })
 }
