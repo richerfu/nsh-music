@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-music"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "dirs",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-music-audio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "block2",
@@ -3880,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-music-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "dirs",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-music-platforms"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "block2",
  "dispatch2",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-music-plugin"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "anyhow",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-web-signin"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "block2",
  "dispatch2",
