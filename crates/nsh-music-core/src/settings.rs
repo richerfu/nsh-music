@@ -522,7 +522,7 @@ impl AppSettings {
 
 /// Atomically writes `bytes` to `target` by writing to a unique sibling temp file,
 /// flushing to disk, and renaming over `target`.
-pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -570,6 +570,28 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result
     }
 
     Ok(())
+}
+
+/// Copies an unreadable or malformed persisted file to a unique sibling
+/// `<name>.corrupt-<unix_secs>-<seq>.bak` path before falling back to defaults.
+///
+/// Returns `None` when `path` does not exist or copying fails.
+pub fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let backup = path.with_file_name(format!("{name}.corrupt-{ts}-{seq}.bak"));
+    fs::copy(path, &backup).ok()?;
+    Some(backup)
 }
 
 #[cfg(test)]
@@ -714,6 +736,23 @@ mod tests {
         let reloaded = AppSettings::load_from(&path).expect("reload");
         assert_eq!(reloaded.plugins_checked_at, 1_700_000_000);
         assert_eq!(reloaded.plugin_updates, from_legacy.plugin_updates);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backup_corrupt_file_creates_unique_backups_and_ignores_missing_files() {
+        let path = temp_file_path("settings.json");
+        assert!(backup_corrupt_file(&path).is_none());
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{broken").unwrap();
+
+        let first = backup_corrupt_file(&path).expect("first backup created");
+        let second = backup_corrupt_file(&path).expect("second backup created");
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "{broken");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "{broken");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

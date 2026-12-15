@@ -802,6 +802,18 @@ impl PluginInstaller {
         let mut reg = self.load_registry()?;
         let mut changed = false;
 
+        // Relocate registry records whose absolute paths moved (e.g., iOS app container UUID
+        // changes on upgrade or relocated sandboxes) before dropping truly missing entries.
+        for item in &mut reg.plugins {
+            if !item.dir.join("plugin.json").is_file() {
+                let candidate = self.plugins_dir.join(&item.id);
+                if candidate.join("plugin.json").is_file() {
+                    item.dir = candidate;
+                    changed = true;
+                }
+            }
+        }
+
         // Drop registry records whose directories no longer exist.
         let before = reg.plugins.len();
         reg.plugins.retain(|p| p.dir.join("plugin.json").is_file());
@@ -1101,7 +1113,18 @@ impl PluginInstaller {
                 path: self.registry_path.clone(),
                 source,
             })?;
-        Ok(serde_json::from_str(&content)?)
+        match serde_json::from_str(&content) {
+            Ok(reg) => Ok(reg),
+            Err(err) => {
+                log::warn!(
+                    target: "nsh_music_plugin",
+                    "failed to parse plugin registry {}: {err}; preserving backup and rebuilding from disk",
+                    self.registry_path.display()
+                );
+                nsh_music_core::settings::backup_corrupt_file(&self.registry_path);
+                Ok(PluginRegistry::default())
+            }
+        }
     }
 
     fn save_registry(&self, reg: &PluginRegistry) -> Result<(), InstallerError> {
@@ -1113,24 +1136,9 @@ impl PluginInstaller {
     }
 }
 
-/// Atomically writes `data` to `path` via a sibling temporary file + rename.
+/// Atomically writes `data` to `path` via a sibling temporary file, fsync, and rename.
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_name = format!(
-        ".{}.{}.{nonce}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, data)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    nsh_music_core::settings::atomic_write_bytes(path, data)
 }
 
 fn now_unix_secs() -> u64 {
@@ -2392,6 +2400,107 @@ mod tests {
         );
 
         let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_registry_is_backed_up_and_rebuilt_from_installed_plugins() {
+        let root = temp_test_dir("corrupt-registry");
+        let plugin_dir = root.join("alpha-source");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"id":"alpha-source","name":"Alpha","version":"1.2.3","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("index.js"),
+            "export function home() { return {}; }",
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join(ORIGIN_FILE),
+            r#"{"repo":"alice/alpha-source","version":"v1.2.3"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("registry.json"), "{corrupt registry").unwrap();
+
+        let installer = PluginInstaller::new(&root).unwrap();
+        let discovered = installer.discover_plugins().expect("rebuild from disk");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "alpha-source");
+        assert_eq!(discovered[0].version, "1.2.3");
+        assert_eq!(
+            discovered[0].source,
+            InstallSource::GitHubRepo {
+                owner: "alice".to_owned(),
+                repo: "alpha-source".to_owned(),
+                git_ref: "v1.2.3".to_owned(),
+            }
+        );
+
+        let backups: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("registry.json.corrupt-") && n.ends_with(".bak"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected 1 backup, got {backups:?}");
+        assert_eq!(
+            fs::read_to_string(root.join(&backups[0])).unwrap(),
+            "{corrupt registry"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_plugins_relocates_stale_container_paths_without_losing_metadata() {
+        let root = temp_test_dir("relocate-container");
+        let plugin_dir = root.join("relocated-src");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"id":"relocated-src","name":"Relocated","version":"2.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("index.js"),
+            "export function home() { return {}; }",
+        )
+        .unwrap();
+
+        let installer = PluginInstaller::new(&root).unwrap();
+        installer
+            .save_registry(&PluginRegistry {
+                plugins: vec![InstalledPluginMeta {
+                    id: "relocated-src".to_owned(),
+                    name: "Relocated".to_owned(),
+                    version: "2.0.0".to_owned(),
+                    enabled: false,
+                    granted: false,
+                    source: InstallSource::ZipArchive {
+                        path: "/tmp/relocated.zip".to_owned(),
+                    },
+                    dir: PathBuf::from("/var/mobile/Containers/OLD-UUID/plugins/relocated-src"),
+                    installed_at: 1_700_000_123,
+                }],
+            })
+            .unwrap();
+
+        let discovered = installer.discover_plugins().expect("discover relocated");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].dir, plugin_dir);
+        assert!(!discovered[0].enabled, "disabled state must be preserved");
+        assert!(!discovered[0].granted, "grant state must be preserved");
+        assert_eq!(discovered[0].installed_at, 1_700_000_123);
+        assert_eq!(
+            discovered[0].source,
+            InstallSource::ZipArchive {
+                path: "/tmp/relocated.zip".to_owned(),
+            }
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

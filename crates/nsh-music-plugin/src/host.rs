@@ -1772,8 +1772,31 @@ fn network_host_matches(pattern: &str, host_lower: &str) -> bool {
 }
 
 fn load_json_value<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_plugin",
+                "failed to read {}: {err}",
+                path.display()
+            );
+            nsh_music_core::settings::backup_corrupt_file(path);
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_plugin",
+                "failed to parse {}: {err}; preserving backup before falling back",
+                path.display()
+            );
+            nsh_music_core::settings::backup_corrupt_file(path);
+            None
+        }
+    }
 }
 
 fn save_json_value<T: Serialize>(path: &Path, val: &T) {
@@ -1823,10 +1846,31 @@ fn detect_arch_name() -> &'static str {
 }
 
 fn load_json_map<T: for<'de> Deserialize<'de>>(path: &Path) -> HashMap<String, T> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_plugin",
+                "failed to read {}: {err}",
+                path.display()
+            );
+            nsh_music_core::settings::backup_corrupt_file(path);
+            return HashMap::new();
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(&raw) {
+        Ok(map) => map,
+        Err(err) => {
+            log::warn!(
+                target: "nsh_music_plugin",
+                "failed to parse {}: {err}; preserving backup before falling back",
+                path.display()
+            );
+            nsh_music_core::settings::backup_corrupt_file(path);
+            HashMap::new()
+        }
+    }
 }
 
 fn save_json_map<T: Serialize>(path: &Path, map: &HashMap<String, T>) {
@@ -5304,5 +5348,43 @@ mod tests {
             result["hrefAfterMut"],
             "https://api.example.com/p?x=a+b&y=1"
         );
+    }
+
+    #[test]
+    fn corrupt_plugin_storage_and_settings_are_backed_up_on_load() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-host-corrupt-backup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let storage_path = root.join("storage.json");
+        let granted_path = root.join("granted.json");
+        fs::write(&storage_path, "{broken storage").unwrap();
+        fs::write(&granted_path, "not-a-bool").unwrap();
+
+        assert!(load_json_map::<serde_json::Value>(&storage_path).is_empty());
+        assert_eq!(load_json_value::<bool>(&granted_path), None);
+
+        let names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("storage.json.corrupt-") && n.ends_with(".bak")),
+            "expected storage.json backup in {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("granted.json.corrupt-") && n.ends_with(".bak")),
+            "expected granted.json backup in {names:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
