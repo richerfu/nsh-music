@@ -15,8 +15,9 @@ use nsh_core::prelude::*;
 use nsh_music_core::model::SearchKind;
 
 use crate::pages::{
-    ARTWORK_SIZE_CARD, PagesOwner, card_grid, page_scroll, pagination_footer, shimmer_card_grid,
-    shimmer_track_list, sized_artwork_url, virtual_track_list,
+    ARTWORK_SIZE_CARD, PagesOwner, ReactiveTrackListSource, card_grid, page_scroll_paginated,
+    pagination_footer, reactive_virtual_track_list, shimmer_card_grid, shimmer_track_list,
+    sized_artwork_url,
 };
 use crate::state::{AppStore, Route};
 use crate::ui::theme::{colors, font_size, radius};
@@ -411,29 +412,74 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
         })
     }));
 
-    let results_region = view().w_full().child(dynamic(move || {
+    #[derive(Clone, PartialEq, Eq)]
+    enum SearchViewMode {
+        Idle,
+        Loading(SearchKind),
+        Empty {
+            kind: SearchKind,
+            query: String,
+            error: Option<String>,
+        },
+        Tracks {
+            source_id: String,
+            query: String,
+        },
+        Grid(SearchKind),
+    }
+
+    let results_mode = computed(move || {
         let query = store.search_query.get();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return SearchViewMode::Idle;
+        }
         let tab_kind = store.search_tab.get();
-        let loading = store.search_loading.get();
-        let error = store.search_error.get();
-        let results = store.search_results.get();
-        let recent = store.recent_searches.get();
-
-        untracked(move || {
-            if query.trim().is_empty() {
-                return idle_search_view(store, form, draft, composing, last_synced, recent)
-                    .into_element();
+        if store.search_loading.get() {
+            return SearchViewMode::Loading(tab_kind);
+        }
+        let empty = store.search_results.with(|r| r.is_empty());
+        if empty {
+            return SearchViewMode::Empty {
+                kind: tab_kind,
+                query,
+                error: store.search_error.get(),
+            };
+        }
+        if tab_kind == SearchKind::Tracks {
+            SearchViewMode::Tracks {
+                source_id: store.active_source_id.get(),
+                query: trimmed.to_owned(),
             }
+        } else {
+            SearchViewMode::Grid(tab_kind)
+        }
+    });
 
-            if loading {
-                return match tab_kind {
-                    SearchKind::Tracks => shimmer_track_list(6).into_element(),
-                    SearchKind::Artists => shimmer_card_grid(store, form, 6, true).into_element(),
-                    _ => shimmer_card_grid(store, form, 6, false).into_element(),
-                };
-            }
+    let results_region = view().w_full().child(dynamic(move || {
+        let mode = results_mode.get();
 
-            if results.is_empty() {
+        untracked(move || match mode {
+            SearchViewMode::Idle => view()
+                .w_full()
+                .child(dynamic(move || {
+                    let recent = store.recent_searches.get();
+                    untracked(move || {
+                        idle_search_view(store, form, draft, composing, last_synced, recent)
+                            .into_element()
+                    })
+                }))
+                .into_element(),
+            SearchViewMode::Loading(tab_kind) => match tab_kind {
+                SearchKind::Tracks => shimmer_track_list(6).into_element(),
+                SearchKind::Artists => shimmer_card_grid(store, form, 6, true).into_element(),
+                _ => shimmer_card_grid(store, form, 6, false).into_element(),
+            },
+            SearchViewMode::Empty {
+                kind: tab_kind,
+                query,
+                error,
+            } => {
                 let (glyph, title, detail) = match error {
                     Some(message) => (Icon::Info, "search.failed", message),
                     None => {
@@ -447,7 +493,7 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                         (icon, "search.no_results", query)
                     }
                 };
-                return empty_state_with_actions(
+                empty_state_with_actions(
                     glyph,
                     move || store.t(title),
                     SharedString::from(detail),
@@ -456,200 +502,235 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
                         move || store.retry_search(),
                     )),
                 )
-                .into_element();
+                .into_element()
             }
-
-            let results_view: AnyElement = match tab_kind {
-                SearchKind::Tracks => {
-                    let queue = Rc::new(results.tracks);
-                    virtual_track_list(store, form, queue, true, true, None, None).into_element()
-                }
-                SearchKind::Albums => {
-                    let cards: Vec<AnyElement> = results
-                        .albums
-                        .iter()
-                        .map(|alb| {
-                            let aid = alb.id.clone();
-                            let aid_play = alb.id.clone();
-                            let artists: String = alb
-                                .artists
-                                .iter()
-                                .map(|a| a.name.as_str())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let sub = if artists.is_empty() {
-                                store.t("track.unknown_artist").to_string()
-                            } else {
-                                artists
-                            };
-                            media_card(alb.name.clone(), sub)
-                                .image_url(sized_artwork_url(&alb.image_url, ARTWORK_SIZE_CARD))
-                                .seed(alb.id.clone())
-                                .on_press(move || {
-                                    store.navigate(Route::AlbumDetail { id: aid.clone() });
-                                })
-                                .on_play(move || {
-                                    let src = store.active_source();
-                                    let id = aid_play.clone();
-                                    tasks.spawn(async move {
-                                        if let Ok(Ok(page)) = blocking(move || src.album(&id)).await
-                                            && !page.tracks.is_empty()
-                                        {
-                                            store.play_list(page.tracks, 0);
-                                        }
-                                    });
-                                })
-                                .into_element()
-                        })
-                        .collect();
-                    card_grid(store, form, cards).into_element()
-                }
-                SearchKind::Artists => {
-                    let cards: Vec<AnyElement> = results
-                        .artists
-                        .iter()
-                        .map(|art| {
-                            let aid = art.id.clone();
-                            let aid_play = art.id.clone();
-                            media_card(art.name.clone(), store.t("nav.artists"))
-                                .image_url(sized_artwork_url(&art.image_url, ARTWORK_SIZE_CARD))
-                                .seed(art.id.clone())
-                                .circular(true)
-                                .on_press(move || {
-                                    store.navigate(Route::ArtistDetail { id: aid.clone() });
-                                })
-                                .on_play(move || {
-                                    let src = store.active_source();
-                                    let id = aid_play.clone();
-                                    tasks.spawn(async move {
-                                        if let Ok(Ok(page)) =
-                                            blocking(move || src.artist(&id)).await
-                                            && !page.tracks.is_empty()
-                                        {
-                                            store.play_list(page.tracks, 0);
-                                        }
-                                    });
-                                })
-                                .into_element()
-                        })
-                        .collect();
-                    card_grid(store, form, cards).into_element()
-                }
-                SearchKind::Playlists => {
-                    let cards: Vec<AnyElement> = results
-                        .playlists
-                        .iter()
-                        .map(|pl| {
-                            let pid = pl.id.clone();
-                            let pid_play = pl.id.clone();
-                            let tracks = pl.tracks.clone();
-                            let count = if pl.tracks.is_empty() {
-                                pl.track_count
-                            } else {
-                                pl.tracks.len()
-                            };
-                            let sub = if !pl.description.is_empty() {
-                                pl.description.clone()
-                            } else if count > 0 {
-                                store
-                                    .t_fmt("track.count_fmt", &[("count", &count.to_string())])
-                                    .to_string()
-                            } else {
-                                pl.owner.clone()
-                            };
-                            media_card(pl.name.clone(), sub)
-                                .image_url(sized_artwork_url(&pl.image_url, ARTWORK_SIZE_CARD))
-                                .seed(pl.id.clone())
-                                .on_press(move || {
-                                    store.navigate(Route::PlaylistDetail { id: pid.clone() });
-                                })
-                                .on_play(move || {
-                                    if !tracks.is_empty() {
-                                        store.play_list(tracks.clone(), 0);
-                                    } else {
-                                        let src = store.active_source();
-                                        let id = pid_play.clone();
-                                        tasks.spawn(async move {
-                                            if let Ok(Ok(full)) =
-                                                blocking(move || src.playlist(&id)).await
-                                                && !full.tracks.is_empty()
-                                            {
-                                                store.play_list(full.tracks, 0);
-                                            }
-                                        });
-                                    }
-                                })
-                                .into_element()
-                        })
-                        .collect();
-                    card_grid(store, form, cards).into_element()
-                }
-                SearchKind::Shows => {
-                    let cards: Vec<AnyElement> = results
-                        .shows
-                        .iter()
-                        .map(|show| {
-                            let sid = show.id.clone();
-                            let sid_play = show.id.clone();
-                            media_card(show.name.clone(), show.publisher.clone())
-                                .image_url(sized_artwork_url(&show.image_url, ARTWORK_SIZE_CARD))
-                                .seed(show.id.clone())
-                                .badge(store.t("nav.podcasts"))
-                                .on_press(move || {
-                                    store.navigate(Route::ShowDetail { id: sid.clone() });
-                                })
-                                .on_play(move || {
-                                    let src = store.active_source();
-                                    let id = sid_play.clone();
-                                    tasks.spawn(async move {
-                                        if let Ok(Ok(page)) =
-                                            blocking(move || src.show(&id, 0)).await
-                                            && !page.episodes.is_empty()
-                                        {
-                                            store.play_list(page.episodes, 0);
-                                        }
-                                    });
-                                })
-                                .into_element()
-                        })
-                        .collect();
-                    card_grid(store, form, cards).into_element()
-                }
-            };
-
-            view()
-                .w_full()
-                .gap_3()
-                .child(results_view)
-                .children(error.map(|message| {
-                    view()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(SharedString::from(message))
-                                .text_center()
-                                .text_size(px(font_size::BODY))
-                                .text_color(theme::muted_fg),
-                        )
-                        .child(ghost_button(
-                            move || store.t("common.retry"),
-                            move || store.retry_search(),
-                        ))
-                }))
-                .child(pagination_footer(
+            SearchViewMode::Tracks { source_id, query } => {
+                let list = reactive_virtual_track_list(
                     store,
                     form,
-                    "search-load-more-btn",
-                    move || {
-                        store.search_error.with(Option::is_none)
-                            && store.search_results.with(|r| r.more)
+                    ReactiveTrackListSource {
+                        count: Rc::new(move || store.search_results.with(|r| r.tracks.len())),
+                        track_at: Rc::new(move |idx| {
+                            store.search_results.with(|r| r.tracks.get(idx).cloned())
+                        }),
+                        keys: Rc::new(move || {
+                            store.search_results.with(|r| {
+                                r.tracks
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, tr)| format!("{i}:{}", tr.id))
+                                    .collect()
+                            })
+                        }),
+                        on_play: Rc::new(move |idx| store.play_search_tracks(idx)),
+                        on_load_more: Some(Rc::new(move || store.load_more_search_auto())),
                     },
-                    move || store.search_loading_more.get(),
-                    move || store.load_more_search(),
-                ))
-                .into_element()
+                    true,
+                    true,
+                    None,
+                    None,
+                )
+                .key(format!("search-tracks:{source_id}:{query}"));
+
+                view()
+                    .w_full()
+                    .gap_3()
+                    .child(list)
+                    .child(pagination_footer(
+                        store,
+                        form,
+                        "search-load-more-btn",
+                        move || store.search_results.with(|r| r.more),
+                        move || store.search_loading_more.get(),
+                        move || store.search_error.get(),
+                        move || store.retry_search(),
+                    ))
+                    .into_element()
+            }
+            SearchViewMode::Grid(tab_kind) => {
+                let grid_view = view().w_full().child(dynamic(move || {
+                    let results = store.search_results.get();
+                    untracked(move || match tab_kind {
+                        SearchKind::Albums => {
+                            let cards: Vec<AnyElement> = results
+                                .albums
+                                .iter()
+                                .map(|alb| {
+                                    let aid = alb.id.clone();
+                                    let aid_play = alb.id.clone();
+                                    let artists: String = alb
+                                        .artists
+                                        .iter()
+                                        .map(|a| a.name.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let sub = if artists.is_empty() {
+                                        store.t("track.unknown_artist").to_string()
+                                    } else {
+                                        artists
+                                    };
+                                    media_card(alb.name.clone(), sub)
+                                        .image_url(sized_artwork_url(
+                                            &alb.image_url,
+                                            ARTWORK_SIZE_CARD,
+                                        ))
+                                        .seed(alb.id.clone())
+                                        .on_press(move || {
+                                            store.navigate(Route::AlbumDetail { id: aid.clone() });
+                                        })
+                                        .on_play(move || {
+                                            let src = store.active_source();
+                                            let id = aid_play.clone();
+                                            tasks.spawn(async move {
+                                                if let Ok(Ok(page)) =
+                                                    blocking(move || src.album(&id)).await
+                                                    && !page.tracks.is_empty()
+                                                {
+                                                    store.play_list(page.tracks, 0);
+                                                }
+                                            });
+                                        })
+                                        .into_element()
+                                })
+                                .collect();
+                            card_grid(store, form, cards).into_element()
+                        }
+                        SearchKind::Artists => {
+                            let cards: Vec<AnyElement> = results
+                                .artists
+                                .iter()
+                                .map(|art| {
+                                    let aid = art.id.clone();
+                                    let aid_play = art.id.clone();
+                                    media_card(art.name.clone(), store.t("nav.artists"))
+                                        .image_url(sized_artwork_url(
+                                            &art.image_url,
+                                            ARTWORK_SIZE_CARD,
+                                        ))
+                                        .seed(art.id.clone())
+                                        .circular(true)
+                                        .on_press(move || {
+                                            store.navigate(Route::ArtistDetail { id: aid.clone() });
+                                        })
+                                        .on_play(move || {
+                                            let src = store.active_source();
+                                            let id = aid_play.clone();
+                                            tasks.spawn(async move {
+                                                if let Ok(Ok(page)) =
+                                                    blocking(move || src.artist(&id)).await
+                                                    && !page.tracks.is_empty()
+                                                {
+                                                    store.play_list(page.tracks, 0);
+                                                }
+                                            });
+                                        })
+                                        .into_element()
+                                })
+                                .collect();
+                            card_grid(store, form, cards).into_element()
+                        }
+                        SearchKind::Playlists => {
+                            let cards: Vec<AnyElement> = results
+                                .playlists
+                                .iter()
+                                .map(|pl| {
+                                    let pid = pl.id.clone();
+                                    let pid_play = pl.id.clone();
+                                    let tracks = pl.tracks.clone();
+                                    let count = if pl.tracks.is_empty() {
+                                        pl.track_count
+                                    } else {
+                                        pl.tracks.len()
+                                    };
+                                    let sub = if !pl.description.is_empty() {
+                                        pl.description.clone()
+                                    } else if count > 0 {
+                                        store
+                                            .t_fmt(
+                                                "track.count_fmt",
+                                                &[("count", &count.to_string())],
+                                            )
+                                            .to_string()
+                                    } else {
+                                        pl.owner.clone()
+                                    };
+                                    media_card(pl.name.clone(), sub)
+                                        .image_url(sized_artwork_url(
+                                            &pl.image_url,
+                                            ARTWORK_SIZE_CARD,
+                                        ))
+                                        .seed(pl.id.clone())
+                                        .on_press(move || {
+                                            store.navigate(Route::PlaylistDetail {
+                                                id: pid.clone(),
+                                            });
+                                        })
+                                        .on_play(move || {
+                                            if !tracks.is_empty() {
+                                                store.play_list(tracks.clone(), 0);
+                                            } else {
+                                                let src = store.active_source();
+                                                let id = pid_play.clone();
+                                                tasks.spawn(async move {
+                                                    if let Ok(Ok(full)) =
+                                                        blocking(move || src.playlist(&id)).await
+                                                        && !full.tracks.is_empty()
+                                                    {
+                                                        store.play_list(full.tracks, 0);
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .into_element()
+                                })
+                                .collect();
+                            card_grid(store, form, cards).into_element()
+                        }
+                        SearchKind::Shows => {
+                            let cards: Vec<AnyElement> = results
+                                .shows
+                                .iter()
+                                .map(|show| {
+                                    let sid = show.id.clone();
+                                    let sid_play = show.id.clone();
+                                    media_card(show.name.clone(), show.publisher.clone())
+                                        .image_url(sized_artwork_url(
+                                            &show.image_url,
+                                            ARTWORK_SIZE_CARD,
+                                        ))
+                                        .seed(show.id.clone())
+                                        .badge(store.t("nav.podcasts"))
+                                        .on_press(move || {
+                                            store.navigate(Route::ShowDetail { id: sid.clone() });
+                                        })
+                                        .on_play(move || {
+                                            store.play_show(&sid_play);
+                                        })
+                                        .into_element()
+                                })
+                                .collect();
+                            card_grid(store, form, cards).into_element()
+                        }
+                        SearchKind::Tracks => view().into_element(),
+                    })
+                }));
+
+                view()
+                    .w_full()
+                    .gap_3()
+                    .child(grid_view)
+                    .child(pagination_footer(
+                        store,
+                        form,
+                        "search-load-more-btn",
+                        move || store.search_results.with(|r| r.more),
+                        move || store.search_loading_more.get(),
+                        move || store.search_error.get(),
+                        move || store.retry_search(),
+                    ))
+                    .into_element()
+            }
         })
     }));
 
@@ -661,7 +742,9 @@ pub fn search_page(store: AppStore, form: DeviceForm) -> View {
         .child(tab_bar)
         .child(results_region);
 
-    page_scroll(form, body)
+    page_scroll_paginated(form, body, move || {
+        store.load_more_search_auto();
+    })
 }
 
 fn idle_search_view(

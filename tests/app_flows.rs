@@ -2281,21 +2281,12 @@ fn pad_pagination_load_more_dedup_and_stop() {
     let mut app = start_viewport(1024.0, 768.0, Os::Ios, Idiom::Pad);
     install_and_select_paged_plugin_on_pad(&mut app, &plugin_dir);
 
-    // 1. Search pagination (`load_more_search`): appends deduplicated page 2 and hides button.
+    // 1. Search pagination (`load_more_search`): auto-loads deduplicated page 2 and stops.
     app.press("id:pad-nav-search").unwrap();
     app.wait_for("id:search-page-input").unwrap();
     app.type_text("id:search-page-input", "query").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Search Page One Track")
         .unwrap();
-    app.wait_for("id:search-load-more-btn").unwrap();
-    check_min_bounds(
-        &app,
-        "search-load-more-btn",
-        MIN_TOUCH_TARGET_PT,
-        MIN_TOUCH_TARGET_PT,
-    )
-    .expect("search-load-more-btn touch bounds");
-    app.press("id:search-load-more-btn").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Search Page Two Track")
         .unwrap();
     app.wait_for_gone("id:search-load-more-btn", GONE_TIMEOUT)
@@ -2333,20 +2324,11 @@ fn pad_pagination_load_more_dedup_and_stop() {
         "overlapping saved album ID must be deduplicated"
     );
 
-    // 3. Liked tracks pagination (`load_more_liked`).
+    // 3. Liked tracks pagination (`load_more_liked`): auto-loads page 2 when near end.
     app.press("id:pad-main-viewport >> role:button[/我喜欢的音乐/]")
         .unwrap();
     app.wait_for("id:pad-main-viewport >> text:Liked Page One Track")
         .unwrap();
-    app.wait_for("id:liked-load-more-btn").unwrap();
-    check_min_bounds(
-        &app,
-        "liked-load-more-btn",
-        MIN_TOUCH_TARGET_PT,
-        MIN_TOUCH_TARGET_PT,
-    )
-    .expect("liked-load-more-btn touch bounds");
-    app.press("id:liked-load-more-btn").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Liked Page Two Track")
         .unwrap();
     app.wait_for_gone("id:liked-load-more-btn", GONE_TIMEOUT)
@@ -2359,7 +2341,7 @@ fn pad_pagination_load_more_dedup_and_stop() {
         "overlapping liked track ID must be deduplicated"
     );
 
-    // 4. Podcast Show episodes pagination (`load_more_show_episodes`).
+    // 4. Podcast Show episodes pagination (`load_more_show_episodes`): auto-loads page 2.
     app.press("id:pad-nav-podcasts").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Paged Podcast Show")
         .unwrap();
@@ -2367,15 +2349,6 @@ fn pad_pagination_load_more_dedup_and_stop() {
         .unwrap();
     app.wait_for("id:pad-main-viewport >> text:Episode Page One")
         .unwrap();
-    app.wait_for("id:show-load-more-btn").unwrap();
-    check_min_bounds(
-        &app,
-        "show-load-more-btn",
-        MIN_TOUCH_TARGET_PT,
-        MIN_TOUCH_TARGET_PT,
-    )
-    .expect("show-load-more-btn touch bounds");
-    app.press("id:show-load-more-btn").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Episode Page Two")
         .unwrap();
     app.wait_for_gone("id:show-load-more-btn", GONE_TIMEOUT)
@@ -2388,7 +2361,7 @@ fn pad_pagination_load_more_dedup_and_stop() {
         "overlapping episode ID must be deduplicated"
     );
 
-    // 5. Now Playing comments pagination (`load_more_comments`).
+    // 5. Now Playing comments pagination (`load_more_comments`): auto-loads page 2.
     app.press("id:pad-nav-home").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Paged Alpha")
         .unwrap();
@@ -2401,15 +2374,6 @@ fn pad_pagination_load_more_dedup_and_stop() {
     app.press("id:now-playing-overlay >> label:评论").unwrap();
     app.wait_for("id:now-playing-overlay >> text:First Page Comment")
         .unwrap();
-    app.wait_for("id:comments-load-more-btn").unwrap();
-    check_min_bounds(
-        &app,
-        "comments-load-more-btn",
-        MIN_TOUCH_TARGET_PT,
-        MIN_TOUCH_TARGET_PT,
-    )
-    .expect("comments-load-more-btn touch bounds");
-    app.press("id:comments-load-more-btn").unwrap();
     app.wait_for("id:now-playing-overlay >> text:Second Page Comment")
         .unwrap();
     app.wait_for_gone("id:comments-load-more-btn", GONE_TIMEOUT)
@@ -4517,7 +4481,6 @@ fn shared_plugin_empty_tab_can_retry_and_uses_only_visible_items_for_paging() {
     app.wait_for("未找到匹配结果").unwrap();
     app.press("role:button[重试]").unwrap();
     app.wait_for("text:Song 0").unwrap();
-    app.press("id:search-load-more-btn").unwrap();
     app.wait_for("text:Song 1").unwrap();
     assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
 }
@@ -4541,7 +4504,6 @@ fn shared_plugin_history_restores_terms_and_pages_without_duplicate_calls() {
     app.press("text:one").unwrap();
     app.wait_for("id:track-row >> text:one call 1").unwrap();
     assert!(!app.screen().matches("id:track-row-like").unwrap());
-    app.press("id:search-load-more-btn").unwrap();
     app.wait_for("id:track-row >> text:one call 2").unwrap();
     app.press("id:desktop-main-viewport >> text:歌单").unwrap();
     app.wait_for("text:A collection").unwrap();
@@ -4550,13 +4512,16 @@ fn shared_plugin_history_restores_terms_and_pages_without_duplicate_calls() {
     app.type_text("id:desktop-search-input", "x").unwrap();
     app.submit("id:desktop-search-input").unwrap();
     app.wait_for("text:onex call 3").unwrap();
+    app.wait_for("text:onex call 4").unwrap();
     app.press("id:desktop-back-btn").unwrap();
     app.wait_for("text:one call 2").unwrap();
     assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
     app.press("id:desktop-forward-btn").unwrap();
-    app.wait_for("text:onex call 3").unwrap();
-    app.submit("id:search-page-input").unwrap();
     app.wait_for("text:onex call 4").unwrap();
+    assert_eq!(app.screen().count("id:track-row").unwrap(), 2);
+    app.submit("id:search-page-input").unwrap();
+    app.wait_for("text:onex call 5").unwrap();
+    app.wait_for("text:onex call 6").unwrap();
 }
 
 fn seed_plugin_search_history(guard: &IsolatedStateGuard) {
@@ -4760,9 +4725,10 @@ fn plugin_history_search_submit_cancels_debounce_and_page_retry_preserves_tracks
     app.type_text("id:search-page-input", "pages").unwrap();
     app.submit("id:search-page-input").unwrap();
     app.wait_for("id:track-row >> text:First 1").unwrap();
-    app.wait(Duration::from_millis(400)).unwrap();
-    app.press("id:search-load-more-btn").unwrap();
+    // Auto-load near end attempts page 2, surfaces failure + Retry while preserving First 1,
+    // and stops auto-retrying until the user presses Retry.
     app.wait_for("role:button[重试]").unwrap();
+    app.wait(Duration::from_millis(350)).unwrap();
     assert!(
         app.screen()
             .matches("id:track-row >> text:First 1")
@@ -4776,6 +4742,7 @@ fn plugin_history_search_submit_cancels_debounce_and_page_retry_preserves_tracks
     app.press("id:search-page-clear").unwrap();
     app.press("text:pages").unwrap();
     app.wait_for("id:track-row >> text:First 2").unwrap();
+    app.wait_for("id:track-row >> text:Second").unwrap();
 }
 
 #[test]
@@ -5709,4 +5676,273 @@ fn desktop_player_bar_responsive_and_phone_secondary_header_dedup() {
         drop(_env_guard);
         let _ = server.join();
     }
+}
+
+fn seed_long_paged_plugin(guard: &mut IsolatedStateGuard, wav_path: &Path) {
+    let plugin_dir = guard.plugins_dir.path.join("long-paged");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+            "id": "long-paged",
+            "name": "Long Paged Music",
+            "version": "1.0.0",
+            "main": "index.js",
+            "permissions": {}
+        }"#,
+    )
+    .unwrap();
+    let wav_escaped = wav_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let js = format!(
+        r#"
+const WAV_PATH = "{wav_escaped}";
+function makeTracks(prefix, start, count, extra) {{
+    const out = [];
+    for (let i = 0; i < count; i++) {{
+        const n = start + i;
+        out.push(Object.assign({{
+            id: prefix + "-" + n,
+            name: prefix + " Track " + n,
+            artists: [{{ id: "ar-1", name: "Band " + prefix }}],
+            album: {{ id: "al-1", name: "Album " + prefix }},
+            duration: 12000
+        }}, extra || {{}}));
+    }}
+    return out;
+}}
+export async function home() {{
+    return {{ title: "Long Home", sections: [] }};
+}}
+export async function liked({{ offset }}) {{
+    if ((offset || 0) === 0) {{
+        return {{ tracks: makeTracks("Liked", 1, 28), more: true }};
+    }}
+    return {{ tracks: makeTracks("Liked", 29, 4), more: false }};
+}}
+export async function search({{ query, kind, offset }}) {{
+    if (kind !== "tracks") return {{ [kind]: [], more: false }};
+    if ((offset || 0) === 0) {{
+        return {{ tracks: makeTracks("Search", 1, 28), more: true }};
+    }}
+    return {{ tracks: makeTracks("Search", 29, 4), more: false }};
+}}
+export async function savedAlbums({{ offset }}) {{
+    const mk = (start, count) => Array.from({{ length: count }}, (_, i) => ({{
+        id: "alb-" + (start + i),
+        name: "Saved Disc " + (start + i),
+        artists: [{{ id: "ar-1", name: "Disc Artist" }}]
+    }}));
+    if ((offset || 0) === 0) {{
+        return {{ albums: mk(1, 24), more: true }};
+    }}
+    return {{ albums: mk(25, 4), more: false }};
+}}
+export async function shows() {{
+    return [{{ id: "sh-long", name: "Long Podcast", publisher: "Radio Lab", episodeCount: 32 }}];
+}}
+export async function show({{ id, offset }}) {{
+    const base = {{ id: "sh-long", name: "Long Podcast", publisher: "Radio Lab", episodeCount: 32 }};
+    if ((offset || 0) === 0) {{
+        return {{ show: base, episodes: makeTracks("Ep", 1, 28, {{ showId: "sh-long" }}), more: true }};
+    }}
+    return {{ show: base, episodes: makeTracks("Ep", 29, 4, {{ showId: "sh-long" }}), more: false }};
+}}
+export async function stream() {{
+    return {{ url: "file://" + WAV_PATH, type: "wav" }};
+}}
+"#
+    );
+    fs::write(plugin_dir.join("index.js"), js).unwrap();
+    PlaybackSession {
+        active_source_id: "long-paged".into(),
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+}
+
+#[test]
+fn desktop_scroll_to_bottom_auto_loads_long_paginated_lists() {
+    use nsh_core::prelude::px;
+    let mut guard = IsolatedStateGuard::acquire();
+    let media_dir = guard.make_temp_dir("scroll-paged-media");
+    let wav_path = media_dir.join("fixture.wav");
+    write_minimal_wav(&wav_path);
+    seed_long_paged_plugin(&mut guard, &wav_path);
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    // 1. Liked Songs: page 1 (28 tracks) overflows viewport -> page 2 does NOT load at y=0,
+    //    then scrolling near bottom auto-loads tracks 29..32 without clicking Load More.
+    app.press("id:nav-liked").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Liked Track 1")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:28 首歌曲")
+        .unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(
+        app.screen()
+            .matches("id:desktop-main-viewport >> text:28 首歌曲")
+            .unwrap(),
+        "page 2 must not pre-fire while scrolled at top of a long 28-track Liked list"
+    );
+
+    app.scroll("id:desktop-main-viewport", px(1600.0)).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:32 首歌曲")
+        .unwrap();
+    app.scroll("id:desktop-main-viewport", px(800.0)).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Liked Track 32")
+        .unwrap();
+    app.wait_for_gone("id:liked-load-more-btn", GONE_TIMEOUT)
+        .unwrap();
+
+    // 2. Search Tracks: page 1 (28 tracks) -> scroll down auto-loads page 2 (32 tracks total).
+    app.type_text("id:desktop-search-input", "long").unwrap();
+    app.submit("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Search Track 1")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:/28 首歌曲/")
+        .unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(
+        app.screen()
+            .matches("id:desktop-main-viewport >> text:/28 首歌曲/")
+            .unwrap(),
+        "search page 2 must not load before scrolling near the bottom"
+    );
+
+    app.scroll("id:desktop-main-viewport", px(1600.0)).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:/32 首歌曲/")
+        .unwrap();
+    app.wait_for_gone("id:search-load-more-btn", GONE_TIMEOUT)
+        .unwrap();
+
+    // 3. Saved Albums grid page (`page_scroll_paginated`): scroll near bottom auto-loads page 2.
+    app.press("id:nav-saved-albums").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Saved Disc 1")
+        .unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:desktop-main-viewport >> text:Saved Disc 28")
+            .unwrap(),
+        "saved albums page 2 must not load before scrolling down"
+    );
+    app.scroll("id:desktop-main-viewport", px(1600.0)).unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Saved Disc 28")
+        .unwrap();
+    app.wait_for_gone("id:saved-albums-load-more-btn", GONE_TIMEOUT)
+        .unwrap();
+}
+
+#[test]
+fn desktop_paginated_list_playback_continues_into_next_page() {
+    use nsh_core::prelude::px;
+    let mut guard = IsolatedStateGuard::acquire();
+    let media_dir = guard.make_temp_dir("play-paged-media");
+    let wav_path = media_dir.join("fixture.wav");
+    write_minimal_wav(&wav_path);
+    seed_long_paged_plugin(&mut guard, &wav_path);
+
+    let mut app = start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
+    app.wait_for("id:desktop-shell").unwrap();
+
+    // 1. Liked Songs: play from page 1 (28 tracks, page 2 NOT loaded yet), jump to track 28
+    //    in the Queue panel (`play_from_queue`), verify AudioEngine proactively loads page 2
+    //    (32 tracks in queue + synced to Liked page) and pressing Next plays `Liked Track 29`!
+    app.press("id:nav-liked").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Liked Track 1")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:28 首歌曲")
+        .unwrap();
+    app.press("id:desktop-main-viewport >> text:Liked Track 1")
+        .unwrap();
+    app.wait_for("id:player-bar >> text:Liked Track 1").unwrap();
+
+    // Open Now Playing -> Queue panel, scroll queue to track 28 and jump to it.
+    app.press("id:desktop-queue-btn").unwrap();
+    app.wait_for("id:now-playing-overlay").unwrap();
+    app.wait_for("id:now-playing-overlay >> text:/· 28/")
+        .unwrap();
+    app.scroll("id:now-playing-overlay", px(2000.0)).unwrap();
+    app.wait_for("id:now-playing-overlay >> text:Liked Track 28")
+        .unwrap();
+    app.press("id:now-playing-overlay >> text:Liked Track 28")
+        .unwrap();
+    // Jumping to track 28 must keep continuation alive and auto-load page 2 (total 32)!
+    app.wait_for("id:now-playing-overlay >> text:/· 32/")
+        .unwrap();
+
+    // Pressing Next at the end of page 1 must play `Liked Track 29` instead of stopping/wrapping.
+    app.press("id:now-playing-overlay >> label:下一曲").unwrap();
+    app.wait_for("id:player-bar >> text:Liked Track 29")
+        .unwrap();
+
+    // Close Now Playing and verify the Liked page UI was synced with page 2 (32 songs)!
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:now-playing-overlay", GONE_TIMEOUT)
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:32 首歌曲")
+        .unwrap();
+
+    // 2. Search Tracks: start playing page 1 (28 tracks), jump to track 28, press Next -> Search Track 29!
+    app.type_text("id:desktop-search-input", "continue")
+        .unwrap();
+    app.submit("id:desktop-search-input").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Search Track 1")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:/28 首歌曲/")
+        .unwrap();
+    app.press("id:desktop-main-viewport >> text:Search Track 1")
+        .unwrap();
+    app.wait_for("id:player-bar >> text:Search Track 1")
+        .unwrap();
+
+    app.press("id:desktop-queue-btn").unwrap();
+    app.wait_for("id:now-playing-overlay").unwrap();
+    app.wait_for("id:now-playing-overlay >> text:/· 28/")
+        .unwrap();
+    app.scroll("id:now-playing-overlay", px(2000.0)).unwrap();
+    app.wait_for("id:now-playing-overlay >> text:Search Track 28")
+        .unwrap();
+    app.press("id:now-playing-overlay >> text:Search Track 28")
+        .unwrap();
+    app.wait_for("id:now-playing-overlay >> text:/· 32/")
+        .unwrap();
+    app.press("id:now-playing-overlay >> label:下一曲").unwrap();
+    app.wait_for("id:player-bar >> text:Search Track 29")
+        .unwrap();
+
+    // 3. Podcast Show: play from show detail (28 episodes on page 1), jump to episode 28, press Next -> Ep Track 29!
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:now-playing-overlay", GONE_TIMEOUT)
+        .unwrap();
+    app.press("id:nav-podcasts").unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Long Podcast")
+        .unwrap();
+    app.press("id:desktop-main-viewport >> text:Long Podcast")
+        .unwrap();
+    app.wait_for("id:desktop-main-viewport >> text:Ep Track 1")
+        .unwrap();
+    app.press("id:desktop-main-viewport >> role:button[播放全部]")
+        .unwrap();
+    app.wait_for("id:player-bar >> text:Ep Track 1").unwrap();
+
+    app.press("id:desktop-queue-btn").unwrap();
+    app.wait_for("id:now-playing-overlay").unwrap();
+    app.wait_for("id:now-playing-overlay >> text:/· 28/")
+        .unwrap();
+    app.scroll("id:now-playing-overlay", px(2000.0)).unwrap();
+    app.wait_for("id:now-playing-overlay >> text:Ep Track 28")
+        .unwrap();
+    app.press("id:now-playing-overlay >> text:Ep Track 28")
+        .unwrap();
+    app.wait_for("id:now-playing-overlay >> text:/· 32/")
+        .unwrap();
+    app.press("id:now-playing-overlay >> label:下一曲").unwrap();
+    app.wait_for("id:player-bar >> text:Ep Track 29").unwrap();
 }

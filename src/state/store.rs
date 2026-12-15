@@ -55,7 +55,10 @@ use crate::ui::{
 
 mod community;
 mod likes;
+mod queue_feed;
 use likes::LikeRequests;
+use queue_feed::QueueContinuation;
+pub use queue_feed::QueueOrigin;
 
 const LYRICS_MEM_CACHE_MAX: usize = 128;
 const COMMENTS_MEM_CACHE_MAX: usize = 64;
@@ -634,6 +637,7 @@ pub struct AppStore {
     pub comments_loading: Signal<bool>,
     pub comments_more: Signal<bool>,
     pub comments_loading_more: Signal<bool>,
+    pub comments_error: Signal<Option<String>>,
 
     // Now Playing overlay
     pub now_playing_open: Signal<bool>,
@@ -668,14 +672,17 @@ pub struct AppStore {
     like_revision: Signal<u64>,
     pub liked_more: Signal<bool>,
     pub liked_loading_more: Signal<bool>,
+    pub liked_error: Signal<Option<String>>,
     pub recent_tracks: Signal<Vec<Track>>,
     pub saved_albums: Signal<Vec<Album>>,
     pub saved_albums_more: Signal<bool>,
     pub saved_albums_loading_more: Signal<bool>,
+    pub saved_albums_error: Signal<Option<String>>,
     pub stations: Signal<Vec<Station>>,
     pub podcasts: Signal<Vec<Show>>,
     pub active_show: Signal<Option<ShowPage>>,
     pub show_episodes_loading_more: Signal<bool>,
+    pub show_episodes_error: Signal<Option<String>>,
 
     // Settings, locale, theme, modals, toasts
     pub settings: Signal<AppSettings>,
@@ -711,6 +718,7 @@ pub struct AppStore {
     pending_seek: Stored<Option<(u64, Instant)>>,
     pending_play_intent: Stored<Option<(bool, Instant)>>,
     active_station_id: Stored<Option<String>>,
+    queue_continuation: Stored<Option<Arc<QueueContinuation>>>,
     pending_sign_in_prompt: Stored<PendingSignInSlot>,
     has_sign_in_prompt: Stored<Arc<AtomicBool>>,
     pending_web_sign_in: Stored<PendingWebSignInSlot>,
@@ -1119,6 +1127,7 @@ impl AppStore {
             comments_loading: signal(false),
             comments_more: signal(false),
             comments_loading_more: signal(false),
+            comments_error: signal(None),
 
             now_playing_open: signal(false),
             now_playing_mode: signal(initial_mode),
@@ -1150,14 +1159,17 @@ impl AppStore {
             like_revision: signal(0),
             liked_more: signal(false),
             liked_loading_more: signal(false),
+            liked_error: signal(None),
             recent_tracks: signal(Vec::new()),
             saved_albums: signal(Vec::new()),
             saved_albums_more: signal(false),
             saved_albums_loading_more: signal(false),
+            saved_albums_error: signal(None),
             stations: signal(Vec::new()),
             podcasts: signal(Vec::new()),
             active_show: signal(None),
             show_episodes_loading_more: signal(false),
+            show_episodes_error: signal(None),
 
             settings: signal(settings),
             main_window_open: signal(true),
@@ -1191,6 +1203,7 @@ impl AppStore {
             pending_seek: stored(None),
             pending_play_intent: stored(None),
             active_station_id: stored(None),
+            queue_continuation: stored(None),
             pending_sign_in_prompt: stored(pending_sign_in_prompt),
             has_sign_in_prompt: stored(has_sign_in_prompt),
             pending_web_sign_in: stored(pending_web_sign_in),
@@ -2047,10 +2060,12 @@ impl AppStore {
                 self.liked_ids.set(HashSet::new());
                 self.liked_more.set(false);
                 self.liked_loading_more.set(false);
+                self.liked_error.set(None);
                 self.recent_tracks.set(Vec::new());
                 self.saved_albums.set(Vec::new());
                 self.saved_albums_more.set(false);
                 self.saved_albums_loading_more.set(false);
+                self.saved_albums_error.set(None);
                 self.stations.set(Vec::new());
                 self.podcasts.set(Vec::new());
             }
@@ -2062,6 +2077,7 @@ impl AppStore {
             self.active_artist.set(None);
             self.active_show.set(None);
             self.show_episodes_loading_more.set(false);
+            self.show_episodes_error.set(None);
             self.remote_devices.set(Vec::new());
             self.active_remote_device.set(None);
 
@@ -3463,10 +3479,11 @@ impl AppStore {
     pub fn play_track(&self, track: Track) {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.active_station_id.replace(None);
+        self.queue_continuation.replace(None);
         self.pending_seek.replace(None);
         self.pending_play_intent.replace(None);
         self.audio.with(|a| {
-            a.set_radio_refill(None);
+            a.set_queue_refill(None);
             a.play_track(track.clone());
         });
         batch(|| {
@@ -3484,30 +3501,7 @@ impl AppStore {
 
     /// Plays `tracks` starting from `start_index`.
     pub fn play_list(&self, tracks: Vec<Track>, start_index: usize) {
-        if tracks.is_empty() {
-            return;
-        }
-        let idx = start_index.min(tracks.len() - 1);
-        let selected = tracks[idx].clone();
-        self.playback_gen.with(|g| *g = g.wrapping_add(1));
-        self.active_station_id.replace(None);
-        self.pending_seek.replace(None);
-        self.pending_play_intent.replace(None);
-        self.audio.with(|a| {
-            a.set_radio_refill(None);
-            a.play_queue(tracks.clone(), idx);
-        });
-        batch(|| {
-            self.queue.set(tracks);
-            self.current_index.set(Some(idx));
-            self.current_track.set(Some(selected.clone()));
-            self.playback_status.set(PlaybackStatus::Playing);
-            self.is_playing.set(true);
-            self.scrubber_preview_ms.set(None);
-            self.position_ms.set(0);
-            self.duration_ms.set(selected.duration.max(0) as u64);
-        });
-        self.on_track_changed(&selected);
+        self.play_list_with_continuation(tracks, start_index, None);
     }
 
     /// Tunes into a radio station and installs its auto-refill callback.
@@ -3536,25 +3530,51 @@ impl AppStore {
             if let Ok(Ok(tracks)) = res
                 && !tracks.is_empty()
             {
-                store.play_list(tracks, 0);
-                store.active_station_id.replace(Some(station_id.clone()));
-                let refill_src = Arc::clone(&src);
-                let refill_id = station_id;
-                store.audio.with(|a| {
-                    a.set_radio_refill(Some(Arc::new(move |_| {
-                        refill_src.station_next(&refill_id).unwrap_or_default()
-                    })));
-                });
+                let offset = tracks.len();
+                store.play_list_with_continuation(
+                    tracks,
+                    0,
+                    Some((
+                        QueueOrigin::Station {
+                            source_id,
+                            station_id,
+                        },
+                        offset,
+                        true,
+                    )),
+                );
             }
         });
     }
 
-    /// Jumps playback to an existing item in the queue.
+    /// Jumps playback to an existing item in the queue without clearing any
+    /// active paginated/radio queue continuation.
     pub fn play_from_queue(&self, index: usize) {
         let q = self.queue.get_untracked();
-        if index < q.len() {
+        let Some(selected) = q.get(index).cloned() else {
+            return;
+        };
+        let engine_has_queue = self
+            .audio
+            .with(|a| !a.snapshot().queue.is_empty() && index < a.snapshot().queue.len());
+        if !engine_has_queue {
             self.play_list(q, index);
+            return;
         }
+        self.playback_gen.with(|g| *g = g.wrapping_add(1));
+        self.pending_seek.replace(None);
+        self.pending_play_intent.replace(None);
+        self.audio.with(|a| a.jump_to_index(index));
+        batch(|| {
+            self.current_index.set(Some(index));
+            self.current_track.set(Some(selected.clone()));
+            self.playback_status.set(PlaybackStatus::Playing);
+            self.is_playing.set(true);
+            self.scrubber_preview_ms.set(None);
+            self.position_ms.set(0);
+            self.duration_ms.set(selected.duration.max(0) as u64);
+        });
+        self.on_track_changed(&selected);
     }
 
     pub fn enqueue(&self, track: Track) {
@@ -3685,11 +3705,12 @@ impl AppStore {
     pub fn reset_playback_state(&self, close_now_playing: bool) {
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
         self.audio.with(|a| {
-            a.set_radio_refill(None);
+            a.set_queue_refill(None);
             a.clear_queue();
             a.remote_controller().clear();
         });
         self.active_station_id.replace(None);
+        self.queue_continuation.replace(None);
         self.last_track_id.replace(None);
         self.last_played_reported_id.replace(None);
         self.last_snapshot.replace(None);
@@ -3725,6 +3746,7 @@ impl AppStore {
             self.comments_more.set(false);
             self.comments_loading_more.set(false);
             self.comments_loading.set(false);
+            self.comments_error.set(None);
             if close_now_playing {
                 if self.now_playing_open.get_untracked() {
                     self.now_playing_open.set(false);
@@ -3750,7 +3772,14 @@ impl AppStore {
                 let q = self.queue.get_untracked();
                 let idx = self.current_index.get_untracked().unwrap_or(0);
                 if !q.is_empty() {
-                    self.play_list(q, idx);
+                    let engine_has_queue = self
+                        .audio
+                        .with(|a| !a.snapshot().queue.is_empty() && idx < a.snapshot().queue.len());
+                    if engine_has_queue {
+                        self.play_from_queue(idx);
+                    } else {
+                        self.play_list(q, idx);
+                    }
                     return;
                 }
             }
@@ -3804,18 +3833,48 @@ impl AppStore {
             return;
         }
         let cur = self.current_index.get_untracked().unwrap_or(0);
-        let next_idx = if cur + 1 < q.len() { cur + 1 } else { 0 };
-        let next_track = q[next_idx].clone();
-        batch(|| {
-            self.current_index.set(Some(next_idx));
-            self.current_track.set(Some(next_track.clone()));
+        if self.shuffle.get_untracked() {
             self.scrubber_preview_ms.set(None);
-            self.position_ms.set(0);
-            self.duration_ms.set(next_track.duration.max(0) as u64);
-            self.is_playing.set(true);
-            self.playback_status.set(PlaybackStatus::Playing);
-        });
-        self.on_track_changed(&next_track);
+            return;
+        }
+        if cur + 1 < q.len() {
+            let next_idx = cur + 1;
+            let next_track = q[next_idx].clone();
+            batch(|| {
+                self.current_index.set(Some(next_idx));
+                self.current_track.set(Some(next_track.clone()));
+                self.scrubber_preview_ms.set(None);
+                self.position_ms.set(0);
+                self.duration_ms.set(next_track.duration.max(0) as u64);
+                self.is_playing.set(true);
+                self.playback_status.set(PlaybackStatus::Playing);
+            });
+            self.on_track_changed(&next_track);
+        } else if self.has_active_queue_continuation() {
+            // AudioEngine is awaiting the next paginated/radio batch; show loading
+            // instead of optimistically wrapping back to index 0.
+            batch(|| {
+                self.scrubber_preview_ms.set(None);
+                self.playback_status.set(PlaybackStatus::Loading);
+            });
+        } else if matches!(
+            self.repeat.get_untracked(),
+            RepeatMode::All | RepeatMode::One
+        ) {
+            let next_track = q[0].clone();
+            batch(|| {
+                self.current_index.set(Some(0));
+                self.current_track.set(Some(next_track.clone()));
+                self.scrubber_preview_ms.set(None);
+                self.position_ms.set(0);
+                self.duration_ms.set(next_track.duration.max(0) as u64);
+                self.is_playing.set(true);
+                self.playback_status.set(PlaybackStatus::Playing);
+            });
+            self.on_track_changed(&next_track);
+        } else {
+            self.scrubber_preview_ms.set(None);
+        }
     }
 
     pub fn prev_track(&self) {
@@ -4814,18 +4873,44 @@ impl AppStore {
             {
                 store.refresh_plugin_summaries();
             }
+            let mut sync_search_tracks: Option<(Vec<Track>, usize, bool)> = None;
             batch(|| {
                 match result {
                     Ok(page) => {
-                        store
-                            .search_results
-                            .update(|cur| append_search_page(kind, cur, page));
+                        let req_query = key.0.clone();
+                        store.search_results.update(|cur| {
+                            let before_len = cur.len();
+                            let before_tracks = cur.tracks.len();
+                            let was_more = cur.more;
+                            append_search_page(kind, cur, page);
+                            // If a concurrent playback refill already advanced past `offset`,
+                            // preserve `more` instead of falsely exhausting pagination.
+                            if offset > 0 && before_len > offset && cur.len() == before_len {
+                                cur.more = was_more;
+                            }
+                            if kind == SearchKind::Tracks && offset > 0 {
+                                let newly_added = cur.tracks[before_tracks..].to_vec();
+                                sync_search_tracks =
+                                    Some((newly_added, cur.tracks.len(), cur.more));
+                            }
+                        });
                         // An empty reply can be transient. Only restore pages
                         // that actually supplied items for this category.
                         if !store.search_results.with_untracked(SearchResult::is_empty) {
                             store.search_pages.with(|cache| {
                                 cache.insert(key, store.search_results.get_untracked())
                             });
+                        }
+                        if let Some((added, new_offset, has_more)) = sync_search_tracks.take() {
+                            store.sync_loaded_page_to_active_queue(
+                                &QueueOrigin::SearchTracks {
+                                    source_id: source_id.clone(),
+                                    query: req_query,
+                                },
+                                &added,
+                                new_offset,
+                                has_more,
+                            );
                         }
                     }
                     Err(message) => store.search_error.set(Some(message)),
@@ -4857,6 +4942,14 @@ impl AppStore {
     // Pagination (`load_more_*`)
     // -------------------------------------------------------------------------
 
+    /// Auto-loads the next search page on scroll (skips while an error awaits manual retry).
+    pub fn load_more_search_auto(&self) {
+        if self.search_error.with_untracked(Option::is_some) {
+            return;
+        }
+        self.load_more_search();
+    }
+
     /// Loads the next page of search results for the active query & tab, deduplicating by ID.
     pub fn load_more_search(&self) {
         if self.search_loading.get_untracked() || self.search_loading_more.get_untracked() {
@@ -4873,6 +4966,14 @@ impl AppStore {
         }
     }
 
+    /// Auto-loads the next page of liked tracks on scroll (skips while an error awaits retry).
+    pub fn load_more_liked_auto(&self) {
+        if self.liked_error.with_untracked(Option::is_some) {
+            return;
+        }
+        self.load_more_liked();
+    }
+
     /// Loads the next page of liked tracks for the active source, deduplicating by ID.
     pub fn load_more_liked(&self) {
         if !self.liked_more.get_untracked() || self.liked_loading_more.get_untracked() {
@@ -4882,7 +4983,10 @@ impl AppStore {
         let src_gen = self.source_gen.get_untracked();
         let offset = self.liked_tracks.with_untracked(Vec::len);
         let src = self.active_source();
-        self.liked_loading_more.set(true);
+        batch(|| {
+            self.liked_error.set(None);
+            self.liked_loading_more.set(true);
+        });
         let store = *self;
         self.spawn_app(async move {
             let res = blocking(move || src.liked(offset)).await;
@@ -4895,19 +4999,29 @@ impl AppStore {
             match res {
                 Ok(Ok(page)) => {
                     let mut added_ids = Vec::new();
-                    let mut added = 0usize;
+                    let mut added_tracks = Vec::new();
+                    let mut before_len = 0usize;
+                    let mut after_len = 0usize;
                     store.liked_tracks.update(|list| {
+                        before_len = list.len();
                         let mut seen: HashSet<String> = list.iter().map(|t| t.id.clone()).collect();
                         for track in page.tracks {
                             if track.id.is_empty() || seen.insert(track.id.clone()) {
                                 if !track.id.is_empty() {
                                     added_ids.push(track.id.clone());
                                 }
+                                added_tracks.push(track.clone());
                                 list.push(track);
-                                added += 1;
                             }
                         }
+                        after_len = list.len();
                     });
+                    let next_more = if before_len > offset && added_tracks.is_empty() {
+                        // A concurrent playback refill already advanced past `offset`.
+                        store.liked_more.get_untracked()
+                    } else {
+                        page.more && !added_tracks.is_empty()
+                    };
                     batch(|| {
                         if !added_ids.is_empty() {
                             store.liked_ids.update(|ids| {
@@ -4916,18 +5030,39 @@ impl AppStore {
                                 }
                             });
                         }
-                        store.liked_more.set(page.more && added > 0);
+                        store.liked_more.set(next_more);
+                        store.liked_error.set(None);
                     });
+                    store.sync_loaded_page_to_active_queue(
+                        &QueueOrigin::Liked {
+                            source_id: source_id.clone(),
+                        },
+                        &added_tracks,
+                        after_len,
+                        next_more,
+                    );
                     store.sync_current_favorite();
                 }
                 Ok(Err(err)) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.liked_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
                 Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.liked_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
             }
         });
+    }
+
+    /// Auto-loads the next page of saved albums on scroll (skips while an error awaits retry).
+    pub fn load_more_saved_albums_auto(&self) {
+        if self.saved_albums_error.with_untracked(Option::is_some) {
+            return;
+        }
+        self.load_more_saved_albums();
     }
 
     /// Loads the next page of saved albums for the active source, deduplicating by ID.
@@ -4940,7 +5075,10 @@ impl AppStore {
         let src_gen = self.source_gen.get_untracked();
         let offset = self.saved_albums.with_untracked(Vec::len);
         let src = self.active_source();
-        self.saved_albums_loading_more.set(true);
+        batch(|| {
+            self.saved_albums_error.set(None);
+            self.saved_albums_loading_more.set(true);
+        });
         let store = *self;
         self.spawn_app(async move {
             let res = blocking(move || src.saved_albums(offset)).await;
@@ -4962,16 +5100,31 @@ impl AppStore {
                             }
                         }
                     });
-                    store.saved_albums_more.set(page.more && added > 0);
+                    batch(|| {
+                        store.saved_albums_more.set(page.more && added > 0);
+                        store.saved_albums_error.set(None);
+                    });
                 }
                 Ok(Err(err)) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.saved_albums_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
                 Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.saved_albums_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
             }
         });
+    }
+
+    /// Auto-loads the next page of podcast episodes on scroll (skips while an error awaits retry).
+    pub fn load_more_show_episodes_auto(&self) {
+        if self.show_episodes_error.with_untracked(Option::is_some) {
+            return;
+        }
+        self.load_more_show_episodes();
     }
 
     /// Loads the next page of episodes for the currently open podcast show, deduplicating by ID.
@@ -4990,7 +5143,10 @@ impl AppStore {
         let source_id = self.active_source_id.get_untracked();
         let src_gen = self.source_gen.get_untracked();
         let src = self.active_source();
-        self.show_episodes_loading_more.set(true);
+        batch(|| {
+            self.show_episodes_error.set(None);
+            self.show_episodes_loading_more.set(true);
+        });
         let store = *self;
         self.spawn_app(async move {
             let sid_bg = show_id.clone();
@@ -5006,31 +5162,70 @@ impl AppStore {
             store.show_episodes_loading_more.set(false);
             match res {
                 Ok(Ok(page)) => {
+                    let mut added_eps = Vec::new();
+                    let mut after_len = 0usize;
+                    let mut next_more = false;
+                    let mut updated_cache: Option<ShowPage> = None;
                     store.active_show.update(|opt| {
                         if let Some(cur) = opt
                             && cur.show.id == show_id
                         {
+                            let before_len = cur.episodes.len();
+                            let was_more = cur.more;
                             let mut seen: HashSet<String> =
                                 cur.episodes.iter().map(|e| e.id.clone()).collect();
-                            let mut added = 0usize;
                             for ep in page.episodes {
                                 if ep.id.is_empty() || seen.insert(ep.id.clone()) {
+                                    added_eps.push(ep.clone());
                                     cur.episodes.push(ep);
-                                    added += 1;
                                 }
                             }
-                            cur.more = page.more && added > 0;
+                            after_len = cur.episodes.len();
+                            cur.more = if before_len > offset && added_eps.is_empty() {
+                                was_more
+                            } else {
+                                page.more && !added_eps.is_empty()
+                            };
+                            next_more = cur.more;
+                            updated_cache = Some(cur.clone());
                         }
                     });
+                    store.show_episodes_error.set(None);
+                    if let Some(updated) = updated_cache {
+                        store
+                            .show_detail_cache
+                            .with(|c| c.insert((source_id.clone(), show_id.clone()), updated));
+                    }
+                    store.sync_loaded_page_to_active_queue(
+                        &QueueOrigin::Show {
+                            source_id: source_id.clone(),
+                            show_id: show_id.clone(),
+                        },
+                        &added_eps,
+                        after_len,
+                        next_more,
+                    );
                 }
                 Ok(Err(err)) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.show_episodes_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
                 Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.show_episodes_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
             }
         });
+    }
+
+    /// Auto-loads the next page of comments on scroll (skips while an error awaits retry).
+    pub fn load_more_comments_auto(&self) {
+        if self.comments_error.with_untracked(Option::is_some) {
+            return;
+        }
+        self.load_more_comments();
     }
 
     /// Loads the next page of listener comments for the currently playing track, deduplicating by ID.
@@ -5053,7 +5248,10 @@ impl AppStore {
         };
         let src = self.source_by_id(&source_id);
         let offset = self.comments.with_untracked(Vec::len);
-        self.comments_loading_more.set(true);
+        batch(|| {
+            self.comments_error.set(None);
+            self.comments_loading_more.set(true);
+        });
         let store = *self;
         self.spawn_app(async move {
             let tid_bg = track_id.clone();
@@ -5083,13 +5281,18 @@ impl AppStore {
                             store.comments_total.set(page.total);
                         }
                         store.comments_more.set(page.more && added > 0);
+                        store.comments_error.set(None);
                     });
                 }
                 Ok(Err(err)) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.comments_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
                 Err(err) => {
-                    store.toasts.error(format!("{source_id}: {err}"));
+                    let msg = format!("{source_id}: {err}");
+                    store.comments_error.set(Some(msg.clone()));
+                    store.toasts.error(msg);
                 }
             }
         });
@@ -5948,10 +6151,12 @@ impl AppStore {
             self.liked_ids.set(liked_set);
             self.liked_more.set(liked_more);
             self.liked_loading_more.set(false);
+            self.liked_error.set(None);
             self.recent_tracks.set(recent);
             self.saved_albums.set(albums);
             self.saved_albums_more.set(albums_more);
             self.saved_albums_loading_more.set(false);
+            self.saved_albums_error.set(None);
             self.stations.set(stations);
             self.podcasts.set(shows);
         });
@@ -6042,10 +6247,12 @@ impl AppStore {
             self.liked_ids.set(liked_set);
             self.liked_more.set(snap.liked_more);
             self.liked_loading_more.set(false);
+            self.liked_error.set(None);
             self.recent_tracks.set(snap.recent_tracks.clone());
             self.saved_albums.set(snap.saved_albums.clone());
             self.saved_albums_more.set(snap.saved_albums_more);
             self.saved_albums_loading_more.set(false);
+            self.saved_albums_error.set(None);
             self.stations.set(snap.stations.clone());
             self.podcasts.set(snap.podcasts.clone());
         });
@@ -6204,6 +6411,7 @@ impl AppStore {
                         store.liked_ids.set(liked_set);
                         store.liked_more.set(liked_more);
                         store.liked_loading_more.set(false);
+                        store.liked_error.set(None);
                     });
                     store.sync_current_favorite();
                     any_lib_updated = true;
@@ -6237,6 +6445,7 @@ impl AppStore {
                         store.saved_albums.set(albums_page.albums);
                         store.saved_albums_more.set(albums_page.more);
                         store.saved_albums_loading_more.set(false);
+                        store.saved_albums_error.set(None);
                     });
                     any_lib_updated = true;
                 }
@@ -6481,6 +6690,7 @@ impl AppStore {
                 let cached = self.show_detail_cache.with(|c| c.get(&key));
                 let had_cached = cached.is_some();
                 self.show_episodes_loading_more.set(false);
+                self.show_episodes_error.set(None);
                 if let Some(show_page) = cached {
                     self.active_show.set(Some(show_page));
                 } else {
@@ -6649,7 +6859,10 @@ impl AppStore {
             }
         });
         if track.is_episode() {
-            if self.now_playing_panel.get_untracked() != NowPlayingPanel::Podcast {
+            if matches!(
+                self.now_playing_panel.get_untracked(),
+                NowPlayingPanel::Lyrics | NowPlayingPanel::Stage | NowPlayingPanel::Wall
+            ) {
                 self.now_playing_panel.set(NowPlayingPanel::Podcast);
             }
         } else if self.now_playing_panel.get_untracked() == NowPlayingPanel::Podcast {
@@ -6711,12 +6924,14 @@ impl AppStore {
                 self.comments_more.set(comment_page.more);
                 self.comments_loading_more.set(false);
                 self.comments_loading.set(false);
+                self.comments_error.set(None);
             } else {
                 self.comments.set(Vec::new());
                 self.comments_total.set(0);
                 self.comments_more.set(false);
                 self.comments_loading_more.set(false);
                 self.comments_loading.set(can_comments);
+                self.comments_error.set(None);
                 if !can_comments
                     && self.now_playing_panel.get_untracked() == NowPlayingPanel::Comments
                 {
@@ -6997,6 +7212,8 @@ impl AppStore {
     }
 
     fn sync_from_audio_engine(&self) {
+        self.sync_queue_continuation_to_ui();
+
         if self
             .has_sign_in_prompt
             .with(|flag| flag.swap(false, Ordering::AcqRel))
@@ -8047,6 +8264,7 @@ impl AppStore {
             comments_loading: signal(false),
             comments_more: signal(false),
             comments_loading_more: signal(false),
+            comments_error: signal(None),
 
             now_playing_open: signal(false),
             now_playing_mode: signal(NowPlayingMode::Cover),
@@ -8078,14 +8296,17 @@ impl AppStore {
             like_revision: signal(0),
             liked_more: signal(false),
             liked_loading_more: signal(false),
+            liked_error: signal(None),
             recent_tracks: signal(Vec::new()),
             saved_albums: signal(Vec::new()),
             saved_albums_more: signal(false),
             saved_albums_loading_more: signal(false),
+            saved_albums_error: signal(None),
             stations: signal(Vec::new()),
             podcasts: signal(Vec::new()),
             active_show: signal(None),
             show_episodes_loading_more: signal(false),
+            show_episodes_error: signal(None),
 
             settings: signal(settings),
             main_window_open: signal(true),
@@ -8119,6 +8340,7 @@ impl AppStore {
             pending_seek: stored(None),
             pending_play_intent: stored(None),
             active_station_id: stored(None),
+            queue_continuation: stored(None),
             pending_sign_in_prompt: stored(Arc::new(Mutex::new(None))),
             has_sign_in_prompt: stored(Arc::new(AtomicBool::new(false))),
             pending_web_sign_in: stored(Arc::new(Mutex::new(None))),

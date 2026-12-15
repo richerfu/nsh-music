@@ -141,6 +141,18 @@ impl Default for AudioEngineConfig {
 pub type StreamResolver =
     Arc<dyn Fn(&Track, Quality) -> Result<StreamInfo, SourceError> + Send + Sync>;
 
+/// Result returned by a queue auto-refill callback (radio station or paginated list).
+#[derive(Debug, Clone, Default)]
+pub struct QueueRefillBatch {
+    pub tracks: Vec<Track>,
+    /// Whether additional pages/batches may exist after this one.
+    /// When `false`, the engine automatically disarms the refill callback once applied.
+    pub has_more: bool,
+}
+
+/// Callback supplying fresh tracks when playback approaches or reaches the end of the queue.
+pub type QueueRefillCallback = Arc<dyn Fn(Option<&Track>) -> QueueRefillBatch + Send + Sync>;
+
 /// Callback supplying fresh tracks for endless radio mode when the queue runs low.
 pub type RadioRefillCallback = Arc<dyn Fn(Option<&Track>) -> Vec<Track> + Send + Sync>;
 
@@ -156,6 +168,10 @@ enum EngineCommand {
     PlayQueue {
         tracks: Vec<Track>,
         start_index: usize,
+        epoch: u64,
+    },
+    JumpToIndex {
+        index: usize,
         epoch: u64,
     },
     Play,
@@ -184,6 +200,7 @@ enum EngineCommand {
     SetPrefetchCount(usize),
     Enqueue(Track),
     EnqueueNext(Track),
+    AppendQueue(Vec<Track>),
     RemoveFromQueue(usize),
     MoveQueueItem {
         from: usize,
@@ -195,7 +212,14 @@ enum EngineCommand {
     SetExternalResolver(SourceResolver, Sender<EngineCommand>),
     ExternalReply(external::Reply),
     SetStreamResolver(Option<StreamResolver>),
-    SetRadioRefill(Option<RadioRefillCallback>),
+    SetQueueRefill {
+        callback: Option<QueueRefillCallback>,
+        refill_gen: u64,
+    },
+    RefillResult {
+        seq: u64,
+        batch: QueueRefillBatch,
+    },
     AbortPrefetch,
     OutputEvent(AudioOutputEvent),
     Shutdown,
@@ -415,6 +439,7 @@ struct EngineSignals {
     state_callbacks: Mutex<Vec<StateChangeCallback>>,
     atomics: Arc<AudioAtomics>,
     playback_epoch: Arc<AtomicU64>,
+    refill_gen: Arc<AtomicU64>,
     #[cfg(test)]
     prefetched_targets: Arc<Mutex<Vec<PrefetchTarget>>>,
 }
@@ -499,17 +524,20 @@ impl AudioEngine {
         let (spectrum_tx, _) = watch::channel([0.0f32; SPECTRUM_BANDS]);
         let atomics = Arc::new(AudioAtomics::new(&config));
         let playback_epoch = Arc::new(AtomicU64::new(0));
+        let refill_gen = Arc::new(AtomicU64::new(0));
         let signals = Arc::new(EngineSignals {
             state_tx,
             spectrum_tx,
             state_callbacks: Mutex::new(Vec::new()),
             atomics: Arc::clone(&atomics),
             playback_epoch: Arc::clone(&playback_epoch),
+            refill_gen: Arc::clone(&refill_gen),
             #[cfg(test)]
             prefetched_targets: Arc::new(Mutex::new(Vec::new())),
         });
 
         let resolved_stream_cache: ResolvedStreamCache = Arc::new(Mutex::new(HashMap::new()));
+        let actor_cmd_tx = cmd_tx.clone();
         let inner = Arc::new(AudioEngineInner {
             cmd_tx,
             signals: Arc::clone(&signals),
@@ -535,6 +563,7 @@ impl AudioEngine {
                     remote,
                     initial_snapshot,
                     worker_signals,
+                    actor_cmd_tx,
                 );
                 actor.run(cmd_rx);
             })
@@ -648,6 +677,14 @@ impl AudioEngine {
             .wrapping_add(1)
     }
 
+    fn bump_refill_gen(&self) -> u64 {
+        self.inner
+            .signals
+            .refill_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
     /// Lock-free monotonic counter incremented whenever [`snapshot`](Self::snapshot) changes.
     /// UI pollers can compare this before cloning `PlaybackSnapshot`.
     pub fn snapshot_version(&self) -> u64 {
@@ -694,12 +731,25 @@ impl AudioEngine {
             .send(EngineCommand::SetStreamResolver(resolver));
     }
 
+    /// Registers a queue auto-refill callback (radio station or paginated list)
+    /// invoked asynchronously when playback approaches or reaches the end of the queue.
+    pub fn set_queue_refill(&self, callback: Option<QueueRefillCallback>) {
+        let refill_gen = self.bump_refill_gen();
+        let _ = self.inner.cmd_tx.send(EngineCommand::SetQueueRefill {
+            callback,
+            refill_gen,
+        });
+    }
+
     /// Registers a radio auto-refill callback invoked when playback approaches the end of the queue.
     pub fn set_radio_refill(&self, callback: Option<RadioRefillCallback>) {
-        let _ = self
-            .inner
-            .cmd_tx
-            .send(EngineCommand::SetRadioRefill(callback));
+        let wrapped = callback.map(|cb| -> QueueRefillCallback {
+            Arc::new(move |cur| QueueRefillBatch {
+                tracks: cb(cur),
+                has_more: true,
+            })
+        });
+        self.set_queue_refill(wrapped);
     }
 
     /// Look up a source only if its manifest declares remote playback.
@@ -736,6 +786,16 @@ impl AudioEngine {
             start_index,
             epoch,
         });
+    }
+
+    /// Jumps playback to an existing track in the queue without replacing the queue
+    /// or disarming an active queue auto-refill callback.
+    pub fn jump_to_index(&self, index: usize) {
+        let epoch = self.bump_epoch();
+        let _ = self
+            .inner
+            .cmd_tx
+            .send(EngineCommand::JumpToIndex { index, epoch });
     }
 
     pub fn play(&self) {
@@ -835,6 +895,14 @@ impl AudioEngine {
         let _ = self.inner.cmd_tx.send(EngineCommand::EnqueueNext(track));
     }
 
+    /// Appends a batch of tracks (deduplicated by `(source, id)`) to the tail of the
+    /// active queue without interrupting playback or reshuffling already-played tracks.
+    pub fn append_queue(&self, tracks: Vec<Track>) {
+        if !tracks.is_empty() {
+            let _ = self.inner.cmd_tx.send(EngineCommand::AppendQueue(tracks));
+        }
+    }
+
     pub fn remove_from_queue(&self, index: usize) {
         let _ = self
             .inner
@@ -851,6 +919,7 @@ impl AudioEngine {
 
     pub fn clear_queue(&self) {
         let epoch = self.bump_epoch();
+        let _ = self.bump_refill_gen();
         let _ = self.inner.cmd_tx.send(EngineCommand::ClearQueue { epoch });
     }
 
@@ -913,12 +982,17 @@ struct EngineActor {
     remote: RemoteController,
     snapshot: PlaybackSnapshot,
     signals: Arc<EngineSignals>,
+    cmd_tx: Sender<EngineCommand>,
     ring: Arc<Mutex<FixedPcmRing>>,
     atomics: Arc<AudioAtomics>,
     decoder: Option<Box<dyn AudioDecoder>>,
     external: external::External,
     stream_resolver: Option<StreamResolver>,
-    radio_refill: Option<RadioRefillCallback>,
+    queue_refill: Option<QueueRefillCallback>,
+    refill_seq: u64,
+    refill_in_flight: bool,
+    awaiting_refill: bool,
+    awaiting_manual_skip: bool,
     shuffle_order: Vec<usize>,
     shuffle_cursor: usize,
     shuffle_seed: u64,
@@ -941,6 +1015,7 @@ struct EngineActor {
 }
 
 impl EngineActor {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: AudioEngineConfig,
         output: Box<dyn AudioOutput>,
@@ -949,6 +1024,7 @@ impl EngineActor {
         remote: RemoteController,
         snapshot: PlaybackSnapshot,
         signals: Arc<EngineSignals>,
+        cmd_tx: Sender<EngineCommand>,
     ) -> Self {
         let atomics = Arc::clone(&signals.atomics);
         let ring = Arc::new(Mutex::new(FixedPcmRing::new(PCM_RING_CAPACITY)));
@@ -962,12 +1038,17 @@ impl EngineActor {
             remote,
             snapshot,
             signals,
+            cmd_tx,
             ring,
             atomics,
             decoder: None,
             external: external::External::default(),
             stream_resolver: None,
-            radio_refill: None,
+            queue_refill: None,
+            refill_seq: 0,
+            refill_in_flight: false,
+            awaiting_refill: false,
+            awaiting_manual_skip: false,
             shuffle_order: Vec::new(),
             shuffle_cursor: 0,
             shuffle_seed: 0x9e37_79b9_7f4a_7c15,
@@ -1085,6 +1166,9 @@ impl EngineActor {
             } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.awaiting_refill = false;
+                self.refill_in_flight = false;
+                self.refill_seq = self.refill_seq.wrapping_add(1);
                 self.snapshot.epoch = epoch;
                 if self.is_epoch_stale(epoch) {
                     return false;
@@ -1101,6 +1185,9 @@ impl EngineActor {
             } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.awaiting_refill = false;
+                self.refill_in_flight = false;
+                self.refill_seq = self.refill_seq.wrapping_add(1);
                 self.snapshot.epoch = epoch;
                 if self.is_epoch_stale(epoch) {
                     return false;
@@ -1123,6 +1210,24 @@ impl EngineActor {
                     self.load_current_track(None);
                 }
             }
+            EngineCommand::JumpToIndex { index, epoch } => {
+                self.paused_by_interrupt = false;
+                self.pending_pause_after_load = false;
+                self.awaiting_refill = false;
+                self.snapshot.epoch = epoch;
+                if self.is_epoch_stale(epoch) {
+                    return false;
+                }
+                if index < self.snapshot.queue.len() {
+                    self.snapshot.current_index = Some(index);
+                    if self.snapshot.shuffle
+                        && let Some(pos) = self.shuffle_order.iter().position(|&i| i == index)
+                    {
+                        self.shuffle_cursor = pos;
+                    }
+                    self.load_current_track(None);
+                }
+            }
             EngineCommand::Play if self.external.active() => self.external_pause(false),
             EngineCommand::Pause if self.external.active() => self.external_pause(true),
             EngineCommand::TogglePlay if self.external.active() => self.external_pause(
@@ -1132,6 +1237,9 @@ impl EngineActor {
             EngineCommand::Play => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                if self.awaiting_refill {
+                    return false;
+                }
                 if self.snapshot.status.is_paused() && self.decoder.is_some() {
                     self.resume_internal();
                 } else if self.decoder.is_none() {
@@ -1147,14 +1255,24 @@ impl EngineActor {
             EngineCommand::Pause => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
-                if self.snapshot.status.is_playing() {
+                if self.awaiting_refill {
+                    self.awaiting_refill = false;
+                    self.snapshot.status = PlaybackStatus::Paused;
+                    self.publish_snapshot();
+                    self.sync_remote_metadata();
+                } else if self.snapshot.status.is_playing() {
                     self.pause_internal();
                 }
             }
             EngineCommand::TogglePlay => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
-                if self.snapshot.status.is_playing() {
+                if self.awaiting_refill {
+                    self.awaiting_refill = false;
+                    self.snapshot.status = PlaybackStatus::Paused;
+                    self.publish_snapshot();
+                    self.sync_remote_metadata();
+                } else if self.snapshot.status.is_playing() {
                     self.pause_internal();
                 } else if self.snapshot.status.is_paused() && self.decoder.is_some() {
                     self.resume_internal();
@@ -1169,6 +1287,9 @@ impl EngineActor {
             EngineCommand::Stop { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.awaiting_refill = false;
+                self.refill_in_flight = false;
+                self.refill_seq = self.refill_seq.wrapping_add(1);
                 self.snapshot.epoch = epoch;
                 self.stop_internal();
                 self.publish_snapshot();
@@ -1185,6 +1306,7 @@ impl EngineActor {
             EngineCommand::Prev { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
+                self.awaiting_refill = false;
                 self.snapshot.epoch = epoch;
                 self.advance_prev();
             }
@@ -1240,6 +1362,7 @@ impl EngineActor {
                         self.snapshot.shuffle,
                     ));
                 self.refresh_prefetch_if_active();
+                self.maybe_refill_queue();
             }
             EngineCommand::CycleRepeat => {
                 self.snapshot.repeat = match self.snapshot.repeat {
@@ -1254,6 +1377,7 @@ impl EngineActor {
                         self.snapshot.shuffle,
                     ));
                 self.refresh_prefetch_if_active();
+                self.maybe_refill_queue();
             }
             EngineCommand::SetQuality(quality) => {
                 if self.snapshot.quality != quality {
@@ -1308,6 +1432,23 @@ impl EngineActor {
                 }
                 self.refresh_prefetch_if_active();
             }
+            EngineCommand::AppendQueue(tracks) => {
+                let added = self.append_queue_tracks(tracks);
+                if added > 0 {
+                    self.publish_snapshot();
+                    if self.snapshot.current_track.is_some() {
+                        self.sync_remote_metadata();
+                    }
+                    self.refresh_prefetch_if_active();
+                    if self.awaiting_refill
+                        && let Some(next_idx) = self.next_linear_queue_index()
+                    {
+                        self.awaiting_refill = false;
+                        self.select_queue_index(next_idx);
+                        self.load_current_track(None);
+                    }
+                }
+            }
             EngineCommand::RemoveFromQueue(index) => {
                 if index < self.snapshot.queue.len() {
                     self.snapshot.queue.remove(index);
@@ -1336,6 +1477,7 @@ impl EngineActor {
                         self.sync_remote_metadata();
                     }
                     self.refresh_prefetch_if_active();
+                    self.maybe_refill_queue();
                 }
             }
             EngineCommand::MoveQueueItem { from, to } => {
@@ -1362,7 +1504,10 @@ impl EngineActor {
             EngineCommand::ClearQueue { epoch } => {
                 self.paused_by_interrupt = false;
                 self.pending_pause_after_load = false;
-                self.radio_refill = None;
+                self.queue_refill = None;
+                self.refill_in_flight = false;
+                self.awaiting_refill = false;
+                self.refill_seq = self.refill_seq.wrapping_add(1);
                 self.snapshot.epoch = epoch;
                 self.stop_internal();
                 self.clear_attempted_prefetch_keys();
@@ -1383,8 +1528,32 @@ impl EngineActor {
             EngineCommand::SetStreamResolver(resolver) => {
                 self.stream_resolver = resolver;
             }
-            EngineCommand::SetRadioRefill(cb) => {
-                self.radio_refill = cb;
+            EngineCommand::SetQueueRefill {
+                callback,
+                refill_gen,
+            } => {
+                if self.signals.refill_gen.load(Ordering::Acquire) != refill_gen {
+                    return false;
+                }
+                self.refill_seq = self.refill_seq.wrapping_add(1);
+                self.refill_in_flight = false;
+                self.queue_refill = callback;
+                if self.queue_refill.is_none() {
+                    if self.awaiting_refill {
+                        self.awaiting_refill = false;
+                        self.finish_after_refill_exhausted(self.awaiting_manual_skip);
+                    } else if self.snapshot.current_track.is_some() {
+                        self.sync_remote_metadata();
+                    }
+                } else {
+                    if self.snapshot.current_track.is_some() {
+                        self.sync_remote_metadata();
+                    }
+                    self.maybe_refill_queue();
+                }
+            }
+            EngineCommand::RefillResult { seq, batch } => {
+                self.handle_refill_result(seq, batch);
             }
             EngineCommand::AbortPrefetch => {
                 self.abort_active_prefetch();
@@ -1933,7 +2102,7 @@ impl EngineActor {
             self.sync_remote_metadata();
             self.publish_snapshot();
             self.maybe_prefetch_next();
-            self.maybe_refill_radio();
+            self.maybe_refill_queue();
             return;
         }
 
@@ -1954,7 +2123,7 @@ impl EngineActor {
         self.sync_remote_metadata();
         self.publish_snapshot();
         self.maybe_prefetch_next();
-        self.maybe_refill_radio();
+        self.maybe_refill_queue();
     }
 
     fn resolve_track_stream(&self, track: &Track) -> Result<StreamInfo, SourceError> {
@@ -2264,7 +2433,7 @@ impl EngineActor {
         self.advance_next(false);
     }
 
-    fn next_queue_index(&self, manual_skip: bool) -> Option<usize> {
+    fn next_linear_queue_index(&self) -> Option<usize> {
         let len = self.snapshot.queue.len();
         if len == 0 {
             return None;
@@ -2273,53 +2442,68 @@ impl EngineActor {
             if self.shuffle_cursor + 1 < self.shuffle_order.len() {
                 return Some(self.shuffle_order[self.shuffle_cursor + 1]);
             }
-            if self.snapshot.repeat == RepeatMode::All
-                || (manual_skip && self.snapshot.repeat == RepeatMode::One)
-            {
-                return self.shuffle_order.first().copied();
-            }
             return None;
         }
-
         let cur = self.snapshot.current_index.unwrap_or(0);
-        if cur + 1 < len {
-            Some(cur + 1)
-        } else if self.snapshot.repeat == RepeatMode::All
-            || (manual_skip && self.snapshot.repeat == RepeatMode::One)
-        {
-            Some(0)
+        (cur + 1 < len).then_some(cur + 1)
+    }
+
+    fn wrapped_queue_index(&self, manual_skip: bool) -> Option<usize> {
+        let len = self.snapshot.queue.len();
+        if len == 0 {
+            return None;
+        }
+        let wrap_allowed = self.snapshot.repeat == RepeatMode::All
+            || (manual_skip && self.snapshot.repeat == RepeatMode::One);
+        if !wrap_allowed {
+            return None;
+        }
+        if self.snapshot.shuffle && !self.shuffle_order.is_empty() {
+            self.shuffle_order.first().copied()
         } else {
-            None
+            Some(0)
         }
     }
 
-    fn advance_next(&mut self, manual_skip: bool) {
-        if let Some(next_idx) = self.next_queue_index(manual_skip) {
-            if self.snapshot.shuffle
-                && !self.shuffle_order.is_empty()
-                && let Some(pos) = self.shuffle_order.iter().position(|&i| i == next_idx)
-            {
-                self.shuffle_cursor = pos;
-            }
-            self.snapshot.current_index = Some(next_idx);
-            self.load_current_track(None);
-            return;
-        }
+    fn next_queue_index(&self, manual_skip: bool) -> Option<usize> {
+        self.next_linear_queue_index()
+            .or_else(|| self.wrapped_queue_index(manual_skip))
+    }
 
-        // Attempt radio auto-refill before stopping!
-        if self.try_refill_radio_now()
-            && let Some(next_idx) = self.next_queue_index(manual_skip)
+    fn select_queue_index(&mut self, next_idx: usize) {
+        if self.snapshot.shuffle
+            && !self.shuffle_order.is_empty()
+            && let Some(pos) = self.shuffle_order.iter().position(|&i| i == next_idx)
         {
-            if self.snapshot.shuffle
-                && let Some(pos) = self.shuffle_order.iter().position(|&i| i == next_idx)
-            {
-                self.shuffle_cursor = pos;
-            }
-            self.snapshot.current_index = Some(next_idx);
+            self.shuffle_cursor = pos;
+        }
+        self.snapshot.current_index = Some(next_idx);
+    }
+
+    fn advance_next(&mut self, manual_skip: bool) {
+        if let Some(next_idx) = self.next_linear_queue_index() {
+            self.awaiting_refill = false;
+            self.select_queue_index(next_idx);
             self.load_current_track(None);
             return;
         }
 
+        // Attempt queue auto-refill (radio station or paginated list) before
+        // wrapping around or stopping, matching `mygo-music`'s `ended()`/`Next()`.
+        if self.queue_refill.is_some() {
+            self.await_refill(manual_skip);
+            return;
+        }
+
+        self.finish_after_refill_exhausted(manual_skip);
+    }
+
+    fn finish_after_refill_exhausted(&mut self, manual_skip: bool) {
+        if let Some(wrap_idx) = self.wrapped_queue_index(manual_skip) {
+            self.select_queue_index(wrap_idx);
+            self.load_current_track(None);
+            return;
+        }
         self.stop_internal();
         self.publish_snapshot();
     }
@@ -2672,38 +2856,155 @@ impl EngineActor {
         });
     }
 
-    fn maybe_refill_radio(&mut self) {
-        if self.radio_refill.is_none() || self.snapshot.repeat != RepeatMode::Off {
-            return;
+    fn remaining_upcoming(&self) -> usize {
+        let len = self.snapshot.queue.len();
+        if len == 0 {
+            return 0;
         }
-        let remaining = match self.snapshot.current_index {
-            Some(cur) => self.snapshot.queue.len().saturating_sub(cur + 1),
-            None => 0,
-        };
-        if remaining == 0 {
-            let _ = self.try_refill_radio_now();
+        if self.snapshot.shuffle && !self.shuffle_order.is_empty() {
+            self.shuffle_order
+                .len()
+                .saturating_sub(self.shuffle_cursor + 1)
+        } else {
+            match self.snapshot.current_index {
+                Some(cur) => len.saturating_sub(cur + 1),
+                None => 0,
+            }
         }
     }
 
-    fn try_refill_radio_now(&mut self) -> bool {
-        let epoch = self.snapshot.epoch;
-        if self.is_epoch_stale(epoch) {
-            return false;
+    fn append_queue_tracks(&mut self, tracks: Vec<Track>) -> usize {
+        if tracks.is_empty() {
+            return 0;
         }
-        let Some(ref refill) = self.radio_refill else {
-            return false;
-        };
-        let fresh = refill(self.snapshot.current_track.as_ref());
-        if self.is_epoch_stale(epoch) || fresh.is_empty() {
-            return false;
+        let mut seen: HashSet<(String, String)> = self
+            .snapshot
+            .queue
+            .iter()
+            .filter(|t| !t.id.is_empty())
+            .map(|t| (t.source.clone(), t.id.clone()))
+            .collect();
+        let old_len = self.snapshot.queue.len();
+        for track in tracks {
+            if track.id.is_empty() || seen.insert((track.source.clone(), track.id.clone())) {
+                self.snapshot.queue.push(track);
+            }
         }
-        self.snapshot.queue.extend(fresh);
-        self.rebuild_shuffle_order(self.snapshot.current_index);
+        let new_len = self.snapshot.queue.len();
+        let added = new_len.saturating_sub(old_len);
+        if added == 0 {
+            return 0;
+        }
+        if self.shuffle_order.len() == old_len {
+            let mut extra: Vec<usize> = (old_len..new_len).collect();
+            if self.snapshot.shuffle && extra.len() > 1 {
+                for i in (1..extra.len()).rev() {
+                    let j = self.next_rand() as usize % (i + 1);
+                    extra.swap(i, j);
+                }
+            }
+            self.shuffle_order.extend(extra);
+        } else {
+            self.rebuild_shuffle_order(self.snapshot.current_index);
+        }
+        added
+    }
+
+    pub(super) fn maybe_refill_queue(&mut self) {
+        if self.queue_refill.is_none()
+            || self.refill_in_flight
+            || self.snapshot.queue.is_empty()
+            || self.snapshot.repeat == RepeatMode::One
+        {
+            return;
+        }
+        if self.remaining_upcoming() <= 1 {
+            self.spawn_refill_async();
+        }
+    }
+
+    fn await_refill(&mut self, manual_skip: bool) {
+        self.external.detach(!self.snapshot.status.is_paused());
+        self.abort_active_prefetch();
+        self.decoder = None;
+        self.crossfade_tail.clear();
+        self.crossfade_pos = 0;
+        self.atomics.playing.store(false, Ordering::Release);
+        self.clear_ring_and_timeline(0);
+        self.atomics.clear_spectrum();
+        self.atomics.spectrum_dirty.store(false, Ordering::Relaxed);
+        if self.output_started {
+            let _ = self.output.pause();
+        }
+        self.awaiting_refill = true;
+        self.awaiting_manual_skip = manual_skip;
+        self.snapshot.status = PlaybackStatus::Loading;
+        self.snapshot.source_error = None;
+        self.sync_remote_metadata();
         self.publish_snapshot();
-        if self.snapshot.current_track.is_some() {
+        self.spawn_refill_async();
+    }
+
+    fn spawn_refill_async(&mut self) {
+        if self.refill_in_flight {
+            return;
+        }
+        let Some(refill) = self.queue_refill.clone() else {
+            return;
+        };
+        let expected_signal_gen = self.signals.refill_gen.load(Ordering::Acquire);
+        let signal_gen = Arc::clone(&self.signals.refill_gen);
+        let seq = self.refill_seq;
+        let current_track = self.snapshot.current_track.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.refill_in_flight = true;
+
+        crate::cache::io_runtime_handle().spawn_blocking(move || {
+            if signal_gen.load(Ordering::Acquire) != expected_signal_gen {
+                return;
+            }
+            let batch = refill(current_track.as_ref());
+            if signal_gen.load(Ordering::Acquire) != expected_signal_gen {
+                return;
+            }
+            let _ = cmd_tx.send(EngineCommand::RefillResult { seq, batch });
+        });
+    }
+
+    fn handle_refill_result(&mut self, seq: u64, batch: QueueRefillBatch) {
+        if seq != self.refill_seq {
+            return;
+        }
+        self.refill_in_flight = false;
+        let added = self.append_queue_tracks(batch.tracks);
+        if !batch.has_more {
+            self.queue_refill = None;
+        }
+        if added > 0 {
+            self.publish_snapshot();
+            if self.snapshot.current_track.is_some() {
+                self.sync_remote_metadata();
+            }
+            self.refresh_prefetch_if_active();
+        } else if !batch.has_more && self.snapshot.current_track.is_some() {
             self.sync_remote_metadata();
         }
-        true
+
+        if self.awaiting_refill {
+            self.awaiting_refill = false;
+            let manual = self.awaiting_manual_skip;
+            if let Some(next_idx) = self.next_linear_queue_index() {
+                self.select_queue_index(next_idx);
+                self.load_current_track(None);
+            } else if self.queue_refill.is_none() {
+                self.finish_after_refill_exhausted(manual);
+            } else {
+                // Radio or paginated source returned an empty batch (e.g. transient error)
+                // while still claiming more may exist: stop cleanly instead of spinning.
+                self.stop_internal();
+                self.publish_snapshot();
+            }
+        }
     }
 
     fn remote_playback_status(&self) -> RemotePlaybackStatus {
@@ -2723,7 +3024,7 @@ impl EngineActor {
             self.remote.clear();
             return;
         };
-        let can_next = self.next_queue_index(true).is_some() || self.radio_refill.is_some();
+        let can_next = self.next_queue_index(true).is_some() || self.queue_refill.is_some();
         let can_prev = !self.snapshot.queue.is_empty();
         let status = self.remote_playback_status();
         let loop_mode =
@@ -4760,6 +5061,297 @@ mod tests {
 
         engine.shutdown();
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paginated_queue_refill_continues_across_pages_and_exhausts_before_repeat_all_wrap() {
+        use super::*;
+        use crate::NullOutput;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-paginated-refill-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 4 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        let demo = |id: &str, dur_ms: i64| Track {
+            id: id.to_owned(),
+            source: "paged".to_owned(),
+            name: format!("Track {id}"),
+            duration: dur_ms,
+            url: format!("demo://{id}?duration={dur_ms}"),
+            ..Track::default()
+        };
+
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let page_calls_cb = Arc::clone(&page_calls);
+        engine.set_repeat(RepeatMode::All);
+        engine.play_queue(vec![demo("p1-1", 12_000), demo("p1-2", 12_000)], 0);
+        engine.set_queue_refill(Some(Arc::new(move |_| {
+            let n = page_calls_cb.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => QueueRefillBatch {
+                    // Overlap p1-2 to verify deduplication.
+                    tracks: vec![demo("p1-2", 12_000), demo("p2-1", 12_000)],
+                    has_more: true,
+                },
+                1 => QueueRefillBatch {
+                    tracks: vec![demo("p3-1", 12_000)],
+                    has_more: false,
+                },
+                _ => QueueRefillBatch::default(),
+            }
+        })));
+
+        // Proactive refill triggers while playing p1-1 (remaining == 1) and deduplicates p1-2.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if engine.snapshot().queue.len() >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ids: Vec<String> = engine
+            .snapshot()
+            .queue
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["p1-1", "p1-2", "p2-1"]);
+
+        // Jump to p2-1 must preserve the active refill and trigger page 3 (has_more=false).
+        engine.jump_to_index(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.current_track.as_ref().map(|t| t.id.as_str()) == Some("p2-1")
+                && snap.queue.len() == 4
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ids: Vec<String> = engine
+            .snapshot()
+            .queue
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["p1-1", "p1-2", "p2-1", "p3-1"]);
+        assert_eq!(page_calls.load(Ordering::SeqCst), 2);
+
+        // Next reaches p3-1 (not wrapped back to p1-1 prematurely).
+        engine.next_track();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if engine
+                .snapshot()
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str())
+                == Some("p3-1")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine
+                .snapshot()
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str()),
+            Some("p3-1")
+        );
+
+        // Now that has_more == false exhausted the refill, RepeatMode::All wraps to p1-1!
+        engine.next_track();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if engine
+                .snapshot()
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str())
+                == Some("p1-1")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine
+                .snapshot()
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str()),
+            Some("p1-1")
+        );
+        assert_eq!(
+            page_calls.load(Ordering::SeqCst),
+            2,
+            "exhausted refill must not be invoked again after has_more == false"
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn awaiting_slow_refill_resumes_on_arrival_and_append_preserves_shuffle_history() {
+        use super::*;
+        use crate::NullOutput;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-player-await-refill-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    max_bytes: 4 * 1024 * 1024,
+                    ..StreamCacheConfig::default()
+                },
+                prefetch_next: false,
+                ..AudioEngineConfig::default()
+            },
+            Box::new(NullOutput::with_tick_interval(Duration::from_millis(2))),
+        )
+        .expect("create engine");
+
+        let demo = |id: &str| Track {
+            id: id.to_owned(),
+            source: "slow".to_owned(),
+            name: format!("Track {id}"),
+            duration: 12_000,
+            url: format!("demo://{id}?duration=12000"),
+            ..Track::default()
+        };
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        engine.set_shuffle(true);
+        engine.play_queue(vec![demo("s1")], 0);
+        engine.set_queue_refill(Some(Arc::new(move |_| {
+            if let Ok(mut tx) = entered_tx.lock()
+                && let Some(tx) = tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if let Ok(rx) = release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            }
+            QueueRefillBatch {
+                tracks: vec![demo("s2"), demo("s3")],
+                has_more: false,
+            }
+        })));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("proactive refill started");
+
+        // Pressing next at the end while refill is still in flight enters Loading (awaiting)
+        // rather than stopping or wrapping back to s1.
+        engine.next_track();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if engine.snapshot().status == PlaybackStatus::Loading {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Loading);
+
+        // Release slow refill -> engine automatically transitions to one of the new tracks (s2/s3),
+        // never repeating already-played s1!
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.status == PlaybackStatus::Playing
+                && snap.current_track.as_ref().is_some_and(|t| t.id != "s1")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let first_new = engine
+            .snapshot()
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone())
+            .expect("current track");
+        assert!(
+            first_new == "s2" || first_new == "s3",
+            "expected newly refilled track s2 or s3, got {first_new}"
+        );
+
+        // External append_queue adds s4 without repeating s1 or first_new.
+        engine.append_queue(vec![demo("s2"), demo("s4")]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if engine.snapshot().queue.len() == 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().queue.len(), 4);
+
+        let mut visited = vec!["s1".to_owned(), first_new];
+        for _ in 0..2 {
+            let prev = visited.last().unwrap().clone();
+            engine.next_track();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let snap = engine.snapshot();
+                if snap.status == PlaybackStatus::Playing
+                    && snap.current_track.as_ref().is_some_and(|t| t.id != prev)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            visited.push(engine.snapshot().current_track.unwrap().id);
+        }
+        assert_eq!(visited.len(), 4);
+        assert!(visited.contains(&"s2".to_owned()));
+        assert!(visited.contains(&"s3".to_owned()));
+        assert!(visited.contains(&"s4".to_owned()));
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

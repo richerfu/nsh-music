@@ -543,10 +543,12 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                                 computed(move || at.index() >= store.comments.with(Vec::len));
                             view().w_full().child(
                                 when(is_footer, move || {
-                                    let show_load_more = computed(move || {
-                                        store.comments_more.get()
-                                            || store.comments_loading_more.get()
+                                    let loading_more =
+                                        computed(move || store.comments_loading_more.get());
+                                    let has_error = computed(move || {
+                                        store.comments_error.with(Option::is_some)
                                     });
+                                    let has_more = computed(move || store.comments_more.get());
                                     view()
                                         .w_full()
                                         .min_h(px(56.0))
@@ -554,61 +556,127 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                                         .items_center()
                                         .justify_center()
                                         .child(
-                                            when(show_load_more, move || {
-                                                button()
-                                                    .test_id("comments-load-more-btn")
-                                                    .disabled(move || {
-                                                        store.comments_loading_more.get()
-                                                    })
-                                                    .accessibility_label(move || {
-                                                        Some(if store.comments_loading_more.get() {
-                                                            store.t("common.loading_more")
-                                                        } else {
-                                                            store.t("common.load_more")
-                                                        })
-                                                    })
-                                                    .on_press(move || store.load_more_comments())
-                                                    .min_h(px(if touch { 44.0 } else { 32.0 }))
-                                                    .px_4()
+                                            when(loading_more, move || {
+                                                view()
+                                                    .flex_row()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_full()
-                                                    .bg(move || theme::np_fg().opacity(0.14))
-                                                    .border_1()
-                                                    .border_color(move || {
-                                                        theme::np_fg().opacity(0.14)
-                                                    })
-                                                    .transition_colors()
-                                                    .duration(move || motion::transition_ms(120.0))
-                                                    .hover(|s| {
-                                                        s.bg(move || theme::np_fg().opacity(0.22))
-                                                    })
-                                                    .active(|s| s.scale(motion::press_scale))
-                                                    .disabled_style(|s| s.opacity(0.45))
-                                                    .focus_visible(|s| {
-                                                        s.outline(px(2.0))
-                                                            .outline_color(theme::ring)
-                                                    })
+                                                    .gap_2()
+                                                    .child(crate::ui::loading_spinner(
+                                                        14.0,
+                                                        colors::NP_FG,
+                                                    ))
                                                     .child(
                                                         text(move || {
-                                                            if store.comments_loading_more.get() {
-                                                                store.t("common.loading_more")
-                                                            } else {
-                                                                store.t("common.load_more")
-                                                            }
+                                                            store.t("common.loading_more")
                                                         })
-                                                        .number_of_lines(1)
                                                         .text_size(px(12.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::np_fg),
+                                                        .text_color(move || {
+                                                            theme::np_fg().opacity(0.68)
+                                                        }),
                                                     )
                                             })
                                             .otherwise(move || {
-                                                text(move || {
-                                                    store.t("now_playing.comments.all_loaded")
+                                                when(has_error, move || {
+                                                    button()
+                                                        .accessibility_label(move || {
+                                                            Some(store.t("common.retry"))
+                                                        })
+                                                        .on_press(move || {
+                                                            store.load_more_comments();
+                                                        })
+                                                        .min_h(px(if touch { 44.0 } else { 32.0 }))
+                                                        .px_4()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded_full()
+                                                        .bg(move || theme::np_fg().opacity(0.14))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            theme::np_fg().opacity(0.14)
+                                                        })
+                                                        .hover(|s| {
+                                                            s.bg(move || {
+                                                                theme::np_fg().opacity(0.22)
+                                                            })
+                                                        })
+                                                        .active(|s| s.scale(motion::press_scale))
+                                                        .focus_visible(|s| {
+                                                            s.outline(px(2.0))
+                                                                .outline_color(theme::ring)
+                                                        })
+                                                        .child(
+                                                            text(move || store.t("common.retry"))
+                                                                .number_of_lines(1)
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::np_fg),
+                                                        )
                                                 })
-                                                .text_size(px(12.0))
-                                                .text_color(move || theme::np_fg().opacity(0.35))
+                                                .otherwise(move || {
+                                                    when(has_more, move || {
+                                                        button()
+                                                            .test_id("comments-load-more-btn")
+                                                            .accessibility_label(move || {
+                                                                Some(store.t("common.load_more"))
+                                                            })
+                                                            .on_press(move || {
+                                                                store.load_more_comments();
+                                                            })
+                                                            .min_h(px(if touch {
+                                                                44.0
+                                                            } else {
+                                                                32.0
+                                                            }))
+                                                            .px_4()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded_full()
+                                                            .bg(move || {
+                                                                theme::np_fg().opacity(0.14)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(move || {
+                                                                theme::np_fg().opacity(0.14)
+                                                            })
+                                                            .transition_colors()
+                                                            .duration(move || {
+                                                                motion::transition_ms(120.0)
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(move || {
+                                                                    theme::np_fg().opacity(0.22)
+                                                                })
+                                                            })
+                                                            .active(|s| {
+                                                                s.scale(motion::press_scale)
+                                                            })
+                                                            .focus_visible(|s| {
+                                                                s.outline(px(2.0))
+                                                                    .outline_color(theme::ring)
+                                                            })
+                                                            .child(
+                                                                text(move || {
+                                                                    store.t("common.load_more")
+                                                                })
+                                                                .number_of_lines(1)
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::np_fg),
+                                                            )
+                                                    })
+                                                    .otherwise(move || {
+                                                        text(move || {
+                                                            store.t(
+                                                                "now_playing.comments.all_loaded",
+                                                            )
+                                                        })
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || {
+                                                            theme::np_fg().opacity(0.35)
+                                                        })
+                                                    })
+                                                })
                                             }),
                                         )
                                 })
@@ -623,6 +691,8 @@ pub fn comments_panel(store: AppStore, form: DeviceForm) -> View {
                             keys
                         })
                     })
+                    .on_load_more(move || store.load_more_comments_auto())
+                    .load_more_threshold(0.8)
                     .estimated_item_size(px(96.0))
                     .row_gap(px(2.0))
                     .content_padding_x(px(if is_phone { 12.0 } else { 0.0 }))

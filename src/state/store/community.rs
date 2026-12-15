@@ -26,6 +26,14 @@ impl AppStore {
         }
     }
 
+    pub fn load_more_community_auto(&self) {
+        let current = self.community.get_untracked();
+        if current.busy || !current.more || current.error.is_some() {
+            return;
+        }
+        self.search_community(current.query, true);
+    }
+
     pub fn search_community(&self, query: String, append: bool) {
         let query = query.trim().to_owned();
         let current = self.community.get_untracked();

@@ -10,7 +10,8 @@ use nsh_core::prelude::*;
 use nsh_music_core::model::Playlist;
 
 use crate::pages::{
-    ARTWORK_SIZE_CARD, PagesOwner, card_grid, page_scroll, pagination_footer, shimmer_card_grid,
+    ARTWORK_SIZE_CARD, PagesOwner, ReactiveTrackListSource, card_grid, page_scroll,
+    page_scroll_paginated, pagination_footer, reactive_virtual_track_list, shimmer_card_grid,
     shimmer_track_list, shuffle_and_play, sized_artwork_url, virtual_track_list,
 };
 use crate::state::{ActiveModal, AppStore, Route};
@@ -146,7 +147,9 @@ pub fn library_page(store: AppStore, form: DeviceForm) -> View {
 }
 
 pub fn saved_albums_page(store: AppStore, form: DeviceForm) -> View {
-    page_scroll(form, saved_albums_block(store, form, true))
+    page_scroll_paginated(form, saved_albums_block(store, form, true), move || {
+        store.load_more_saved_albums_auto();
+    })
 }
 
 fn saved_albums_block(store: AppStore, form: DeviceForm, standalone: bool) -> View {
@@ -219,6 +222,7 @@ fn saved_albums_block(store: AppStore, form: DeviceForm, standalone: bool) -> Vi
                     "saved-albums-load-more-btn",
                     move || store.saved_albums_more.get(),
                     move || store.saved_albums_loading_more.get(),
+                    move || store.saved_albums_error.get(),
                     move || store.load_more_saved_albums(),
                 ))
                 .into_element()
@@ -229,14 +233,10 @@ fn saved_albums_block(store: AppStore, form: DeviceForm, standalone: bool) -> Vi
 /// Liked Songs & User Playlists page (`Route::Liked`).
 pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
     let play_all = move || {
-        let tracks = store.liked_tracks.get_untracked();
-        if !tracks.is_empty() {
-            store.play_list(tracks, 0);
-        }
+        store.play_liked(0);
     };
     let shuffle_all = move || {
-        let tracks = store.liked_tracks.get_untracked();
-        shuffle_and_play(store, tracks);
+        store.shuffle_play_liked();
     };
 
     let is_phone = form.is_phone();
@@ -453,7 +453,9 @@ pub fn liked_page(store: AppStore, form: DeviceForm) -> View {
             move || playlists_section(store, form),
         ));
 
-    page_scroll(form, body)
+    page_scroll_paginated(form, body, move || {
+        store.load_more_liked_auto();
+    })
 }
 
 /// Playlists management directory (`Route::Playlists`).
@@ -655,7 +657,29 @@ pub fn recent_page(store: AppStore, form: DeviceForm) -> View {
     page_scroll(form, body)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikedViewMode {
+    Loading,
+    Empty,
+    Items,
+}
+
 fn liked_tracks_block(store: AppStore, form: DeviceForm, preview_only: bool) -> View {
+    let mode = computed(move || {
+        let empty = store.liked_tracks.with(Vec::is_empty);
+        let source_id = store.active_source_id.get();
+        let state = if empty {
+            if store.browse_loading.get() {
+                LikedViewMode::Loading
+            } else {
+                LikedViewMode::Empty
+            }
+        } else {
+            LikedViewMode::Items
+        };
+        (source_id, state)
+    });
+
     view()
         .w_full()
         .gap_3()
@@ -668,44 +692,67 @@ fn liked_tracks_block(store: AppStore, form: DeviceForm, preview_only: bool) -> 
             )
         }))
         .child(dynamic(move || {
-            let loading = store.browse_loading.get();
-            let tracks = store.liked_tracks.get();
-            untracked(move || {
-                if loading && tracks.is_empty() {
-                    return shimmer_track_list(6).into_element();
-                }
-                if tracks.is_empty() {
-                    return empty_state(
-                        Icon::Heart,
-                        store.t("common.empty"),
-                        store.t("player.like"),
-                    )
-                    .into_element();
-                }
-
-                let shown = if preview_only {
-                    tracks.into_iter().take(8).collect()
-                } else {
-                    tracks
-                };
-                let queue = Rc::new(shown);
-                let list = virtual_track_list(store, form, queue, true, true, None, None);
-                if preview_only {
-                    list.into_element()
-                } else {
-                    view()
-                        .w_full()
-                        .gap_3()
-                        .child(list)
-                        .child(pagination_footer(
-                            store,
-                            form,
-                            "liked-load-more-btn",
-                            move || store.liked_more.get(),
-                            move || store.liked_loading_more.get(),
-                            move || store.load_more_liked(),
-                        ))
+            let (source_id, state) = mode.get();
+            untracked(move || match state {
+                LikedViewMode::Loading => shimmer_track_list(6).into_element(),
+                LikedViewMode::Empty => {
+                    empty_state(Icon::Heart, store.t("common.empty"), store.t("player.like"))
                         .into_element()
+                }
+                LikedViewMode::Items => {
+                    let list = reactive_virtual_track_list(
+                        store,
+                        form,
+                        ReactiveTrackListSource {
+                            count: Rc::new(move || {
+                                if preview_only {
+                                    store.liked_tracks.with(|t| t.len().min(8))
+                                } else {
+                                    store.liked_tracks.with(Vec::len)
+                                }
+                            }),
+                            track_at: Rc::new(move |idx| {
+                                store.liked_tracks.with(|t| t.get(idx).cloned())
+                            }),
+                            keys: Rc::new(move || {
+                                store.liked_tracks.with(|t| {
+                                    let limit = if preview_only { 8 } else { t.len() };
+                                    t.iter()
+                                        .take(limit)
+                                        .enumerate()
+                                        .map(|(i, tr)| format!("{i}:{}", tr.id))
+                                        .collect()
+                                })
+                            }),
+                            on_play: Rc::new(move |idx| store.play_liked(idx)),
+                            on_load_more: (!preview_only).then(|| {
+                                Rc::new(move || store.load_more_liked_auto()) as Rc<dyn Fn()>
+                            }),
+                        },
+                        true,
+                        true,
+                        None,
+                        None,
+                    )
+                    .key(format!("liked-tracks:{source_id}:{preview_only}"));
+                    if preview_only {
+                        list.into_element()
+                    } else {
+                        view()
+                            .w_full()
+                            .gap_3()
+                            .child(list)
+                            .child(pagination_footer(
+                                store,
+                                form,
+                                "liked-load-more-btn",
+                                move || store.liked_more.get(),
+                                move || store.liked_loading_more.get(),
+                                move || store.liked_error.get(),
+                                move || store.load_more_liked(),
+                            ))
+                            .into_element()
+                    }
                 }
             })
         }))
