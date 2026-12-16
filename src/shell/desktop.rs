@@ -587,7 +587,7 @@ fn truncate_status_title(raw: &str, max_chars: usize) -> String {
 )))]
 pub fn install_desktop_menu_and_tray(_store: AppStore, _show_main: std::rc::Rc<dyn Fn()>) {}
 
-fn configure_hidden_title_bar() {
+pub(super) fn configure_hidden_title_bar() {
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
     bar.height = Some(px(TITLE_BAR_HEIGHT));

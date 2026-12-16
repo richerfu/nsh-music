@@ -160,7 +160,7 @@ fn desktop_top_bar_h() -> f32 {
     title_bar()
         .top
         .0
-        .max(safe_area().top.0)
+        .max(theme::chrome_safe_area().top)
         .max(DESKTOP_TOP_BAR_MIN_H)
 }
 
@@ -299,8 +299,8 @@ fn desktop_stage(store: AppStore, form: DeviceForm) -> View {
                 .w_full()
                 .flex_shrink_0()
                 .h(move || px(desktop_top_bar_h()))
-                .pl(move || px(title_bar().left.0.max(safe_area().left.0) + 12.0))
-                .pr(move || px(title_bar().right.0.max(safe_area().right.0) + 12.0))
+                .pl(move || px(title_bar().left.0.max(theme::chrome_safe_area().left) + 12.0))
+                .pr(move || px(title_bar().right.0.max(theme::chrome_safe_area().right) + 12.0))
                 .items_center()
                 .justify_center()
                 .window_drag(true)
@@ -319,8 +319,8 @@ fn desktop_stage(store: AppStore, form: DeviceForm) -> View {
                 .test_id("np-desktop-tab-bar")
                 .w_full()
                 .flex_shrink_0()
-                .pl(move || px(desktop_side_pad_x().max(safe_area().left.0 + 16.0)))
-                .pr(move || px(desktop_side_pad_x().max(safe_area().right.0 + 16.0)))
+                .pl(move || px(desktop_side_pad_x().max(theme::chrome_safe_area().left + 16.0)))
+                .pr(move || px(desktop_side_pad_x().max(theme::chrome_safe_area().right + 16.0)))
                 .h(px(DESKTOP_TAB_BAR_H))
                 .flex_row()
                 .items_center()
@@ -348,7 +348,7 @@ fn desktop_split_body(store: AppStore, form: DeviceForm) -> View {
     let metrics = computed(move || {
         let win = window();
         let top_chrome_h = desktop_top_bar_h() + DESKTOP_TAB_BAR_H;
-        let safe_bottom = safe_area().bottom.0;
+        let safe_bottom = theme::bottom_chrome_inset();
         compute_desktop_split_metrics(win.width.0, win.height.0, top_chrome_h, safe_bottom)
     });
     let cover_size = computed(move || metrics.get().cover_size);
@@ -403,8 +403,8 @@ fn desktop_split_body(store: AppStore, form: DeviceForm) -> View {
         .flex_1()
         .w_full()
         .min_h(px(0.0))
-        .pl(move || px(desktop_side_pad_x().max(safe_area().left.0 + 16.0)))
-        .pr(move || px(desktop_side_pad_x().max(safe_area().right.0 + 16.0)))
+        .pl(move || px(desktop_side_pad_x().max(theme::chrome_safe_area().left + 16.0)))
+        .pr(move || px(desktop_side_pad_x().max(theme::chrome_safe_area().right + 16.0)))
         .pt(move || px(metrics.get().pad_top))
         .pb(move || px(metrics.get().pad_bottom))
         .flex_row()
@@ -474,11 +474,28 @@ fn pad_stage(store: AppStore, form: DeviceForm, landscape: bool) -> View {
         .flex_1()
         .w_full()
         .h_full()
-        .pt(move || px(safe_area().top.0 + 10.0))
-        .pb(move || px(keyboard_height().0.max(safe_area().bottom.0) + 14.0))
-        .pl(move || px(safe_area().left.0 + side_pad))
-        .pr(move || px(safe_area().right.0 + side_pad))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() {
+                6.0
+            } else {
+                10.0
+            };
+            px(theme::top_chrome_inset() + extra)
+        })
+        .pb(move || {
+            let extra = if theme::is_harmony_mobile() {
+                8.0
+            } else {
+                14.0
+            };
+            px(keyboard_height().0.max(theme::bottom_chrome_inset()) + extra)
+        })
+        .pl(move || px(theme::chrome_safe_area().left + side_pad))
+        .pr(move || px(theme::chrome_safe_area().right + side_pad))
         .gap_3()
+        .child(crate::shell::desktop_title_bar_drag_strip_with_id(
+            "np-compact-window-drag-strip",
+        ))
         // Minimalist top bar: 44pt dismiss chevron + floating tabs (+ Stage Style menu)
         .child(
             view()
@@ -525,9 +542,9 @@ fn pad_stage(store: AppStore, form: DeviceForm, landscape: bool) -> View {
 fn pad_landscape_split_body(store: AppStore, form: DeviceForm) -> View {
     let metrics = computed(move || {
         let win = window();
-        let sa = safe_area();
-        let bottom_inset = keyboard_height().0.max(sa.bottom.0);
-        compute_pad_landscape_metrics(win.width.0, win.height.0, sa.top.0, bottom_inset)
+        let sa = theme::chrome_safe_area();
+        let bottom_inset = keyboard_height().0.max(sa.bottom);
+        compute_pad_landscape_metrics(win.width.0, win.height.0, sa.top, bottom_inset)
     });
     let cover_size = computed(move || metrics.get().cover_size);
     let allow_scroll = computed(move || metrics.get().allow_scroll);
@@ -695,17 +712,28 @@ fn phone_sheet_stage(store: AppStore, form: DeviceForm) -> View {
         .flex_1()
         .w_full()
         .h_full()
-        .pt(move || px(theme::top_chrome_inset() + 6.0))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() { 2.0 } else { 6.0 };
+            px(theme::top_chrome_inset() + extra)
+        })
         .pb(move || {
             if kb_open.get() {
                 px(keyboard_height().0 + 8.0)
             } else {
-                px(safe_area().bottom.0 + 14.0)
+                let extra = if theme::is_harmony_mobile() {
+                    6.0
+                } else {
+                    14.0
+                };
+                px(theme::bottom_chrome_inset() + extra)
             }
         })
-        .pl(move || px(safe_area().left.0))
-        .pr(move || px(safe_area().right.0))
+        .pl(move || px(theme::chrome_safe_area().left))
+        .pr(move || px(theme::chrome_safe_area().right))
         .gap_2()
+        .child(crate::shell::desktop_title_bar_drag_strip_with_id(
+            "np-compact-window-drag-strip",
+        ))
         // Crisp 36×4pt drag pill
         .child(
             view().w_full().items_center().pb_0p5().child(

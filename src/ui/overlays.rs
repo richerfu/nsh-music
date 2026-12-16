@@ -100,6 +100,7 @@ where
                 });
             } else if mounted.get_untracked() {
                 untracked(|| {
+                    dismiss_keyboard();
                     if reduce_motion() || cur_form.is_desktop() {
                         mounted.set(false);
                         card_y.set(0.0);
@@ -130,6 +131,12 @@ where
                         });
                     }
                 });
+            }
+        });
+        effect(move || {
+            if keyboard_height().0 > 0.5 && untracked(|| mounted.get()) {
+                card_y.set(0.0);
+                card_scale.set(1.0);
             }
         });
     }
@@ -166,19 +173,30 @@ where
 
                         let sheet_metrics = || {
                             let win_h = window().height.0;
-                            let insets = safe_area();
-                            let top_inset = theme::top_chrome_inset();
+                            let insets = theme::chrome_safe_area();
+                            let top_inset = insets.top;
                             let kb = keyboard_height().0;
-                            if kb > insets.bottom.0 + 20.0 {
-                                let sheet_max_h = (win_h - top_inset - kb - 8.0).max(180.0);
-                                let scroll_max_h = (sheet_max_h - 76.0).max(100.0);
-                                (sheet_max_h, 12.0_f32, scroll_max_h)
+                            if kb > 0.5 {
+                                let lift = kb.max(insets.bottom);
+                                let avail = (win_h - top_inset - lift - 8.0).max(0.0);
+                                let pb = if avail < 180.0 { 8.0_f32 } else { 12.0_f32 };
+                                let chrome_h = 86.0 + pb;
+                                let hard_cap = (win_h - top_inset - lift).max(0.0);
+                                let sheet_max_h = avail.max(chrome_h + 44.0).min(hard_cap);
+                                let scroll_max_h = (sheet_max_h - chrome_h).max(0.0);
+                                (sheet_max_h, pb, scroll_max_h, lift)
                             } else {
-                                let sheet_max_h =
-                                    (win_h - top_inset - 12.0).min(win_h * 0.86).max(260.0);
-                                let scroll_max_h =
-                                    (sheet_max_h - 96.0 - insets.bottom.0).max(180.0);
-                                (sheet_max_h, insets.bottom.0 + 16.0, scroll_max_h)
+                                let extra = if theme::is_harmony_mobile() {
+                                    10.0
+                                } else {
+                                    16.0
+                                };
+                                let pb = insets.bottom + extra;
+                                let chrome_h = 86.0 + pb;
+                                let max_avail = (win_h - top_inset - 12.0).max(0.0);
+                                let sheet_max_h = (win_h * 0.86).min(max_avail);
+                                let scroll_max_h = (sheet_max_h - chrome_h).max(0.0);
+                                (sheet_max_h, pb, scroll_max_h, 0.0_f32)
                             }
                         };
 
@@ -247,20 +265,14 @@ where
                             .child(
                                 Elevated::elevation(
                                     view()
+                                        .test_id("adaptive-modal-sheet")
                                         .absolute()
                                         .left_0()
                                         .right_0()
-                                        .bottom(move || {
-                                            let kb = keyboard_height().0;
-                                            if kb > safe_area().bottom.0 + 20.0 {
-                                                px(kb)
-                                            } else {
-                                                px(0.0)
-                                            }
-                                        })
+                                        .bottom(move || px(sheet_metrics().3))
                                         .max_h(move || px(sheet_metrics().0))
-                                        .pl(move || px(safe_area().left.0 + 16.0))
-                                        .pr(move || px(safe_area().right.0 + 16.0))
+                                        .pl(move || px(theme::chrome_safe_area().left + 16.0))
+                                        .pr(move || px(theme::chrome_safe_area().right + 16.0))
                                         .pt_2()
                                         .pb(move || px(sheet_metrics().1))
                                         .gap_2p5()
@@ -293,10 +305,18 @@ where
                         let title_a11y = title_rx.clone();
                         let body = make_content();
 
-                        let pad_card_max_h = || {
-                            let bottom = keyboard_height().0.max(safe_area().bottom.0);
-                            (window().height.0 - theme::top_chrome_inset() - bottom - 32.0)
-                                .max(200.0)
+                        let pad_modal_extra = if theme::is_harmony_mobile() {
+                            10.0
+                        } else {
+                            16.0
+                        };
+                        let pad_card_max_h = move || {
+                            let bottom = keyboard_height().0.max(theme::bottom_chrome_inset());
+                            (window().height.0
+                                - theme::top_chrome_inset()
+                                - bottom
+                                - pad_modal_extra * 2.0)
+                                .max(0.0)
                         };
 
                         view()
@@ -305,8 +325,11 @@ where
                             .label(move || title_a11y.get())
                             .items_center()
                             .justify_center()
-                            .pt(move || px(theme::top_chrome_inset() + 16.0))
-                            .pb(move || px(keyboard_height().0.max(safe_area().bottom.0) + 16.0))
+                            .pt(move || px(theme::top_chrome_inset() + pad_modal_extra))
+                            .pb(move || {
+                                px(keyboard_height().0.max(theme::bottom_chrome_inset())
+                                    + pad_modal_extra)
+                            })
                             .px_6()
                             .bind_opacity(&fade)
                             .child(
@@ -323,6 +346,7 @@ where
                             .child(
                                 Elevated::elevation(
                                     view()
+                                        .test_id("adaptive-modal-card")
                                         .w_full()
                                         .max_w(px(540.0))
                                         .max_h(move || px(pad_card_max_h()))
@@ -343,7 +367,7 @@ where
                                             .w_full()
                                             .keyboard_taps(KeyboardTaps::Handled)
                                             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-                                            .max_h(move || px((pad_card_max_h() - 84.0).max(120.0)))
+                                            .max_h(move || px((pad_card_max_h() - 116.0).max(0.0)))
                                             .child(body),
                                     ),
                                 ),
@@ -467,6 +491,7 @@ pub fn confirm_destructive(
 fn modal_header(title: Reactive<SharedString>, on_close: Rc<dyn Fn()>) -> View {
     let is_phone = untracked(theme::detect_device_form).is_phone();
     view()
+        .test_id("adaptive-modal-header")
         .w_full()
         .flex_shrink_0()
         .pb(px(if is_phone { 8.0 } else { 12.0 }))
@@ -998,12 +1023,12 @@ pub fn toast_overlay_for_window(
             let extra = if form.is_touch() { 10.0 } else { 12.0 };
             px(top + header + extra)
         })
-        .pl(move || px(safe_area().left.0 + 16.0))
-        .pr(move || px(safe_area().right.0 + 16.0))
+        .pl(move || px(theme::chrome_safe_area().left + 16.0))
+        .pr(move || px(theme::chrome_safe_area().right + 16.0))
         .pb(move || {
-            let bottom = safe_area().bottom.0;
+            let bottom = theme::bottom_chrome_inset();
             let kb = keyboard_height().0;
-            if kb > bottom + 20.0 {
+            if kb > safe_area().bottom.0 + 20.0 {
                 px(kb + 16.0)
             } else if !is_main {
                 px(bottom + 20.0)
@@ -1374,15 +1399,22 @@ fn phone_action_sheet(
                 .bg(theme::card_elevated)
                 .border_t_1()
                 .border_color(theme::border)
-                .pl(move || px(safe_area().left.0 + 10.0))
-                .pr(move || px(safe_area().right.0 + 10.0))
+                .pl(move || px(theme::chrome_safe_area().left + 10.0))
+                .pr(move || px(theme::chrome_safe_area().right + 10.0))
                 .pb(move || {
                     let kb = keyboard_height().0;
-                    let bottom = safe_area().bottom.0;
-                    if kb > bottom + 20.0 {
-                        px(12.0)
+                    let raw_bottom = safe_area().bottom.0;
+                    if kb > raw_bottom + 0.5 {
+                        // `nsh-base` lifts bottom sheets by `(kb - safe_area.bottom).max(0)`,
+                        // so retain `safe_area.bottom` to keep the last action above the IME.
+                        px(raw_bottom + 12.0)
                     } else {
-                        px(bottom + 14.0)
+                        let extra = if theme::is_harmony_mobile() {
+                            8.0
+                        } else {
+                            14.0
+                        };
+                        px(theme::bottom_chrome_inset() + extra)
                     }
                 })
                 .elevation(Elevation::Modal)
@@ -1397,8 +1429,9 @@ fn phone_action_sheet(
                 .w_full()
                 .max_h(move || {
                     let win_h = window().height.0;
-                    let max_by_chrome = (win_h - theme::top_chrome_inset() - 88.0).max(180.0);
-                    px((win_h * 0.68).min(max_by_chrome).max(180.0))
+                    let kb = keyboard_height().0;
+                    let max_by_chrome = (win_h - theme::top_chrome_inset() - kb - 88.0).max(80.0);
+                    px((win_h * 0.68).min(max_by_chrome))
                 })
                 .child(dynamic(move || {
                     if !open.get() {
@@ -1484,15 +1517,20 @@ fn menu_popup_style(s: StyleRefinement, desktop_min_w: f32) -> StyleRefinement {
             .border_t_1()
             .border_color(theme::border)
             .pt_2()
-            .pl(move || px(safe_area().left.0 + 10.0))
-            .pr(move || px(safe_area().right.0 + 10.0))
+            .pl(move || px(theme::chrome_safe_area().left + 10.0))
+            .pr(move || px(theme::chrome_safe_area().right + 10.0))
             .pb(move || {
                 let kb = keyboard_height().0;
-                let bottom = safe_area().bottom.0;
-                if kb > bottom + 20.0 {
-                    px(12.0)
+                let raw_bottom = safe_area().bottom.0;
+                if kb > raw_bottom + 0.5 {
+                    px(raw_bottom + 12.0)
                 } else {
-                    px(bottom + 14.0)
+                    let extra = if theme::is_harmony_mobile() {
+                        8.0
+                    } else {
+                        14.0
+                    };
+                    px(theme::bottom_chrome_inset() + extra)
                 }
             })
             .elevation(Elevation::Popover)

@@ -48,6 +48,7 @@ pub fn phone_shell(store: AppStore) -> View {
 
     view()
         .test_id("shell-phone")
+        .relative()
         .flex_1()
         .w_full()
         .h_full()
@@ -64,7 +65,7 @@ pub fn phone_shell(store: AppStore) -> View {
         .child(phone_main_viewport(store))
         .child(phone_mini_player(store, kb_open))
         .child(phone_bottom_tabs(store, kb_open))
-        .child(phone_bottom_safe_inset(store, kb_open))
+        .child(super::desktop_title_bar_drag_strip())
 }
 
 fn phone_refresh_button(store: AppStore) -> impl IntoElement {
@@ -132,10 +133,17 @@ fn phone_top_header(store: AppStore) -> View {
         .test_id("phone-header")
         .w_full()
         .flex_shrink_0()
-        .pt(move || px(theme::top_chrome_inset() + 2.0))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() { 0.0 } else { 2.0 };
+            px(theme::top_chrome_inset() + extra)
+        })
         .pb_1()
-        .pl(move || px(safe_area().left.0 + if is_secondary.get() { 6.0 } else { 14.0 }))
-        .pr(move || px(safe_area().right.0 + if is_secondary.get() { 6.0 } else { 10.0 }))
+        .pl(move || {
+            px(theme::chrome_safe_area().left + if is_secondary.get() { 6.0 } else { 14.0 })
+        })
+        .pr(move || {
+            px(theme::chrome_safe_area().right + if is_secondary.get() { 6.0 } else { 10.0 })
+        })
         .min_h(px(46.0))
         .bg(move || {
             if store.page_scrolled.get() {
@@ -451,12 +459,13 @@ fn phone_mini_player(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
 
         view()
             .w_full()
-            .pl(move || px(safe_area().left.0 + 10.0))
-            .pr(move || px(safe_area().right.0 + 10.0))
+            .pl(move || px(theme::chrome_safe_area().left + 10.0))
+            .pr(move || px(theme::chrome_safe_area().right + 10.0))
             .pt_0p5()
             .pb(move || {
                 if store.route.with(AppStore::is_phone_secondary_route) {
-                    px(safe_area().bottom.0 + 8.0)
+                    let extra = if theme::is_harmony_mobile() { 4.0 } else { 8.0 };
+                    px(theme::bottom_chrome_inset() + extra)
                 } else {
                     px(6.0)
                 }
@@ -836,9 +845,12 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                 .items_center()
                 .justify_around()
                 .pt_1()
-                .pb(move || px(safe_area().bottom.0 + 2.0))
-                .pl(move || px(safe_area().left.0 + 6.0))
-                .pr(move || px(safe_area().right.0 + 6.0))
+                .pb(move || {
+                    let extra = if theme::is_harmony_mobile() { 0.0 } else { 2.0 };
+                    px(theme::bottom_chrome_inset() + extra)
+                })
+                .pl(move || px(theme::chrome_safe_area().left + 6.0))
+                .pr(move || px(theme::chrome_safe_area().right + 6.0))
                 .bg(theme::glass_bar)
                 .style_when(
                     move || !store.now_playing_open.get(),
@@ -920,22 +932,6 @@ fn phone_bottom_tabs(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
                 ))
         },
     )
-}
-
-fn phone_bottom_safe_inset(store: AppStore, kb_open: Memo<bool>) -> impl IntoElement {
-    let needs_spacer = computed(move || {
-        let showing_mini = store.current_track.with(Option::is_some)
-            && store.route.with(AppStore::shows_mobile_mini_player);
-        !kb_open.get() && store.route.with(AppStore::is_phone_secondary_route) && !showing_mini
-    });
-
-    when(needs_spacer, move || {
-        view()
-            .w_full()
-            .h(move || safe_area().bottom)
-            .flex_shrink_0()
-            .bg(theme::bg)
-    })
 }
 
 fn phone_tab_item(

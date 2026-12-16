@@ -25,6 +25,7 @@ use crate::{
 pub fn device_shell(store: AppStore) -> View {
     let form = computed(theme::detect_device_form);
     if os().is_desktop() {
+        desktop::configure_hidden_title_bar();
         desktop::register_desktop_shortcuts(store);
     }
     // A sheet belongs to its original layout. Never carry its open flag
