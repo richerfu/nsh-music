@@ -2,10 +2,10 @@
 //! `Signal`s and coordinating `LocalMusicSource`, `PluginManager`,
 //! `AudioEngine`, and `ArtworkLoader`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::picker::{FilePickRequest, PickedFile, PickedStatus};
 use nsh_core::prelude::*;
 use nsh_music_audio::{
     AudioBackendCapabilities, AudioEngine, AudioEngineConfig, PlaybackSnapshot, PlaybackStatus,
@@ -20,7 +21,7 @@ use nsh_music_audio::{
 };
 use nsh_music_core::{
     i18n::{I18n, Locale},
-    local::LocalMusicSource,
+    local::{LocalMusicSource, SUPPORTED_AUDIO_EXTENSIONS},
     lyrics::{ActiveLyric, ParsedLyrics, parse_lyrics},
     model::{
         Account, Album, AlbumPage, Artist, ArtistPage, Browse, Comment, CommentPage, PlayerStyle,
@@ -686,6 +687,9 @@ pub struct AppStore {
 
     // Settings, locale, theme, modals, toasts
     pub settings: Signal<AppSettings>,
+    /// Monotonic generation bumped after every completed local folder scan so
+    /// `Route::Local` refreshes reactively even while another music source is active.
+    pub local_scan_gen: Signal<u64>,
     pub main_window_open: Signal<bool>,
     pub main_window_focus_seq: Signal<u64>,
     pub settings_window_open: Signal<bool>,
@@ -1166,6 +1170,7 @@ impl AppStore {
             show_episodes_error: signal(None),
 
             settings: signal(settings),
+            local_scan_gen: signal(0),
             main_window_open: signal(true),
             main_window_focus_seq: signal(0),
             settings_window_open,
@@ -2240,9 +2245,63 @@ impl AppStore {
         }
     }
 
+    fn plugin_picker_stage_root(&self) -> PathBuf {
+        self.catalog_cache_dir.get().join("plugin-picker-stage")
+    }
+
     /// Opens the native folder picker to select and stage a local plugin folder for install preview.
+    ///
+    /// On HarmonyOS phones/tablets (`DocumentSelectMode.FOLDER` is desktop/2-in-1 only),
+    /// falls back to `pick_files` (`DocumentSelectMode.FILE`) so users can select either
+    /// a plugin `.zip` archive or loose plugin files (`plugin.json` + scripts) directly.
     pub fn pick_and_stage_plugin_folder(&self) {
         let store = *self;
+        if uses_harmony_mobile_file_picker() {
+            let stage_root = self.plugin_picker_stage_root();
+            self.spawn_app(async move {
+                let picked = pick_files(harmony_plugin_folder_pick_request()).await;
+                if picked.is_empty() {
+                    return;
+                }
+                let res = blocking(move || {
+                    prepare_picked_plugin_for_staging_blocking(&picked, &stage_root)
+                })
+                .await;
+                match res {
+                    Ok(Ok(StagedPickedPlugin::Zip(zip_path))) => {
+                        let cleanup = zip_path.parent().map(Path::to_path_buf);
+                        store.stage_zip_plugin_with_cleanup(zip_path, cleanup);
+                    }
+                    Ok(Ok(StagedPickedPlugin::Dir(dir))) => {
+                        let cleanup = Some(dir.clone());
+                        store.stage_local_plugin_dir_with_cleanup(dir, cleanup);
+                    }
+                    Ok(Err(PickedPluginPrepError::TooLarge(name))) => {
+                        store
+                            .toasts
+                            .error(store.t_fmt("import.file_too_large", &[("name", &name)]));
+                    }
+                    Ok(Err(PickedPluginPrepError::DuplicateFilenames(name))) => {
+                        store.toasts.error(
+                            store.t_fmt("plugins.import_duplicate_file", &[("name", &name)]),
+                        );
+                    }
+                    Ok(Err(PickedPluginPrepError::NoReadableFiles)) => {
+                        store.toasts.error(store.t("plugins.import_no_files"));
+                    }
+                    Ok(Err(PickedPluginPrepError::Io(err))) => {
+                        store
+                            .toasts
+                            .error(store.t_fmt("import.failed", &[("err", &err)]));
+                    }
+                    Err(err) => {
+                        store.toasts.error(err.to_string());
+                    }
+                }
+            });
+            return;
+        }
+
         let title = self.t("plugins.from_folder").to_string();
         let btn = self.t("common.open").to_string();
         self.spawn_app(async move {
@@ -2261,8 +2320,52 @@ impl AppStore {
     }
 
     /// Opens the native file picker to select and stage a `.zip` plugin archive for install preview.
+    ///
+    /// On HarmonyOS phones/tablets, uses `pick_files` so the picked URI is opened via
+    /// ArkTS `fileIo` while picker permission is active and staged into the app sandbox.
     pub fn pick_and_stage_plugin_zip(&self) {
         let store = *self;
+        if uses_harmony_mobile_file_picker() {
+            let stage_root = self.plugin_picker_stage_root();
+            self.spawn_app(async move {
+                let picked = pick_files(harmony_plugin_zip_pick_request()).await;
+                if picked.is_empty() {
+                    return;
+                }
+                let res =
+                    blocking(move || prepare_picked_plugin_zip_blocking(&picked, &stage_root))
+                        .await;
+                match res {
+                    Ok(Ok(zip_path)) => {
+                        let cleanup = zip_path.parent().map(Path::to_path_buf);
+                        store.stage_zip_plugin_with_cleanup(zip_path, cleanup);
+                    }
+                    Ok(Err(PickedPluginPrepError::TooLarge(name))) => {
+                        store
+                            .toasts
+                            .error(store.t_fmt("import.file_too_large", &[("name", &name)]));
+                    }
+                    Ok(Err(PickedPluginPrepError::DuplicateFilenames(name))) => {
+                        store.toasts.error(
+                            store.t_fmt("plugins.import_duplicate_file", &[("name", &name)]),
+                        );
+                    }
+                    Ok(Err(PickedPluginPrepError::NoReadableFiles)) => {
+                        store.toasts.error(store.t("plugins.import_no_files"));
+                    }
+                    Ok(Err(PickedPluginPrepError::Io(err))) => {
+                        store
+                            .toasts
+                            .error(store.t_fmt("import.failed", &[("err", &err)]));
+                    }
+                    Err(err) => {
+                        store.toasts.error(err.to_string());
+                    }
+                }
+            });
+            return;
+        }
+
         let title = self.t("plugins.from_zip").to_string();
         let btn = self.t("common.open").to_string();
         self.spawn_app(async move {
@@ -2289,7 +2392,14 @@ impl AppStore {
 
     /// Stages a local plugin directory off the UI thread and opens the permission confirmation modal.
     pub fn stage_local_plugin_dir(&self, dir: PathBuf) {
+        self.stage_local_plugin_dir_with_cleanup(dir, None);
+    }
+
+    fn stage_local_plugin_dir_with_cleanup(&self, dir: PathBuf, cleanup_dir: Option<PathBuf>) {
         if self.plugin_busy.get_untracked() {
+            if let Some(temp_dir) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(temp_dir);
+            }
             return;
         }
         batch(|| {
@@ -2299,7 +2409,14 @@ impl AppStore {
         let mgr = self.plugin_mgr.get();
         let store = *self;
         self.spawn_app(async move {
-            let res = blocking(move || mgr.stage_from_dir(&dir)).await;
+            let res = blocking(move || {
+                let staged = mgr.stage_from_dir(&dir);
+                if let Some(temp_dir) = cleanup_dir {
+                    let _ = std::fs::remove_dir_all(temp_dir);
+                }
+                staged
+            })
+            .await;
             store.plugin_busy.set(false);
             match res {
                 Ok(Ok(pending)) => {
@@ -2321,7 +2438,14 @@ impl AppStore {
 
     /// Stages a local `.zip` plugin archive off the UI thread and opens the confirmation modal.
     pub fn stage_zip_plugin(&self, zip_path: PathBuf) {
+        self.stage_zip_plugin_with_cleanup(zip_path, None);
+    }
+
+    fn stage_zip_plugin_with_cleanup(&self, zip_path: PathBuf, cleanup_dir: Option<PathBuf>) {
         if self.plugin_busy.get_untracked() {
+            if let Some(temp_dir) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(temp_dir);
+            }
             return;
         }
         batch(|| {
@@ -2331,7 +2455,14 @@ impl AppStore {
         let mgr = self.plugin_mgr.get();
         let store = *self;
         self.spawn_app(async move {
-            let res = blocking(move || mgr.stage_from_zip(&zip_path)).await;
+            let res = blocking(move || {
+                let staged = mgr.stage_from_zip(&zip_path);
+                if let Some(temp_dir) = cleanup_dir {
+                    let _ = std::fs::remove_dir_all(temp_dir);
+                }
+                staged
+            })
+            .await;
             store.plugin_busy.set(false);
             match res {
                 Ok(Ok(pending)) => {
@@ -4461,8 +4592,86 @@ impl AppStore {
     }
 
     /// Opens native folder picker (`multiple = true`) and adds chosen music directories.
+    ///
+    /// On HarmonyOS phones/tablets (`DocumentSelectMode.FOLDER` requires PC/2-in-1),
+    /// falls back to `pick_files` (`DocumentSelectMode.FILE`) and imports picked audio
+    /// files, `.lrc` sidecars, and `.zip` music archives into `downloads_dir()/imported`
+    /// (isolated from track downloads at depth 0 of `downloads_dir()`) before registering
+    /// `downloads_dir()` and rescanning the local library.
     pub fn pick_local_music_folders(&self) {
         let store = *self;
+        if uses_harmony_mobile_file_picker() {
+            let downloads_dir = self.downloads_dir();
+            self.spawn_app(async move {
+                let picked = pick_files(harmony_music_pick_request()).await;
+                if picked.is_empty() {
+                    return;
+                }
+                let import_dir = downloads_dir.join("imported");
+                let res =
+                    blocking(move || import_picked_music_files_blocking(&picked, &import_dir))
+                        .await;
+                match res {
+                    Ok(Ok(report)) => {
+                        if report.imported_audio == 0 && report.imported_lyrics == 0 {
+                            let mut surfaced = false;
+                            if report.skipped_too_large.len() == 1 {
+                                store.toasts.error(store.t_fmt(
+                                    "import.file_too_large",
+                                    &[("name", &report.skipped_too_large[0])],
+                                ));
+                                surfaced = true;
+                            } else if !report.skipped_too_large.is_empty() {
+                                let count = report.skipped_too_large.len().to_string();
+                                store.toasts.error(
+                                    store.t_fmt("import.skipped_too_large", &[("count", &count)]),
+                                );
+                                surfaced = true;
+                            }
+                            if let Some(err) = report.errors.first() {
+                                store
+                                    .toasts
+                                    .error(store.t_fmt("import.failed", &[("err", err)]));
+                                surfaced = true;
+                            }
+                            if !surfaced {
+                                store.toasts.warn(store.t("import.no_audio_found"));
+                            }
+                            return;
+                        }
+
+                        if !report.skipped_too_large.is_empty() {
+                            let count = report.skipped_too_large.len().to_string();
+                            store.toasts.warn(
+                                store.t_fmt("import.skipped_too_large", &[("count", &count)]),
+                            );
+                        }
+                        if let Some(err) = report.errors.first() {
+                            store
+                                .toasts
+                                .warn(store.t_fmt("import.failed", &[("err", err)]));
+                        }
+
+                        store.invalidate_browse_cache();
+                        store.settings.update(|s| {
+                            s.add_local_folder(downloads_dir.clone());
+                        });
+                        store.persist_settings();
+                        store.rescan_local_folders();
+                    }
+                    Ok(Err(err)) => {
+                        store
+                            .toasts
+                            .error(store.t_fmt("import.failed", &[("err", &err)]));
+                    }
+                    Err(err) => {
+                        store.toasts.error(err.to_string());
+                    }
+                }
+            });
+            return;
+        }
+
         let title = self.t("library.add_folder").to_string();
         let btn = self.t("common.add").to_string();
         self.spawn_app(async move {
@@ -4508,6 +4717,17 @@ impl AppStore {
         self.rescan_local_folders();
     }
 
+    fn finish_local_scan_refresh(&self) {
+        self.local_scan_gen.update(|g| *g = g.wrapping_add(1));
+        self.lyrics_cache
+            .with(|c| c.retain(|(src, _), _| src != LocalMusicSource::SOURCE_ID));
+        if let Some(cur) = self.current_track.get_untracked()
+            && cur.source == LocalMusicSource::SOURCE_ID
+        {
+            self.load_track_extras(&cur);
+        }
+    }
+
     pub fn rescan_local_folders(&self) {
         self.invalidate_browse_cache();
         let folders = self.settings.with_untracked(|s| s.local_folders.clone());
@@ -4516,6 +4736,7 @@ impl AppStore {
         self.spawn_app(async move {
             let report = blocking(move || local.scan_folders(&folders)).await;
             if let Ok(rep) = report {
+                store.finish_local_scan_refresh();
                 if store.active_source_id.get_untracked() == LocalMusicSource::SOURCE_ID {
                     store.invalidate_browse_cache();
                     store.hydrate_active_source_async();
@@ -5700,11 +5921,12 @@ impl AppStore {
         let local = self.local.get();
         let store = *self;
         self.spawn_app(async move {
-            if blocking(move || local.scan_folders(&folders)).await.is_ok()
-                && store.active_source_id.get_untracked() == LocalMusicSource::SOURCE_ID
-            {
-                store.invalidate_browse_cache();
-                store.hydrate_active_source_async();
+            if blocking(move || local.scan_folders(&folders)).await.is_ok() {
+                store.finish_local_scan_refresh();
+                if store.active_source_id.get_untracked() == LocalMusicSource::SOURCE_ID {
+                    store.invalidate_browse_cache();
+                    store.hydrate_active_source_async();
+                }
             }
         });
     }
@@ -7641,23 +7863,46 @@ fn looks_like_plugin_dir(dir: &Path) -> bool {
     subdirs.len() == 1 && subdirs[0].join("plugin.json").is_file()
 }
 
-fn dir_file_bytes(dir: &Path) -> u64 {
+fn dir_file_bytes_depth(dir: &Path, depth: usize) -> u64 {
+    if depth > 8 {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total = total.saturating_add(dir_file_bytes_depth(&entry.path(), depth + 1));
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn dir_file_bytes(dir: &Path) -> u64 {
+    dir_file_bytes_depth(dir, 0)
 }
 
 fn clear_dir_files(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else if ft.is_file() || ft.is_symlink() {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -8202,6 +8447,1070 @@ fn sandbox_root_dir() -> PathBuf {
     fallback
 }
 
+const HARMONY_PICKER_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const HARMONY_MUSIC_PICK_LIMIT: u32 = 50;
+const HARMONY_PLUGIN_PICK_LIMIT: u32 = 32;
+const MAX_PICKED_STEM_BYTES: usize = 180;
+const STREAM_COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_MUSIC_ZIP_ENTRIES: usize = 2_048;
+const MAX_MUSIC_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MUSIC_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_MUSIC_ZIP_DEPTH: usize = 12;
+const PICKER_STAGE_STALE_AGE: Duration = Duration::from_secs(15 * 60);
+const PICKER_STAGE_MAX_KEEP: usize = 3;
+
+static PICKER_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` on HarmonyOS smartphones and tablets (excluding 2-in-1 / PC
+/// desktop mode), where `DocumentSelectMode.FOLDER` is unsupported by the
+/// system FileManager picker and external storage paths require `pick_files`
+/// fd-backed reads into the app sandbox.
+fn uses_harmony_mobile_file_picker() -> bool {
+    cfg!(target_env = "ohos") && !os().is_desktop()
+}
+
+/// HarmonyOS `DocumentSelectOptions.fileSuffixFilters` enforces a 100-character
+/// limit per `"Label|.ext1,.ext2"` string.
+fn harmony_music_pick_request() -> FilePickRequest {
+    FilePickRequest::new(true, HARMONY_MUSIC_PICK_LIMIT)
+        .max_size(HARMONY_PICKER_MAX_FILE_BYTES)
+        .filter(FileFilter::new(
+            "Audio",
+            [
+                "mp3", "flac", "m4a", "ogg", "wav", "opus", "aac", "lrc", "zip",
+            ],
+        ))
+}
+
+fn harmony_plugin_folder_pick_request() -> FilePickRequest {
+    FilePickRequest::new(true, HARMONY_PLUGIN_PICK_LIMIT)
+        .max_size(HARMONY_PICKER_MAX_FILE_BYTES)
+        .filter(FileFilter::new(
+            "Plugin",
+            ["zip", "json", "js", "ts", "mjs", "cjs"],
+        ))
+}
+
+fn harmony_plugin_zip_pick_request() -> FilePickRequest {
+    FilePickRequest::new(false, 1)
+        .max_size(HARMONY_PICKER_MAX_FILE_BYTES)
+        .filter(FileFilter::new("ZIP", ["zip"]))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ImportedMusicReport {
+    imported_audio: usize,
+    imported_lyrics: usize,
+    extracted_archives: usize,
+    skipped_too_large: Vec<String>,
+    skipped_unsupported: usize,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagedPickedPlugin {
+    Zip(PathBuf),
+    Dir(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickedPluginPrepError {
+    TooLarge(String),
+    DuplicateFilenames(String),
+    NoReadableFiles,
+    Io(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MusicZipLimits {
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_depth: usize,
+}
+
+impl Default for MusicZipLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_MUSIC_ZIP_ENTRIES,
+            max_entry_bytes: MAX_MUSIC_ZIP_ENTRY_BYTES,
+            max_total_bytes: MAX_MUSIC_ZIP_TOTAL_BYTES,
+            max_depth: MAX_MUSIC_ZIP_DEPTH,
+        }
+    }
+}
+
+fn sanitize_filename_part(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut clean: String = raw
+        .chars()
+        .map(|c| match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        })
+        .collect();
+    while clean.contains("..") {
+        clean = clean.replace("..", "_");
+    }
+    let trimmed = clean.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let mut end = max_bytes.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trunc = trimmed[..end].trim_end_matches([' ', '.']);
+    if trunc.is_empty() || trunc == "." || trunc == ".." {
+        None
+    } else {
+        Some(trunc.to_owned())
+    }
+}
+
+/// Strictly sanitizes a filename received from a file picker or archive entry:
+/// - strips any directory components (`/`, `\`) and NUL/control characters;
+/// - separates the file extension on the final `.` BEFORE collapsing `..` and
+///   truncating the stem to a fixed UTF-8 byte budget (`MAX_PICKED_STEM_BYTES`)
+///   so long paired `<stem>.flac` and `<stem>.lrc` filenames always share the
+///   exact same truncated stem;
+/// - canonicalizes `.lrc` extensions (any casing) to lowercase `"lrc"`.
+fn sanitize_picked_filename(raw: &str) -> Option<String> {
+    let segment = raw.rsplit(['/', '\\']).next()?;
+    let no_ctrl: String = segment.chars().filter(|c| !c.is_control()).collect();
+    let trimmed_raw = no_ctrl.trim();
+    if trimmed_raw.is_empty()
+        || trimmed_raw == "."
+        || trimmed_raw == ".."
+        || trimmed_raw.trim_matches('.').is_empty()
+    {
+        return None;
+    }
+
+    if let Some((raw_stem, raw_ext)) = trimmed_raw.rsplit_once('.')
+        && !raw_stem.trim_matches('.').is_empty()
+        && !raw_ext.is_empty()
+        && raw_ext.len() <= 16
+        && !raw_ext.chars().any(char::is_whitespace)
+        && let Some(clean_stem) = sanitize_filename_part(raw_stem, MAX_PICKED_STEM_BYTES)
+        && let Some(mut clean_ext) = sanitize_filename_part(raw_ext, 16)
+    {
+        if clean_ext.eq_ignore_ascii_case("lrc") {
+            clean_ext = "lrc".to_owned();
+        }
+        return Some(format!("{clean_stem}.{clean_ext}"));
+    }
+
+    sanitize_filename_part(trimmed_raw, MAX_PICKED_STEM_BYTES)
+}
+
+fn split_stem_and_ext(filename: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some((stem, ext))
+}
+
+fn is_supported_audio_ext(ext: &str) -> bool {
+    SUPPORTED_AUDIO_EXTENSIONS
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(ext))
+}
+
+fn file_matches_bytes(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != bytes.len() as u64 {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(STREAM_COMPARE_CHUNK_BYTES, file);
+    let mut buf = vec![0u8; STREAM_COMPARE_CHUNK_BYTES];
+    let mut offset = 0usize;
+    loop {
+        let Ok(n) = reader.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            return offset == bytes.len();
+        }
+        let end = offset.saturating_add(n);
+        if end > bytes.len() || buf[..n] != bytes[offset..end] {
+            return false;
+        }
+        offset = end;
+    }
+}
+
+fn files_match_streaming(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ra = BufReader::with_capacity(STREAM_COMPARE_CHUNK_BYTES, fa);
+    let mut rb = BufReader::with_capacity(STREAM_COMPARE_CHUNK_BYTES, fb);
+    let mut ba = vec![0u8; STREAM_COMPARE_CHUNK_BYTES];
+    let mut bb = vec![0u8; STREAM_COMPARE_CHUNK_BYTES];
+    loop {
+        let Ok(na) = ra.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return rb.read(&mut bb[..1]).is_ok_and(|nb| nb == 0);
+        }
+        let mut read_b = 0usize;
+        while read_b < na {
+            match rb.read(&mut bb[read_b..na]) {
+                Ok(0) => return false,
+                Ok(nb) => read_b += nb,
+                Err(_) => return false,
+            }
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+fn replace_file_from_temp(tmp: &Path, target: &Path) -> Result<(), String> {
+    if let Err(first_err) = std::fs::rename(tmp, target) {
+        if target.exists() && std::fs::remove_file(target).is_ok() {
+            std::fs::rename(tmp, target).map_err(|e| {
+                let _ = std::fs::remove_file(tmp);
+                format!("failed to replace {}: {e}", target.display())
+            })?;
+        } else {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("failed to write {}: {first_err}", target.display()));
+        }
+    }
+    Ok(())
+}
+
+enum BytePayload<'a> {
+    Slice(&'a [u8]),
+    TempFile(PathBuf),
+}
+
+impl BytePayload<'_> {
+    fn matches_file(&self, existing: &Path) -> bool {
+        match self {
+            Self::Slice(bytes) => file_matches_bytes(existing, bytes),
+            Self::TempFile(tmp) => files_match_streaming(existing, tmp),
+        }
+    }
+
+    fn commit_to(self, target: &Path) -> Result<(), String> {
+        match self {
+            Self::Slice(bytes) => nsh_music_core::settings::atomic_write_bytes(target, bytes)
+                .map_err(|e| format!("failed to write {}: {e}", target.display())),
+            Self::TempFile(tmp) => replace_file_from_temp(&tmp, target),
+        }
+    }
+
+    fn discard(self) {
+        if let Self::TempFile(tmp) = self {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Scans `dir` once into a case-insensitive map `stem_lower -> {ext_lower -> actual_filename}`
+/// so sibling collision checks work identically on case-sensitive (Linux/HarmonyOS)
+/// and case-insensitive (macOS/Windows) filesystems.
+fn index_existing_dir_entries(dir: &Path) -> HashMap<String, HashMap<String, String>> {
+    let mut index: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return index;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((stem, ext)) = split_stem_and_ext(&name) {
+            index
+                .entry(stem.to_ascii_lowercase())
+                .or_default()
+                .insert(ext.to_ascii_lowercase(), name);
+        }
+    }
+    index
+}
+
+fn existing_sibling_path(
+    dir: &Path,
+    existing_index: &HashMap<String, HashMap<String, String>>,
+    stem_lower: &str,
+    ext_lower: &str,
+) -> Option<PathBuf> {
+    existing_index
+        .get(stem_lower)
+        .and_then(|exts| exts.get(ext_lower))
+        .map(|actual_name| dir.join(actual_name))
+        .filter(|p| p.is_file())
+}
+
+fn has_other_audio_sibling(
+    existing_index: &HashMap<String, HashMap<String, String>>,
+    stem_lower: &str,
+    own_ext_lower: &str,
+) -> bool {
+    existing_index.get(stem_lower).is_some_and(|exts| {
+        exts.keys()
+            .any(|ext| ext != own_ext_lower && is_supported_audio_ext(ext))
+    })
+}
+
+fn record_dir_entry(
+    existing_index: &mut HashMap<String, HashMap<String, String>>,
+    stem: &str,
+    ext: &str,
+) {
+    existing_index
+        .entry(stem.to_ascii_lowercase())
+        .or_default()
+        .insert(ext.to_ascii_lowercase(), format!("{stem}.{ext}"));
+}
+
+/// Allocates and commits an audio file together with its optional paired `.lrc`
+/// sidecar, checking BOTH the unnumbered stem (`idx = 0`) and numbered suffixes
+/// (`idx = 1..=10_000`) against:
+/// - conflicting existing audio with the same extension,
+/// - any other supported audio extension sharing the same stem (e.g. `Song.flac`
+///   blocking `Song.mp3` from clobbering `Song.lrc`), and
+/// - any existing non-matching `.lrc` sidecar.
+fn commit_audio_and_optional_lrc(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    audio: BytePayload<'_>,
+    mut lrc: Option<BytePayload<'_>>,
+    existing_index: &mut HashMap<String, HashMap<String, String>>,
+) -> Result<(bool, bool), String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        audio.discard();
+        if let Some(l) = lrc {
+            l.discard();
+        }
+        return Err(format!("failed to create {}: {e}", dir.display()));
+    }
+
+    let ext_lower = ext.to_ascii_lowercase();
+    for idx in 0..=10_000_u32 {
+        let cand_stem = if idx == 0 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({idx})")
+        };
+        let cand_lower = cand_stem.to_ascii_lowercase();
+        let existing_audio = existing_sibling_path(dir, existing_index, &cand_lower, &ext_lower);
+        let existing_lrc = existing_sibling_path(dir, existing_index, &cand_lower, "lrc");
+        let other_audio = has_other_audio_sibling(existing_index, &cand_lower, &ext_lower);
+
+        if let Some(existing_audio_path) = existing_audio {
+            if !audio.matches_file(&existing_audio_path) {
+                continue;
+            }
+            if let Some(ref lrc_payload) = lrc
+                && let Some(ref existing_lrc_path) = existing_lrc
+                && other_audio
+                && !lrc_payload.matches_file(existing_lrc_path)
+            {
+                continue;
+            }
+
+            // Identical audio already exists on disk: reuse it cleanly.
+            audio.discard();
+            let mut did_lrc = false;
+            if let Some(lrc_payload) = lrc.take() {
+                if let Some(existing_lrc_path) = existing_lrc {
+                    if lrc_payload.matches_file(&existing_lrc_path) {
+                        lrc_payload.discard();
+                    } else {
+                        lrc_payload.commit_to(&existing_lrc_path)?;
+                    }
+                } else {
+                    let target_lrc = dir.join(format!("{cand_stem}.lrc"));
+                    lrc_payload.commit_to(&target_lrc)?;
+                    record_dir_entry(existing_index, &cand_stem, "lrc");
+                }
+                did_lrc = true;
+            }
+            return Ok((true, did_lrc));
+        }
+
+        // New audio file at `cand_stem`: never share a stem with another audio
+        // format or overwrite a different existing `.lrc` sidecar.
+        if other_audio {
+            continue;
+        }
+        if let Some(ref existing_lrc_path) = existing_lrc {
+            match lrc.as_ref() {
+                Some(lrc_payload) if lrc_payload.matches_file(existing_lrc_path) => {}
+                _ => continue,
+            }
+        }
+
+        let target_audio = dir.join(format!("{cand_stem}.{ext}"));
+        if let Err(err) = audio.commit_to(&target_audio) {
+            if let Some(l) = lrc {
+                l.discard();
+            }
+            return Err(err);
+        }
+        record_dir_entry(existing_index, &cand_stem, ext);
+
+        let mut did_lrc = false;
+        if let Some(lrc_payload) = lrc.take() {
+            if let Some(existing_lrc_path) = existing_lrc
+                && lrc_payload.matches_file(&existing_lrc_path)
+            {
+                lrc_payload.discard();
+            } else {
+                let target_lrc = dir.join(format!("{cand_stem}.lrc"));
+                lrc_payload.commit_to(&target_lrc)?;
+                record_dir_entry(existing_index, &cand_stem, "lrc");
+            }
+            did_lrc = true;
+        }
+        return Ok((true, did_lrc));
+    }
+
+    audio.discard();
+    if let Some(l) = lrc {
+        l.discard();
+    }
+    Err(format!("too many filename collisions for {stem}.{ext}"))
+}
+
+fn commit_standalone_lrc(
+    dir: &Path,
+    stem: &str,
+    lrc: BytePayload<'_>,
+    existing_index: &mut HashMap<String, HashMap<String, String>>,
+) -> Result<(), String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        lrc.discard();
+        return Err(format!("failed to create {}: {e}", dir.display()));
+    }
+    for idx in 0..=10_000_u32 {
+        let cand_stem = if idx == 0 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({idx})")
+        };
+        let cand_lower = cand_stem.to_ascii_lowercase();
+        if let Some(existing_lrc_path) =
+            existing_sibling_path(dir, existing_index, &cand_lower, "lrc")
+        {
+            if lrc.matches_file(&existing_lrc_path) {
+                lrc.discard();
+                return Ok(());
+            }
+            continue;
+        }
+        let target = dir.join(format!("{cand_stem}.lrc"));
+        lrc.commit_to(&target)?;
+        record_dir_entry(existing_index, &cand_stem, "lrc");
+        return Ok(());
+    }
+    lrc.discard();
+    Err(format!("too many filename collisions for {stem}.lrc"))
+}
+
+fn write_audio_and_lrc_batch(
+    dir: &Path,
+    audio_items: &[(String, String, &[u8])],
+    lrc_items: &[(String, &[u8])],
+    report: &mut ImportedMusicReport,
+) {
+    let mut existing_index = index_existing_dir_entries(dir);
+    let mut lrc_queues: HashMap<String, VecDeque<(String, &[u8])>> = HashMap::new();
+    for (stem, bytes) in lrc_items {
+        lrc_queues
+            .entry(stem.to_ascii_lowercase())
+            .or_default()
+            .push_back((stem.clone(), *bytes));
+    }
+
+    for (stem, ext, bytes) in audio_items {
+        let key = stem.to_ascii_lowercase();
+        let paired_lrc = lrc_queues
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .map(|(_, lrc_bytes)| BytePayload::Slice(lrc_bytes));
+        match commit_audio_and_optional_lrc(
+            dir,
+            stem,
+            ext,
+            BytePayload::Slice(bytes),
+            paired_lrc,
+            &mut existing_index,
+        ) {
+            Ok((did_audio, did_lrc)) => {
+                if did_audio {
+                    report.imported_audio += 1;
+                }
+                if did_lrc {
+                    report.imported_lyrics += 1;
+                }
+            }
+            Err(err) => report.errors.push(err),
+        }
+    }
+
+    for (_, mut queue) in lrc_queues {
+        while let Some((stem, bytes)) = queue.pop_front() {
+            match commit_standalone_lrc(dir, &stem, BytePayload::Slice(bytes), &mut existing_index)
+            {
+                Ok(()) => report.imported_lyrics += 1,
+                Err(err) => report.errors.push(err),
+            }
+        }
+    }
+}
+
+fn is_ignored_music_zip_component(name: &str) -> bool {
+    name == "__MACOSX"
+        || name.starts_with('.')
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+struct MusicZipEntryMeta {
+    index: usize,
+    raw_name: String,
+    stem: String,
+    ext: String,
+}
+
+fn stream_zip_entry_to_temp(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    entry_meta: &MusicZipEntryMeta,
+    zip_name: &str,
+    target_dir: &Path,
+    limits: MusicZipLimits,
+    total_written: &mut u64,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("failed to create {}: {e}", target_dir.display()))?;
+
+    let seq = PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = target_dir.join(format!(".nsh-zip-import-{}-{seq}.tmp", std::process::id()));
+    let mut entry = archive
+        .by_index(entry_meta.index)
+        .map_err(|e| format!("{zip_name}: {e}"))?;
+
+    let remaining_total = limits.max_total_bytes.saturating_sub(*total_written);
+    let entry_cap = limits.max_entry_bytes.min(remaining_total);
+
+    let write_res: Result<u64, String> = (|| {
+        let out_file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("{zip_name}: failed creating temp file: {e}"))?;
+        let mut writer = BufWriter::with_capacity(STREAM_COMPARE_CHUNK_BYTES, out_file);
+        let mut limited = (&mut entry).take(entry_cap.saturating_add(1));
+        let mut buf = vec![0u8; STREAM_COMPARE_CHUNK_BYTES];
+        let mut written: u64 = 0;
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| format!("{zip_name}: failed reading {}: {e}", entry_meta.raw_name))?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > limits.max_entry_bytes {
+                return Err(format!(
+                    "{zip_name}: entry {} exceeds {} bytes",
+                    entry_meta.raw_name, limits.max_entry_bytes
+                ));
+            }
+            if total_written.saturating_add(written) > limits.max_total_bytes {
+                return Err(format!(
+                    "{zip_name}: uncompressed archive exceeds {} bytes",
+                    limits.max_total_bytes
+                ));
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("{zip_name}: failed writing temp file: {e}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("{zip_name}: failed flushing temp file: {e}"))?;
+        Ok(written)
+    })();
+
+    match write_res {
+        Ok(written) => {
+            *total_written = total_written.saturating_add(written);
+            Ok(tmp_path)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Two-pass streaming ZIP extractor:
+/// - Pass 1 validates every entry path (zip-slip, symlinks, depth, entry limit)
+///   and records lightweight metadata only without buffering audio bytes in RAM.
+/// - Pass 2 streams kept audio/`.lrc` entries directly to temp files in 64 KiB
+///   chunks and commits them with pair-aware collision disambiguation.
+fn extract_music_zip_with_limits(
+    zip_name: &str,
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+    limits: MusicZipLimits,
+    report: &mut ImportedMusicReport,
+) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| format!("{zip_name}: {e}"))?;
+
+    if archive.len() > limits.max_entries {
+        return Err(format!(
+            "{zip_name}: archive contains {} entries (max {})",
+            archive.len(),
+            limits.max_entries
+        ));
+    }
+
+    let archive_stem = split_stem_and_ext(zip_name)
+        .map(|(s, _)| s)
+        .and_then(sanitize_picked_filename)
+        .unwrap_or_else(|| "imported-archive".to_owned());
+    let archive_root = dest_dir.join(archive_stem);
+
+    // Pass 1: metadata & path security validation only (zero audio byte buffering).
+    let mut per_dir_audio: BTreeMap<PathBuf, Vec<MusicZipEntryMeta>> = BTreeMap::new();
+    let mut per_dir_lrc: BTreeMap<PathBuf, Vec<MusicZipEntryMeta>> = BTreeMap::new();
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("{zip_name}: {e}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("{zip_name}: {e}"))?
+            .into_owned();
+
+        if entry.is_symlink() {
+            return Err(format!("{zip_name}: symlink not allowed ({raw_name})"));
+        }
+        if raw_name.contains('\0') {
+            return Err(format!("{zip_name}: unsafe archive path ({raw_name})"));
+        }
+        let normalized = raw_name.replace('\\', "/");
+        if normalized.starts_with('/') {
+            return Err(format!("{zip_name}: unsafe archive path ({raw_name})"));
+        }
+        for seg in normalized.split('/') {
+            if seg == ".." || seg.contains(':') {
+                return Err(format!("{zip_name}: unsafe archive path ({raw_name})"));
+            }
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(format!("{zip_name}: unsafe archive path ({raw_name})"));
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(os_str) => {
+                    parts.push(os_str.to_string_lossy().into_owned());
+                }
+                _ => {
+                    return Err(format!("{zip_name}: unsafe archive path ({raw_name})"));
+                }
+            }
+        }
+
+        if entry.is_dir() || parts.is_empty() {
+            continue;
+        }
+        if parts.iter().any(|p| is_ignored_music_zip_component(p)) {
+            continue;
+        }
+        if parts.len() > limits.max_depth {
+            report.skipped_unsupported += 1;
+            continue;
+        }
+
+        let Some(leaf_raw) = parts.pop() else {
+            continue;
+        };
+        let Some(safe_leaf) = sanitize_picked_filename(&leaf_raw) else {
+            report.skipped_unsupported += 1;
+            continue;
+        };
+        let Some((stem, ext)) = split_stem_and_ext(&safe_leaf) else {
+            report.skipped_unsupported += 1;
+            continue;
+        };
+        let is_audio = is_supported_audio_ext(ext);
+        let is_lrc = ext.eq_ignore_ascii_case("lrc");
+        if !is_audio && !is_lrc {
+            report.skipped_unsupported += 1;
+            continue;
+        }
+
+        let mut safe_rel_parent = PathBuf::new();
+        let mut parent_valid = true;
+        for dir_part in parts {
+            if let Some(clean_dir) = sanitize_picked_filename(&dir_part) {
+                safe_rel_parent.push(clean_dir);
+            } else {
+                parent_valid = false;
+                break;
+            }
+        }
+        if !parent_valid {
+            report.skipped_unsupported += 1;
+            continue;
+        }
+
+        let meta = MusicZipEntryMeta {
+            index: i,
+            raw_name,
+            stem: stem.to_owned(),
+            ext: if is_lrc {
+                "lrc".to_owned()
+            } else {
+                ext.to_owned()
+            },
+        };
+        if is_audio {
+            per_dir_audio.entry(safe_rel_parent).or_default().push(meta);
+        } else {
+            per_dir_lrc.entry(safe_rel_parent).or_default().push(meta);
+        }
+    }
+
+    // Pass 2: stream entries directly to disk per folder while preserving audio + `.lrc` pairing.
+    let before_count = report.imported_audio + report.imported_lyrics;
+    let mut total_written: u64 = 0;
+    let mut dirs: Vec<PathBuf> = per_dir_audio
+        .keys()
+        .chain(per_dir_lrc.keys())
+        .cloned()
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+
+    for rel_dir in dirs {
+        let target_dir = if rel_dir.as_os_str().is_empty() {
+            archive_root.clone()
+        } else {
+            archive_root.join(&rel_dir)
+        };
+        let mut existing_index = index_existing_dir_entries(&target_dir);
+        let audio_list = per_dir_audio.remove(&rel_dir).unwrap_or_default();
+        let lrc_list = per_dir_lrc.remove(&rel_dir).unwrap_or_default();
+
+        let mut lrc_queues: HashMap<String, VecDeque<MusicZipEntryMeta>> = HashMap::new();
+        for lrc_meta in lrc_list {
+            lrc_queues
+                .entry(lrc_meta.stem.to_ascii_lowercase())
+                .or_default()
+                .push_back(lrc_meta);
+        }
+
+        for audio_meta in audio_list {
+            let key = audio_meta.stem.to_ascii_lowercase();
+            let paired_lrc_meta = lrc_queues.get_mut(&key).and_then(VecDeque::pop_front);
+
+            let audio_tmp = stream_zip_entry_to_temp(
+                &mut archive,
+                &audio_meta,
+                zip_name,
+                &target_dir,
+                limits,
+                &mut total_written,
+            )?;
+            let lrc_payload = if let Some(ref lrc_meta) = paired_lrc_meta {
+                match stream_zip_entry_to_temp(
+                    &mut archive,
+                    lrc_meta,
+                    zip_name,
+                    &target_dir,
+                    limits,
+                    &mut total_written,
+                ) {
+                    Ok(tmp) => Some(BytePayload::TempFile(tmp)),
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&audio_tmp);
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+            match commit_audio_and_optional_lrc(
+                &target_dir,
+                &audio_meta.stem,
+                &audio_meta.ext,
+                BytePayload::TempFile(audio_tmp),
+                lrc_payload,
+                &mut existing_index,
+            ) {
+                Ok((did_audio, did_lrc)) => {
+                    if did_audio {
+                        report.imported_audio += 1;
+                    }
+                    if did_lrc {
+                        report.imported_lyrics += 1;
+                    }
+                }
+                Err(err) => report.errors.push(err),
+            }
+        }
+
+        for (_, mut queue) in lrc_queues {
+            while let Some(lrc_meta) = queue.pop_front() {
+                let lrc_tmp = stream_zip_entry_to_temp(
+                    &mut archive,
+                    &lrc_meta,
+                    zip_name,
+                    &target_dir,
+                    limits,
+                    &mut total_written,
+                )?;
+                match commit_standalone_lrc(
+                    &target_dir,
+                    &lrc_meta.stem,
+                    BytePayload::TempFile(lrc_tmp),
+                    &mut existing_index,
+                ) {
+                    Ok(()) => report.imported_lyrics += 1,
+                    Err(err) => report.errors.push(err),
+                }
+            }
+        }
+    }
+
+    if report.imported_audio + report.imported_lyrics > before_count {
+        report.extracted_archives += 1;
+    }
+
+    Ok(())
+}
+
+/// Imports picked audio files, `.lrc` sidecars, and `.zip` music archives into
+/// the app-owned sandbox directory `dest_dir`.
+fn import_picked_music_files_blocking(
+    files: &[PickedFile],
+    dest_dir: &Path,
+) -> Result<ImportedMusicReport, String> {
+    let mut report = ImportedMusicReport::default();
+    let mut audio_items: Vec<(String, String, &[u8])> = Vec::new();
+    let mut lrc_items: Vec<(String, &[u8])> = Vec::new();
+    let mut zip_items: Vec<(String, &[u8])> = Vec::new();
+
+    for file in files {
+        if file.status == PickedStatus::TooLarge {
+            let label = sanitize_picked_filename(&file.name).unwrap_or_else(|| file.name.clone());
+            report.skipped_too_large.push(label);
+            continue;
+        }
+        let Some(safe_name) = sanitize_picked_filename(&file.name) else {
+            report.skipped_unsupported += 1;
+            continue;
+        };
+        let Some((stem, ext)) = split_stem_and_ext(&safe_name) else {
+            report.skipped_unsupported += 1;
+            continue;
+        };
+        if is_supported_audio_ext(ext) {
+            audio_items.push((stem.to_owned(), ext.to_owned(), &file.data));
+        } else if ext.eq_ignore_ascii_case("lrc") {
+            lrc_items.push((stem.to_owned(), &file.data));
+        } else if ext.eq_ignore_ascii_case("zip") {
+            zip_items.push((safe_name, &file.data));
+        } else {
+            report.skipped_unsupported += 1;
+        }
+    }
+
+    if !audio_items.is_empty() || !lrc_items.is_empty() {
+        write_audio_and_lrc_batch(dest_dir, &audio_items, &lrc_items, &mut report);
+    }
+
+    for (zip_name, zip_bytes) in zip_items {
+        if let Err(err) = extract_music_zip_with_limits(
+            &zip_name,
+            zip_bytes,
+            dest_dir,
+            MusicZipLimits::default(),
+            &mut report,
+        ) {
+            report.errors.push(err);
+        }
+    }
+
+    Ok(report)
+}
+
+fn cleanup_stale_picker_stage_entries(stage_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(stage_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut retained: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        let is_stale = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > PICKER_STAGE_STALE_AGE);
+        if is_stale {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else {
+            retained.push((modified, path));
+        }
+    }
+
+    if retained.len() > PICKER_STAGE_MAX_KEEP {
+        retained.sort_by_key(|(mtime, _)| *mtime);
+        let drop_count = retained.len() - PICKER_STAGE_MAX_KEEP;
+        for (_, path) in retained.into_iter().take(drop_count) {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn create_unique_picker_stage_dir(stage_root: &Path, prefix: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(stage_root)
+        .map_err(|e| format!("failed to create {}: {e}", stage_root.display()))?;
+    cleanup_stale_picker_stage_entries(stage_root);
+
+    let seq = PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = current_unix_secs();
+    let dir = stage_root.join(format!("{prefix}-{}-{ts}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Stages a single picked plugin `.zip` archive into a sandbox temp directory so
+/// `PluginManager::stage_from_zip` can inspect it via POSIX filesystem APIs.
+fn prepare_picked_plugin_zip_blocking(
+    files: &[PickedFile],
+    stage_root: &Path,
+) -> Result<PathBuf, PickedPluginPrepError> {
+    if let Some(too_large) = files.iter().find(|f| f.status == PickedStatus::TooLarge) {
+        let name =
+            sanitize_picked_filename(&too_large.name).unwrap_or_else(|| too_large.name.clone());
+        return Err(PickedPluginPrepError::TooLarge(name));
+    }
+
+    let Some(picked) = files.iter().find(|f| f.status == PickedStatus::Read) else {
+        return Err(PickedPluginPrepError::NoReadableFiles);
+    };
+    let safe_name = sanitize_picked_filename(&picked.name)
+        .filter(|n| n.to_ascii_lowercase().ends_with(".zip"))
+        .unwrap_or_else(|| "plugin.zip".to_owned());
+
+    let run_dir =
+        create_unique_picker_stage_dir(stage_root, "zip").map_err(PickedPluginPrepError::Io)?;
+    let zip_path = run_dir.join(safe_name);
+    nsh_music_core::settings::atomic_write_bytes(&zip_path, &picked.data).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        PickedPluginPrepError::Io(format!("failed to write {}: {e}", zip_path.display()))
+    })?;
+    Ok(zip_path)
+}
+
+/// Stages picked plugin files into either a sandbox temp `.zip` (when a `.zip`
+/// archive is selected without a loose `plugin.json`) or a fresh sandbox staging
+/// directory containing the sanitized loose plugin files (`plugin.json`, scripts,
+/// helper modules) for `PluginManager::stage_from_dir`.
+fn prepare_picked_plugin_for_staging_blocking(
+    files: &[PickedFile],
+    stage_root: &Path,
+) -> Result<StagedPickedPlugin, PickedPluginPrepError> {
+    if let Some(too_large) = files.iter().find(|f| f.status == PickedStatus::TooLarge) {
+        let name =
+            sanitize_picked_filename(&too_large.name).unwrap_or_else(|| too_large.name.clone());
+        return Err(PickedPluginPrepError::TooLarge(name));
+    }
+
+    let mut readable: Vec<(String, &[u8])> = Vec::new();
+    for file in files {
+        if file.status != PickedStatus::Read {
+            continue;
+        }
+        if let Some(mut safe_name) = sanitize_picked_filename(&file.name) {
+            if safe_name.eq_ignore_ascii_case("plugin.json") {
+                safe_name = "plugin.json".to_owned();
+            }
+            readable.push((safe_name, &file.data));
+        }
+    }
+
+    if readable.is_empty() {
+        return Err(PickedPluginPrepError::NoReadableFiles);
+    }
+
+    let has_plugin_json = readable.iter().any(|(name, _)| name == "plugin.json");
+    if !has_plugin_json
+        && let Some((zip_name, zip_bytes)) = readable
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase().ends_with(".zip"))
+    {
+        let run_dir =
+            create_unique_picker_stage_dir(stage_root, "zip").map_err(PickedPluginPrepError::Io)?;
+        let zip_path = run_dir.join(zip_name);
+        nsh_music_core::settings::atomic_write_bytes(&zip_path, zip_bytes).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            PickedPluginPrepError::Io(format!("failed to write {}: {e}", zip_path.display()))
+        })?;
+        return Ok(StagedPickedPlugin::Zip(zip_path));
+    }
+
+    // Reject duplicate basenames from flattened subdirectories instead of silently
+    // overwriting one module with another.
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(readable.len());
+    for (name, _) in &readable {
+        if !seen_lower.insert(name.to_ascii_lowercase()) {
+            return Err(PickedPluginPrepError::DuplicateFilenames(name.clone()));
+        }
+    }
+
+    let run_dir =
+        create_unique_picker_stage_dir(stage_root, "dir").map_err(PickedPluginPrepError::Io)?;
+    for (name, bytes) in readable {
+        let target = run_dir.join(&name);
+        nsh_music_core::settings::atomic_write_bytes(&target, bytes).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            PickedPluginPrepError::Io(format!("failed to write {}: {e}", target.display()))
+        })?;
+    }
+    Ok(StagedPickedPlugin::Dir(run_dir))
+}
+
 #[cfg(test)]
 fn sandbox_paths_from_root(root: &Path) -> StorageLayout {
     StorageLayout::sandbox(root)
@@ -8355,6 +9664,7 @@ impl AppStore {
             show_episodes_error: signal(None),
 
             settings: signal(settings),
+            local_scan_gen: signal(0),
             main_window_open: signal(true),
             main_window_focus_seq: signal(0),
             settings_window_open,
@@ -10502,5 +11812,678 @@ mod tests {
             .expect("upgrade retention assertions passed");
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_picked_file(name: &str, bytes: &[u8]) -> PickedFile {
+        let mut file = PickedFile::default();
+        file.name = name.to_owned();
+        file.data = nsh_core::ImageData::new(bytes.to_vec());
+        file.len = bytes.len() as u64;
+        file.status = PickedStatus::Read;
+        file
+    }
+
+    fn build_test_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, bytes) in entries {
+                writer.start_file(*name, opts).expect("start zip entry");
+                writer.write_all(bytes).expect("write zip entry");
+            }
+            writer.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn harmony_file_pick_requests_stay_under_ohos_100_char_filter_limit() {
+        let music_req = harmony_music_pick_request();
+        let plugin_folder_req = harmony_plugin_folder_pick_request();
+        let plugin_zip_req = harmony_plugin_zip_pick_request();
+
+        assert_eq!(music_req.limit, HARMONY_MUSIC_PICK_LIMIT);
+        assert_eq!(music_req.max_size, Some(HARMONY_PICKER_MAX_FILE_BYTES));
+        assert_eq!(plugin_folder_req.limit, HARMONY_PLUGIN_PICK_LIMIT);
+        assert_eq!(
+            plugin_folder_req.max_size,
+            Some(HARMONY_PICKER_MAX_FILE_BYTES)
+        );
+        assert_eq!(plugin_zip_req.limit, 1);
+        assert_eq!(plugin_zip_req.max_size, Some(HARMONY_PICKER_MAX_FILE_BYTES));
+
+        for (label, req) in [
+            ("music", music_req),
+            ("plugin_folder", plugin_folder_req),
+            ("plugin_zip", plugin_zip_req),
+        ] {
+            assert!(!req.filters.is_empty(), "{label} must declare a filter");
+            for f in &req.filters {
+                let suffixes: Vec<String> =
+                    f.extensions.iter().map(|ext| format!(".{ext}")).collect();
+                let serialized = format!("{}|{}", f.name, suffixes.join(","));
+                assert!(
+                    serialized.len() <= 100,
+                    "{label} HarmonyOS fileSuffixFilters string exceeds 100 chars ({}): {serialized}",
+                    serialized.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_picked_filename_strips_traversal_controls_and_invalid_names() {
+        assert_eq!(
+            sanitize_picked_filename("../evil.mp3").as_deref(),
+            Some("evil.mp3")
+        );
+        assert_eq!(
+            sanitize_picked_filename("..\\..\\secret\\song.flac").as_deref(),
+            Some("song.flac")
+        );
+        assert_eq!(
+            sanitize_picked_filename("track\0\r\n.mp3").as_deref(),
+            Some("track.mp3")
+        );
+        assert_eq!(
+            sanitize_picked_filename("a..b:c*?.mp3").as_deref(),
+            Some("a_b_c__.mp3")
+        );
+        assert_eq!(
+            sanitize_picked_filename("Song..mp3").as_deref(),
+            Some("Song.mp3")
+        );
+        assert_eq!(
+            sanitize_picked_filename("Song...flac").as_deref(),
+            Some("Song_.flac")
+        );
+        assert_eq!(
+            sanitize_picked_filename("Song.Lrc").as_deref(),
+            Some("Song.lrc")
+        );
+        assert_eq!(
+            sanitize_picked_filename("Song.LRC").as_deref(),
+            Some("Song.lrc")
+        );
+        assert_eq!(
+            sanitize_picked_filename("夜曲 - 周杰伦.flac").as_deref(),
+            Some("夜曲 - 周杰伦.flac")
+        );
+
+        // Long stems paired across different extension lengths (.flac vs .lrc) MUST truncate identically.
+        let long_ascii = "a".repeat(196);
+        let flac_name = sanitize_picked_filename(&format!("{long_ascii}.flac")).unwrap();
+        let lrc_name = sanitize_picked_filename(&format!("{long_ascii}.Lrc")).unwrap();
+        assert_eq!(
+            split_stem_and_ext(&flac_name).unwrap().0,
+            split_stem_and_ext(&lrc_name).unwrap().0
+        );
+        assert_eq!(split_stem_and_ext(&lrc_name).unwrap().1, "lrc");
+
+        let long_cjk = "音".repeat(70); // 210 UTF-8 bytes
+        let cjk_flac = sanitize_picked_filename(&format!("{long_cjk}.flac")).unwrap();
+        let cjk_lrc = sanitize_picked_filename(&format!("{long_cjk}.lrc")).unwrap();
+        assert_eq!(
+            split_stem_and_ext(&cjk_flac).unwrap().0,
+            split_stem_and_ext(&cjk_lrc).unwrap().0
+        );
+
+        for invalid in ["", ".", "..", "...", "foo/bar/..", "dir/", "\0\r\n"] {
+            assert_eq!(
+                sanitize_picked_filename(invalid),
+                None,
+                "expected None for invalid filename {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_picked_music_files_handles_audio_lrc_pairing_collisions_zip_and_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-picked-import-test-{}-{}",
+            std::process::id(),
+            PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dest = root.join("downloads").join("imported");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Audio + matching .Lrc (mixed case canonicalized to .lrc) + path traversal filename.
+        let batch1 = vec![
+            make_picked_file("alpha.wav", b"AUDIO-V1"),
+            make_picked_file("alpha.Lrc", b"[00:01.00]Lyrics V1"),
+            make_picked_file("../evil.mp3", b"EVIL-SAFE"),
+            make_picked_file("Song..mp3", b"DOTS-AUDIO"),
+        ];
+        let rep1 = import_picked_music_files_blocking(&batch1, &dest).expect("batch1 import");
+        assert_eq!(rep1.imported_audio, 3);
+        assert_eq!(rep1.imported_lyrics, 1);
+        assert!(rep1.skipped_too_large.is_empty());
+        assert!(rep1.errors.is_empty());
+        assert_eq!(std::fs::read(dest.join("alpha.wav")).unwrap(), b"AUDIO-V1");
+        assert_eq!(
+            std::fs::read(dest.join("alpha.lrc")).unwrap(),
+            b"[00:01.00]Lyrics V1"
+        );
+        assert_eq!(std::fs::read(dest.join("evil.mp3")).unwrap(), b"EVIL-SAFE");
+        assert_eq!(std::fs::read(dest.join("Song.mp3")).unwrap(), b"DOTS-AUDIO");
+        assert!(!root.join("evil.mp3").exists());
+
+        // 2. Re-importing identical content reuses existing files without creating duplicates.
+        let rep_dup = import_picked_music_files_blocking(
+            &[
+                make_picked_file("alpha.wav", b"AUDIO-V1"),
+                make_picked_file("alpha.lrc", b"[00:01.00]Lyrics V1"),
+            ],
+            &dest,
+        )
+        .expect("identical re-import");
+        assert_eq!(rep_dup.imported_audio, 1);
+        assert_eq!(rep_dup.imported_lyrics, 1);
+        assert!(!dest.join("alpha (1).wav").exists());
+        assert!(!dest.join("alpha (1).lrc").exists());
+
+        // 3. Different content with same basename disambiguates BOTH audio & paired .lrc together.
+        let rep_collision = import_picked_music_files_blocking(
+            &[
+                make_picked_file("alpha.wav", b"AUDIO-V2-DIFFERENT"),
+                make_picked_file("alpha.lrc", b"[00:02.00]Lyrics V2"),
+            ],
+            &dest,
+        )
+        .expect("collision import");
+        assert_eq!(rep_collision.imported_audio, 1);
+        assert_eq!(rep_collision.imported_lyrics, 1);
+        assert_eq!(std::fs::read(dest.join("alpha.wav")).unwrap(), b"AUDIO-V1");
+        assert_eq!(
+            std::fs::read(dest.join("alpha.lrc")).unwrap(),
+            b"[00:01.00]Lyrics V1"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("alpha (1).wav")).unwrap(),
+            b"AUDIO-V2-DIFFERENT"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("alpha (1).lrc")).unwrap(),
+            b"[00:02.00]Lyrics V2"
+        );
+
+        // 3b. Cross-codec collision on the UNNUMBERED stem:
+        // Existing `Hero.flac` + `Hero.lrc` MUST NOT have `Hero.lrc` overwritten when importing
+        // `Hero.mp3` + `Hero.lrc` — the new pair must allocate `Hero (1).mp3` + `Hero (1).lrc`.
+        let rep_hero_flac = import_picked_music_files_blocking(
+            &[
+                make_picked_file("Hero.flac", b"HERO-FLAC"),
+                make_picked_file("Hero.lrc", b"[00:01.00]FLAC Lyrics"),
+            ],
+            &dest,
+        )
+        .expect("hero flac");
+        assert_eq!(rep_hero_flac.imported_audio, 1);
+        assert_eq!(rep_hero_flac.imported_lyrics, 1);
+
+        let rep_hero_mp3 = import_picked_music_files_blocking(
+            &[
+                make_picked_file("Hero.mp3", b"HERO-MP3"),
+                make_picked_file("Hero.lrc", b"[00:01.00]MP3 Lyrics"),
+            ],
+            &dest,
+        )
+        .expect("hero mp3 cross-codec collision");
+        assert_eq!(rep_hero_mp3.imported_audio, 1);
+        assert_eq!(rep_hero_mp3.imported_lyrics, 1);
+        assert_eq!(std::fs::read(dest.join("Hero.flac")).unwrap(), b"HERO-FLAC");
+        assert_eq!(
+            std::fs::read(dest.join("Hero.lrc")).unwrap(),
+            b"[00:01.00]FLAC Lyrics"
+        );
+        assert!(!dest.join("Hero.mp3").exists());
+        assert_eq!(
+            std::fs::read(dest.join("Hero (1).mp3")).unwrap(),
+            b"HERO-MP3"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("Hero (1).lrc")).unwrap(),
+            b"[00:01.00]MP3 Lyrics"
+        );
+
+        // 3c. Multiple colliding pairs in a SINGLE batch stay independently paired.
+        let rep_multi_pair = import_picked_music_files_blocking(
+            &[
+                make_picked_file("twin.mp3", b"TWIN-AUDIO-1"),
+                make_picked_file("twin.lrc", b"[00:01.00]TWIN-1"),
+                make_picked_file("twin.mp3", b"TWIN-AUDIO-2"),
+                make_picked_file("twin.lrc", b"[00:01.00]TWIN-2"),
+            ],
+            &dest,
+        )
+        .expect("multi-pair batch");
+        assert_eq!(rep_multi_pair.imported_audio, 2);
+        assert_eq!(rep_multi_pair.imported_lyrics, 2);
+        assert_eq!(
+            std::fs::read(dest.join("twin.mp3")).unwrap(),
+            b"TWIN-AUDIO-1"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("twin.lrc")).unwrap(),
+            b"[00:01.00]TWIN-1"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("twin (1).mp3")).unwrap(),
+            b"TWIN-AUDIO-2"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("twin (1).lrc")).unwrap(),
+            b"[00:01.00]TWIN-2"
+        );
+
+        // 3d. Long-stem audio + .Lrc stay paired on the same truncated stem.
+        let long_stem = "L".repeat(196);
+        let rep_long = import_picked_music_files_blocking(
+            &[
+                make_picked_file(&format!("{long_stem}.flac"), b"LONG-FLAC"),
+                make_picked_file(&format!("{long_stem}.Lrc"), b"[00:01.00]LONG-LRC"),
+            ],
+            &dest,
+        )
+        .expect("long stem pair");
+        assert_eq!(rep_long.imported_audio, 1);
+        assert_eq!(rep_long.imported_lyrics, 1);
+        let trunc_stem = "L".repeat(MAX_PICKED_STEM_BYTES);
+        assert_eq!(
+            std::fs::read(dest.join(format!("{trunc_stem}.flac"))).unwrap(),
+            b"LONG-FLAC"
+        );
+        assert_eq!(
+            std::fs::read(dest.join(format!("{trunc_stem}.lrc"))).unwrap(),
+            b"[00:01.00]LONG-LRC"
+        );
+
+        // 4. Streaming ZIP extraction (> 64 KiB chunk size), junk ignore, deduplication on re-import,
+        //    and zero leftover temp files.
+        let large_flac = vec![0x5Au8; STREAM_COMPARE_CHUNK_BYTES + 4096];
+        let good_zip = build_test_zip_bytes(&[
+            ("album/01.flac", &large_flac),
+            ("album/01.Lrc", b"[00:00.50]Zip Lyric"),
+            ("__MACOSX/album/._01.flac", b"JUNK"),
+            (".DS_Store", b"JUNK"),
+            ("album/readme.txt", b"not audio"),
+        ]);
+        let rep_zip = import_picked_music_files_blocking(
+            &[make_picked_file("my-album.zip", &good_zip)],
+            &dest,
+        )
+        .expect("zip import");
+        assert_eq!(rep_zip.imported_audio, 1);
+        assert_eq!(rep_zip.imported_lyrics, 1);
+        assert_eq!(rep_zip.extracted_archives, 1);
+        assert!(rep_zip.errors.is_empty());
+        let album_dir = dest.join("my-album").join("album");
+        assert_eq!(
+            std::fs::read(album_dir.join("01.flac")).unwrap(),
+            large_flac
+        );
+        assert_eq!(
+            std::fs::read(album_dir.join("01.lrc")).unwrap(),
+            b"[00:00.50]Zip Lyric"
+        );
+        assert!(!dest.join("my-album").join("__MACOSX").exists());
+        assert!(!album_dir.join("readme.txt").exists());
+
+        // Re-importing the exact same ZIP reuses via streaming compare without duplicates or temp files.
+        let rep_zip_again = import_picked_music_files_blocking(
+            &[make_picked_file("my-album.zip", &good_zip)],
+            &dest,
+        )
+        .expect("zip re-import");
+        assert_eq!(rep_zip_again.imported_audio, 1);
+        assert_eq!(rep_zip_again.imported_lyrics, 1);
+        assert!(!album_dir.join("01 (1).flac").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&album_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover temp files: {leftovers:?}"
+        );
+
+        // 5. Zip-slip archive is rejected cleanly without writing outside dest_dir.
+        let evil_zip = build_test_zip_bytes(&[("../escaped.mp3", b"NOPE")]);
+        let rep_evil =
+            import_picked_music_files_blocking(&[make_picked_file("evil.zip", &evil_zip)], &dest)
+                .expect("zip-slip handled");
+        assert_eq!(rep_evil.imported_audio, 0);
+        assert!(!rep_evil.errors.is_empty());
+        assert!(!dest.join("escaped.mp3").exists());
+        assert!(!root.join("escaped.mp3").exists());
+
+        // 6. Zip uncompressed size cap rejects oversized entries and cleans up temp file.
+        let big_zip = build_test_zip_bytes(&[("song.mp3", &[7u8; 512])]);
+        let mut cap_report = ImportedMusicReport::default();
+        let cap_err = extract_music_zip_with_limits(
+            "big.zip",
+            &big_zip,
+            &dest,
+            MusicZipLimits {
+                max_entries: 10,
+                max_entry_bytes: 128,
+                max_total_bytes: 256,
+                max_depth: 4,
+            },
+            &mut cap_report,
+        );
+        assert!(cap_err.is_err(), "expected size-cap rejection");
+        if dest.join("big").is_dir() {
+            let tmp_leftovers: Vec<_> = std::fs::read_dir(dest.join("big"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(tmp_leftovers.is_empty(), "temp file leaked on cap failure");
+        }
+
+        // 7. TooLarge & unsupported-only picks are reported accurately.
+        let rep_bad = import_picked_music_files_blocking(
+            &[
+                PickedFile::too_large("huge.flac", "audio/flac", 999_999_999),
+                make_picked_file("notes.txt", b"hello"),
+                make_picked_file("cover.png", b"png"),
+            ],
+            &dest,
+        )
+        .expect("too large & unsupported");
+        assert_eq!(rep_bad.imported_audio, 0);
+        assert_eq!(rep_bad.imported_lyrics, 0);
+        assert_eq!(rep_bad.skipped_too_large, vec!["huge.flac"]);
+        assert_eq!(rep_bad.skipped_unsupported, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_picked_plugin_for_staging_handles_zip_loose_files_sanitization_and_too_large() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-picked-plugin-test-{}-{}",
+            std::process::id(),
+            PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let stage_root = root.join("stage");
+        let plugins_dir = root.join("plugins");
+        let plugin_data = root.join("plugin-data");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mgr = PluginManager::new(&plugins_dir, &plugin_data).expect("plugin manager");
+        let manifest_json = br#"{
+            "id": "picked-demo",
+            "name": "Picked Demo",
+            "version": "1.0.0",
+            "entry": "index.js"
+        }"#;
+        let entry_js = br#"export function getHome() { return { sections: [] }; }"#;
+        let plugin_zip = build_test_zip_bytes(&[
+            ("picked-demo/plugin.json", manifest_json),
+            ("picked-demo/index.js", entry_js),
+        ]);
+
+        // 1. Single ZIP passed to folder-picker helper routes to StagedPickedPlugin::Zip and stages cleanly.
+        let staged_zip = prepare_picked_plugin_for_staging_blocking(
+            &[make_picked_file("../picked-demo.zip", &plugin_zip)],
+            &stage_root,
+        )
+        .expect("stage zip from folder flow");
+        match staged_zip {
+            StagedPickedPlugin::Zip(path) => {
+                assert!(path.starts_with(&stage_root));
+                assert_eq!(path.file_name().unwrap(), "picked-demo.zip");
+                let pending = mgr.stage_from_zip(&path).expect("PluginManager stages zip");
+                assert_eq!(pending.id, "picked-demo");
+                mgr.cancel_staged(&pending);
+            }
+            other => panic!("expected Zip staging, got {other:?}"),
+        }
+
+        // 2. Multi-file loose plugin selection canonicalizes `Plugin.JSON` -> `plugin.json` and stages.
+        let staged_dir = prepare_picked_plugin_for_staging_blocking(
+            &[
+                make_picked_file("../dir/Plugin.JSON", manifest_json),
+                make_picked_file("nested\\index.js", entry_js),
+            ],
+            &stage_root,
+        )
+        .expect("stage loose plugin files");
+        match staged_dir {
+            StagedPickedPlugin::Dir(dir) => {
+                assert!(dir.starts_with(&stage_root));
+                assert!(dir.join("plugin.json").is_file());
+                assert!(dir.join("index.js").is_file());
+                let pending = mgr
+                    .stage_from_dir(&dir)
+                    .expect("PluginManager stages loose dir");
+                assert_eq!(pending.id, "picked-demo");
+                mgr.cancel_staged(&pending);
+            }
+            other => panic!("expected Dir staging, got {other:?}"),
+        }
+
+        // 2b. Duplicate sanitized basenames (including case collisions) are rejected explicitly.
+        assert_eq!(
+            prepare_picked_plugin_for_staging_blocking(
+                &[
+                    make_picked_file("plugin.json", manifest_json),
+                    make_picked_file("a/helper.js", b"a"),
+                    make_picked_file("b/helper.js", b"b"),
+                ],
+                &stage_root,
+            ),
+            Err(PickedPluginPrepError::DuplicateFilenames(
+                "helper.js".to_owned()
+            ))
+        );
+        assert_eq!(
+            prepare_picked_plugin_for_staging_blocking(
+                &[
+                    make_picked_file("plugin.json", manifest_json),
+                    make_picked_file("index.js", entry_js),
+                    make_picked_file("Index.js", entry_js),
+                ],
+                &stage_root,
+            ),
+            Err(PickedPluginPrepError::DuplicateFilenames(
+                "Index.js".to_owned()
+            ))
+        );
+
+        // 3. Dedicated ZIP staging helper writes sandbox temp zip and stages cleanly.
+        let zip_path = prepare_picked_plugin_zip_blocking(
+            &[make_picked_file("archive.zip", &plugin_zip)],
+            &stage_root,
+        )
+        .expect("stage zip helper");
+        assert!(zip_path.starts_with(&stage_root));
+        let pending = mgr.stage_from_zip(&zip_path).expect("stage zip helper ok");
+        assert_eq!(pending.id, "picked-demo");
+        mgr.cancel_staged(&pending);
+
+        // 4. TooLarge returns PickedPluginPrepError::TooLarge in both helpers.
+        let too_large = vec![PickedFile::too_large(
+            "massive.zip",
+            "application/zip",
+            600 * 1024 * 1024,
+        )];
+        assert_eq!(
+            prepare_picked_plugin_for_staging_blocking(&too_large, &stage_root),
+            Err(PickedPluginPrepError::TooLarge("massive.zip".to_owned()))
+        );
+        assert_eq!(
+            prepare_picked_plugin_zip_blocking(&too_large, &stage_root),
+            Err(PickedPluginPrepError::TooLarge("massive.zip".to_owned()))
+        );
+
+        // 5. Invalid/empty picks return NoReadableFiles.
+        assert_eq!(
+            prepare_picked_plugin_for_staging_blocking(
+                &[make_picked_file("..", b"x")],
+                &stage_root
+            ),
+            Err(PickedPluginPrepError::NoReadableFiles)
+        );
+        assert_eq!(
+            prepare_picked_plugin_zip_blocking(&[], &stage_root),
+            Err(PickedPluginPrepError::NoReadableFiles)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recursive_cache_dir_bytes_and_clear_remove_nested_picker_stage_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-cache-recursive-test-{}-{}",
+            std::process::id(),
+            PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let catalog_dir = root.join("catalog-cache");
+        let nested_stage = catalog_dir.join("plugin-picker-stage").join("dir-1");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&nested_stage).unwrap();
+        std::fs::write(catalog_dir.join("snap.json"), b"12345").unwrap();
+        std::fs::write(nested_stage.join("plugin.json"), b"abcdefghij").unwrap();
+
+        assert_eq!(dir_file_bytes(&catalog_dir), 15);
+        clear_dir_files(&catalog_dir);
+        assert_eq!(dir_file_bytes(&catalog_dir), 0);
+        assert!(!catalog_dir.join("plugin-picker-stage").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[component]
+    fn LocalRefreshAndStageCleanupTestApp() -> impl IntoElement {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-music-local-refresh-and-stage-cleanup-{}-{}",
+            std::process::id(),
+            PICKER_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = AppStore::new_isolated_for_test(&root);
+
+        // 1. `finish_local_scan_refresh` bumps `local_scan_gen` and invalidates only local lyrics cache.
+        assert_eq!(store.local_scan_gen.get_untracked(), 0);
+        store.lyrics_cache.with(|c| {
+            c.insert(
+                (LocalMusicSource::SOURCE_ID.to_owned(), "t1".to_owned()),
+                (ParsedLyrics::default(), "local".to_owned()),
+            );
+            c.insert(
+                ("remote-plugin".to_owned(), "t2".to_owned()),
+                (ParsedLyrics::default(), "remote".to_owned()),
+            );
+        });
+        store.finish_local_scan_refresh();
+        assert_eq!(store.local_scan_gen.get_untracked(), 1);
+        store.lyrics_cache.with(|c| {
+            assert!(
+                c.get(&(LocalMusicSource::SOURCE_ID.to_owned(), "t1".to_owned()))
+                    .is_none(),
+                "local lyrics cache entry must be invalidated on rescan"
+            );
+            assert!(
+                c.get(&("remote-plugin".to_owned(), "t2".to_owned()))
+                    .is_some(),
+                "remote plugin lyrics cache entry must remain untouched"
+            );
+        });
+
+        // 2. When `plugin_busy` is already true, `stage_*_with_cleanup` immediately removes temp stage dir.
+        let busy_zip_dir = store.plugin_picker_stage_root().join("zip-busy-temp");
+        std::fs::create_dir_all(&busy_zip_dir).unwrap();
+        let busy_zip = busy_zip_dir.join("plugin.zip");
+        std::fs::write(&busy_zip, b"PK").unwrap();
+        store.plugin_busy.set(true);
+        store.stage_zip_plugin_with_cleanup(busy_zip, Some(busy_zip_dir.clone()));
+        assert!(
+            !busy_zip_dir.exists(),
+            "temp zip staging dir must be removed immediately even when plugin_busy skips staging"
+        );
+        store.plugin_busy.set(false);
+
+        // 3. Real async `stage_local_plugin_dir_with_cleanup` opens ConfirmPluginInstall and removes
+        //    its temporary `plugin-picker-stage` directory immediately after staging completes.
+        let manifest_json = br#"{
+            "id": "cleanup-demo",
+            "name": "Cleanup Demo",
+            "version": "1.0.0",
+            "entry": "index.js"
+        }"#;
+        let entry_js = br#"export function getHome() { return { sections: [] }; }"#;
+        let StagedPickedPlugin::Dir(temp_dir) = prepare_picked_plugin_for_staging_blocking(
+            &[
+                make_picked_file("Plugin.JSON", manifest_json),
+                make_picked_file("index.js", entry_js),
+            ],
+            &store.plugin_picker_stage_root(),
+        )
+        .expect("stage loose files") else {
+            panic!("expected Dir staging");
+        };
+        assert!(temp_dir.is_dir());
+        let check_dir = temp_dir.clone();
+        store.stage_local_plugin_dir_with_cleanup(temp_dir.clone(), Some(temp_dir));
+
+        let done = signal(false);
+        let root_cleanup = root.clone();
+        effect(move || {
+            let pending = store.active_modal.with(|m| match m {
+                ActiveModal::ConfirmPluginInstall { pending } if pending.id == "cleanup-demo" => {
+                    Some(pending.clone())
+                }
+                _ => None,
+            });
+            if let Some(pending) = pending
+                && !done.get_untracked()
+            {
+                assert!(
+                    !check_dir.exists(),
+                    "temporary plugin-picker-stage dir must be cleaned up immediately after staging"
+                );
+                store.cancel_plugin_install(pending);
+                store.audio.with(|a| a.shutdown());
+                let _ = std::fs::remove_dir_all(&root_cleanup);
+                done.set(true);
+            }
+        });
+
+        view().w(px(120.0)).h(px(40.0)).child(when(
+            move || done.get(),
+            || {
+                view()
+                    .test_id("local-refresh-and-stage-cleanup-ok")
+                    .child(text("ok"))
+            },
+        ))
+    }
+
+    #[test]
+    fn finish_local_scan_refresh_and_stage_cleanup_behave_cleanly() {
+        let viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(400.0),
+            nsh_core::geometry::Points(300.0),
+        );
+        let app_root = nsh_engine::Root::of::<LocalRefreshAndStageCleanupTestApp>()
+            .tokens(crate::app_tokens())
+            .app_id("com.richerfu.nshmusic.local_refresh_cleanup_test");
+        let mut config = nsh_engine::EngineConfig::new(app_root);
+        config.viewport = viewport;
+        config.environment = nsh_engine::Environment {
+            window: viewport,
+            ..nsh_engine::Environment::default()
+        };
+
+        let mut app = nsh_testing::Headless::start(config)
+            .expect("headless local refresh & stage cleanup test starts");
+        app.wait_for("id:local-refresh-and-stage-cleanup-ok")
+            .expect("local refresh and stage cleanup assertions passed");
     }
 }
