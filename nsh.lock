@@ -3,10 +3,10 @@
   "packages": [
     {
       "name": "nsh-platform-harmonyos",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "source": "crates.io",
-      "checksum": "sha256-fc68bb77d443362e7acadc304bc28e1c919d0c39b6b47f8fd0ba5950557ef70d",
-      "dir": "nsh-platform-harmonyos/0.9.0",
+      "checksum": "sha256-bd0333d1dd36e0305917c259fc508ae04d18e05ebca6312403a2f98b19024014",
+      "dir": "nsh-platform-harmonyos/0.9.1",
       "platform": "harmonyos"
     }
   ]

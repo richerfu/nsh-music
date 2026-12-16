@@ -12,16 +12,40 @@ use crate::{
     ui::{
         Icon,
         controls::source_pill,
-        theme::{DeviceForm, layout},
+        theme::{self, DeviceForm, layout},
     },
 };
 use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
 use nsh_music_core::model::NavItem;
 
+/// Transparent window-drag band covering the reserved desktop hidden-titlebar
+/// region (`y = 0..title_bar().top`, inset horizontally past native traffic
+/// lights / caption buttons) when a Desktop window is resized to compact Pad or
+/// Phone form factor.
+pub(crate) fn desktop_title_bar_drag_strip() -> impl IntoElement {
+    desktop_title_bar_drag_strip_with_id("compact-window-drag-strip")
+}
+
+pub(crate) fn desktop_title_bar_drag_strip_with_id(test_id: &'static str) -> impl IntoElement {
+    when(
+        move || os().is_desktop() && nsh_core::element::desktop::title_bar().top.0 > 0.0,
+        move || {
+            view()
+                .test_id(test_id)
+                .absolute()
+                .top_0()
+                .left(move || px(nsh_core::element::desktop::title_bar().left.0))
+                .right(move || px(nsh_core::element::desktop::title_bar().right.0))
+                .h(move || px(nsh_core::element::desktop::title_bar().top.0))
+                .window_drag(true)
+        },
+    )
+}
+
 fn can_pin_sidebar() -> bool {
-    let insets = safe_area();
-    window().width.0 - insets.left.0 - insets.right.0 >= layout::PAD_SIDEBAR + layout::MIN_PAD_WIDTH
+    let insets = theme::chrome_safe_area();
+    window().width.0 - insets.left - insets.right >= layout::PAD_SIDEBAR + layout::MIN_PAD_WIDTH
 }
 
 fn pad_sidebar_expanded(store: AppStore) -> bool {
@@ -30,7 +54,7 @@ fn pad_sidebar_expanded(store: AppStore) -> bool {
 
 /// Both the grid and track columns use the width that remains after navigation.
 pub(crate) fn workspace_width(store: AppStore, form: DeviceForm) -> f32 {
-    let insets = safe_area();
+    let insets = theme::chrome_safe_area();
     let width = window().width.0;
     if form.is_desktop() {
         return width
@@ -45,7 +69,7 @@ pub(crate) fn workspace_width(store: AppStore, form: DeviceForm) -> f32 {
         DeviceForm::Pad { landscape: true } => layout::PAD_RAIL,
         _ => 0.0,
     };
-    width - insets.left.0 - insets.right.0 - nav
+    width - insets.left - insets.right - nav
 }
 
 fn source_switcher(store: AppStore) -> ButtonElement {

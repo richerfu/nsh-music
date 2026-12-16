@@ -394,16 +394,55 @@ pub fn settings_window_content(store: AppStore) -> View {
 fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
     let filter_query = signal(String::new());
     let selected_plugin = signal(None::<String>);
+    let has_left_rail = matches!(form, DeviceForm::Pad { landscape: true });
 
-    let mut sidebar = view()
+    let mut nav_items = view().w_full().gap_1p5().pb(move || {
+        let kb = keyboard_height().0;
+        if kb > safe_area().bottom.0 + 24.0 {
+            px(20.0 + kb)
+        } else {
+            let base = if theme::is_harmony_mobile() {
+                14.0
+            } else {
+                20.0
+            };
+            px(base + theme::bottom_chrome_inset())
+        }
+    });
+
+    for section in SettingsSection::ALL {
+        nav_items = nav_items.child(settings_nav_item(
+            store,
+            section,
+            filter_query,
+            selected_plugin,
+            true,
+        ));
+    }
+
+    let sidebar = view()
         .test_id("settings-sidebar")
-        .w(move || px(220.0 + safe_area().left.0))
+        .w(move || {
+            px(220.0
+                + if has_left_rail {
+                    0.0
+                } else {
+                    theme::chrome_safe_area().left
+                })
+        })
         .h_full()
+        .min_h(px(0.0))
         .flex_shrink_0()
-        .pl(move || px(12.0 + safe_area().left.0))
+        .pl(move || {
+            px(12.0
+                + if has_left_rail {
+                    0.0
+                } else {
+                    theme::chrome_safe_area().left
+                })
+        })
         .pr_3()
         .pt_4()
-        .pb(px(20.0))
         .gap_1p5()
         .bg(theme::sidebar)
         .border_r_1()
@@ -422,17 +461,16 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
                 .w_full()
                 .pb_2()
                 .child(settings_search_field(store, filter_query, true)),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                .keyboard_taps(KeyboardTaps::Handled)
+                .child(nav_items),
         );
-
-    for section in SettingsSection::ALL {
-        sidebar = sidebar.child(settings_nav_item(
-            store,
-            section,
-            filter_query,
-            selected_plugin,
-            true,
-        ));
-    }
 
     let detail_pane = view()
         .test_id("settings-detail-pane")
@@ -447,17 +485,23 @@ fn pad_settings_split(store: AppStore, form: DeviceForm) -> View {
                 .keyboard_taps(KeyboardTaps::Handled)
                 .child(
                     view()
+                        .test_id("settings-detail-content")
                         .w_full()
                         .max_w(px(820.0))
                         .pl_6()
-                        .pr(move || px(24.0 + safe_area().right.0))
+                        .pr(move || px(24.0 + theme::chrome_safe_area().right))
                         .pt_5()
                         .pb(move || {
                             let kb = keyboard_height().0;
                             if kb > safe_area().bottom.0 + 24.0 {
                                 px(24.0 + kb)
                             } else {
-                                px(24.0)
+                                let base = if theme::is_harmony_mobile() {
+                                    16.0
+                                } else {
+                                    24.0
+                                };
+                                px(base + theme::bottom_chrome_inset())
                             }
                         })
                         .gap_5()
@@ -6475,11 +6519,20 @@ pub fn web_sign_in_modal(
         .w_full()
         .h(move || {
             if is_phone {
-                px(if keyboard_height().0 > safe_area().bottom.0 + 20.0 {
-                    120.0
+                let kb = keyboard_height().0;
+                if kb > 0.5 {
+                    let win_h = window().height.0;
+                    let top_inset = theme::top_chrome_inset();
+                    let lift = kb.max(theme::bottom_chrome_inset());
+                    let reserve = if allow_manual_cookie || web_unavailable.get() {
+                        240.0
+                    } else {
+                        130.0
+                    };
+                    px((win_h - top_inset - lift - reserve).clamp(96.0, 260.0))
                 } else {
-                    290.0
-                })
+                    px(290.0)
+                }
             } else {
                 px(420.0)
             }
@@ -6556,7 +6609,7 @@ pub fn web_sign_in_modal(
         .w_full()
         .gap(px(if is_phone { 10.0 } else { 14.0 }))
         .child(when(
-            move || !is_phone || keyboard_height().0 <= safe_area().bottom.0 + 20.0,
+            move || !is_phone || keyboard_height().0 <= 0.5,
             build_hint_bar,
         ))
         .child(web_box)

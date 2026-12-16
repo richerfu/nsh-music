@@ -55,6 +55,7 @@ pub fn pad_shell(store: AppStore, landscape: bool) -> View {
         } else {
             "shell-pad-portrait"
         })
+        .relative()
         .flex_1()
         .w_full()
         .h_full()
@@ -65,6 +66,7 @@ pub fn pad_shell(store: AppStore, landscape: bool) -> View {
         } else {
             pad_portrait_body(store, form, kb_open)
         })
+        .child(super::desktop_title_bar_drag_strip())
         .child(pad_drawer_sheet(store))
 }
 
@@ -79,7 +81,7 @@ fn pad_landscape_body(store: AppStore, form: DeviceForm, kb_open: Memo<bool>) ->
             view()
                 .test_id("pad-navigation")
                 .w(move || {
-                    px(safe_area().left.0
+                    px(theme::chrome_safe_area().left
                         + if expanded.get() {
                             PAD_SIDEBAR
                         } else {
@@ -133,9 +135,23 @@ fn pad_left_rail(store: AppStore) -> View {
         .w_full()
         .flex_shrink_0()
         .h_full()
-        .pt(move || px(theme::top_chrome_inset() + 10.0))
-        .pb(move || px(safe_area().bottom.0 + 12.0))
-        .pl(move || px(safe_area().left.0 + 8.0))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() {
+                6.0
+            } else {
+                10.0
+            };
+            px(theme::top_chrome_inset() + extra)
+        })
+        .pb(move || {
+            let extra = if theme::is_harmony_mobile() {
+                8.0
+            } else {
+                12.0
+            };
+            px(theme::bottom_chrome_inset() + extra)
+        })
+        .pl(move || px(theme::chrome_safe_area().left + 8.0))
         .pr_2()
         .items_center()
         .justify_between()
@@ -357,16 +373,19 @@ fn pad_top_bar(store: AppStore, show_drawer_btn: bool) -> View {
         .test_id("pad-top-bar")
         .w_full()
         .flex_shrink_0()
-        .pt(move || px(theme::top_chrome_inset() + 8.0))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() { 4.0 } else { 8.0 };
+            px(theme::top_chrome_inset() + extra)
+        })
         .pb_2()
         .pl(move || {
             if show_drawer_btn {
-                px(safe_area().left.0 + 16.0)
+                px(theme::chrome_safe_area().left + 16.0)
             } else {
                 px(16.0)
             }
         })
-        .pr(move || px(safe_area().right.0 + 16.0))
+        .pr(move || px(theme::chrome_safe_area().right + 16.0))
         .flex_row()
         .items_center()
         .justify_between()
@@ -548,12 +567,19 @@ fn pad_floating_player_dock(store: AppStore, has_left_rail: bool) -> View {
             if has_left_rail {
                 px(16.0)
             } else {
-                px(safe_area().left.0 + 16.0)
+                px(theme::chrome_safe_area().left + 16.0)
             }
         })
-        .pr(move || px(safe_area().right.0 + 16.0))
+        .pr(move || px(theme::chrome_safe_area().right + 16.0))
         .pt_1()
-        .pb(move || px(safe_area().bottom.0 + 12.0))
+        .pb(move || {
+            let extra = if theme::is_harmony_mobile() {
+                6.0
+            } else {
+                12.0
+            };
+            px(theme::bottom_chrome_inset() + extra)
+        })
         .flex_shrink_0()
         .child(
             Elevated::elevation(
@@ -801,7 +827,7 @@ fn pad_drawer_sheet(store: AppStore) -> impl IntoElement {
         })
         .backdrop_style(|s| s.bg(theme::scrim))
         .popup_style(|s| {
-            s.w(move || px(284.0 + safe_area().left.0))
+            s.w(move || px(284.0 + theme::chrome_safe_area().left))
                 .h_full()
                 .bg(theme::sidebar)
                 .border_r_1()
@@ -819,9 +845,23 @@ fn pad_navigation_panel(store: AppStore, pinned: bool) -> View {
         .test_id(if pinned { "pad-sidebar" } else { "pad-drawer" })
         .flex_1()
         .w_full()
-        .pt(move || px(theme::top_chrome_inset() + 16.0))
-        .pb(move || px(safe_area().bottom.0 + 16.0))
-        .pl(move || px(safe_area().left.0 + 12.0))
+        .pt(move || {
+            let extra = if theme::is_harmony_mobile() {
+                10.0
+            } else {
+                16.0
+            };
+            px(theme::top_chrome_inset() + extra)
+        })
+        .pb(move || {
+            let extra = if theme::is_harmony_mobile() {
+                10.0
+            } else {
+                16.0
+            };
+            px(theme::bottom_chrome_inset() + extra)
+        })
+        .pl(move || px(theme::chrome_safe_area().left + 12.0))
         .pr_3()
         .gap_3()
         .child(

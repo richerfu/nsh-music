@@ -33,7 +33,7 @@ nsh-platform-windows = { version = "0.9", default-features = false, features = [
   "net",
   "webp",
 ] }
-nsh-platform-harmonyos = { version = "0.9", default-features = false }
+nsh-platform-harmonyos = { version = "0.9.1", default-features = false }
 
 nsh-music-platforms = { path = "platforms" }
 nsh-music-core = { path = "crates/nsh-music-core" }
@@ -120,7 +120,7 @@ path = "src/main.rs"
 
 [features]
 default = ["update"]
-update = ["dep:zip"]
+update = []
 
 [dependencies]
 nsh-core = { workspace = true, features = ["shader", "svg", "loader"] }
@@ -137,7 +137,7 @@ log.workspace = true
 env_logger.workspace = true
 chrono.workspace = true
 sha2.workspace = true
-zip = { workspace = true, optional = true }
+zip.workspace = true
 reqwest.workspace = true
 url.workspace = true
 qrcode.workspace = true
@@ -156,7 +156,6 @@ nsh-platform-windows.workspace = true
 [dev-dependencies]
 nsh-engine.workspace = true
 nsh-testing = { workspace = true, features = ["live"] }
-zip.workspace = true
 
 [package.metadata.nsh.harmonyos]
 querySchemes = ["https", "http"]

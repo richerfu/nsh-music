@@ -3061,6 +3061,204 @@ fn mobile_ime_and_four_edge_safe_area_avoidance() {
 }
 
 #[test]
+fn mobile_bottom_sheet_keyboard_avoidance_across_orientations_and_platforms() {
+    let guard = IsolatedStateGuard::acquire();
+
+    // 1. Compact hardware-keyboard accessory bar (kb=50pt while safe_area.bottom=34pt)
+    //    must still trigger Phone sheet lift & avoidance above ime_top.
+    {
+        let insets = Edges {
+            top: Points(47.0),
+            right: Points(0.0),
+            bottom: Points(34.0),
+            left: Points(0.0),
+        };
+        let mut app = guard.start_viewport_with_env(
+            390.0,
+            844.0,
+            Os::Ios,
+            Idiom::Phone,
+            insets,
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:tab-settings").unwrap();
+        app.press("id:tab-settings").unwrap();
+        app.wait_for("id:phone-settings-plugins").unwrap();
+        app.press("id:phone-settings-plugins").unwrap();
+        app.wait_for("id:phone-plugins-install-btn").unwrap();
+        app.press("id:phone-plugins-install-btn").unwrap();
+        app.wait_for("id:adaptive-modal-sheet").unwrap();
+        app.wait_for("id:install-plugin-submit").unwrap();
+
+        app.set_environment("compactAccessoryBar(50)", |env| {
+            env.keyboard_height = Points(50.0);
+        })
+        .unwrap();
+
+        let ime_top = 844.0 - 50.0;
+        let (_, sheet_y, _, sheet_h) = node_bounds(&app, "adaptive-modal-sheet").unwrap();
+        let (_, hdr_y, _, _) = node_bounds(&app, "adaptive-modal-header").unwrap();
+        let (_, submit_y, _, submit_h) = node_bounds(&app, "install-plugin-submit").unwrap();
+        assert!(
+            hdr_y >= 47.0 - 0.5 && sheet_y + sheet_h <= ime_top + 0.5,
+            "compact bar: sheet/header must sit within [47.0, {ime_top:.1}], got sheet=[{sheet_y:.1}, {:.1}], hdr_y={hdr_y:.1}",
+            sheet_y + sheet_h
+        );
+        assert!(
+            submit_y + submit_h <= ime_top + 0.5,
+            "compact bar: submit must clear {ime_top:.1}pt, got {:.1}",
+            submit_y + submit_h
+        );
+    }
+
+    // 2. Landscape Phone (Android 853x393 & iOS 932x430) with full soft IME must
+    //    cap sheet height to remaining viewport instead of pushing header off top (`y < 0`).
+    for (os, width, height, left, right, bottom, kb) in [
+        (Os::Android, 853.0_f32, 393.0_f32, 44.0, 44.0, 24.0, 225.0),
+        (Os::Ios, 932.0_f32, 430.0_f32, 59.0, 59.0, 21.0, 232.0),
+    ] {
+        let insets = Edges {
+            top: Points(0.0),
+            right: Points(right),
+            bottom: Points(bottom),
+            left: Points(left),
+        };
+        let mut app = guard.start_viewport_with_env(
+            width,
+            height,
+            os,
+            Idiom::Phone,
+            insets,
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:tab-settings").unwrap();
+        app.press("id:tab-settings").unwrap();
+        app.wait_for("id:phone-settings-plugins").unwrap();
+        app.press("id:phone-settings-plugins").unwrap();
+        app.wait_for("id:phone-plugins-install-btn").unwrap();
+        app.press("id:phone-plugins-install-btn").unwrap();
+        app.wait_for("id:adaptive-modal-sheet").unwrap();
+
+        app.set_environment("landscapePhoneIme", |env| {
+            env.keyboard_height = Points(kb);
+        })
+        .unwrap();
+
+        let ime_top = height - kb;
+        let (_, sheet_y, _, sheet_h) = node_bounds(&app, "adaptive-modal-sheet").unwrap();
+        let (_, hdr_y, _, hdr_h) = node_bounds(&app, "adaptive-modal-header").unwrap();
+        assert!(
+            sheet_y >= -0.5 && sheet_y + sheet_h <= ime_top + 0.5,
+            "{os:?} landscape ({width}x{height}) sheet must stay in [0.0, {ime_top:.1}], got [{sheet_y:.1}, {:.1}]",
+            sheet_y + sheet_h
+        );
+        assert!(
+            hdr_y >= -0.5 && hdr_y + hdr_h <= ime_top + 0.5,
+            "{os:?} landscape ({width}x{height}) header must stay visible in [0.0, {ime_top:.1}], got [{hdr_y:.1}, {:.1}]",
+            hdr_y + hdr_h
+        );
+    }
+
+    // 3. HarmonyOS-profile Phone Portrait (412x888, top=38, bottom=28, kb=336pt)
+    {
+        let insets = Edges {
+            top: Points(38.0),
+            right: Points(0.0),
+            bottom: Points(28.0),
+            left: Points(0.0),
+        };
+        let mut app = guard.start_viewport_with_env(
+            412.0,
+            888.0,
+            Os::Android,
+            Idiom::Phone,
+            insets,
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:tab-settings").unwrap();
+        app.press("id:tab-settings").unwrap();
+        app.wait_for("id:phone-settings-plugins").unwrap();
+        app.press("id:phone-settings-plugins").unwrap();
+        app.wait_for("id:phone-plugins-install-btn").unwrap();
+        app.press("id:phone-plugins-install-btn").unwrap();
+        app.wait_for("id:adaptive-modal-sheet").unwrap();
+
+        app.set_environment("harmonyProfileIme(336)", |env| {
+            env.keyboard_height = Points(336.0);
+        })
+        .unwrap();
+
+        let ime_top = 888.0 - 336.0;
+        let (_, sheet_y, _, sheet_h) = node_bounds(&app, "adaptive-modal-sheet").unwrap();
+        let (_, input_y, _, input_h) = node_bounds(&app, "install-plugin-input").unwrap();
+        let (_, submit_y, _, submit_h) = node_bounds(&app, "install-plugin-submit").unwrap();
+        assert!(
+            sheet_y >= 38.0 - 0.5 && sheet_y + sheet_h <= ime_top + 0.5,
+            "412x888 sheet must sit in [38.0, {ime_top:.1}], got [{sheet_y:.1}, {:.1}]",
+            sheet_y + sheet_h
+        );
+        assert!(
+            input_y >= 38.0 - 0.5 && input_y + input_h <= ime_top + 0.5,
+            "412x888 input must sit in [38.0, {ime_top:.1}], got [{input_y:.1}, {:.1}]",
+            input_y + input_h
+        );
+        assert!(
+            submit_y >= 38.0 - 0.5 && submit_y + submit_h <= ime_top + 0.5,
+            "412x888 submit must sit in [38.0, {ime_top:.1}], got [{submit_y:.1}, {:.1}]",
+            submit_y + submit_h
+        );
+    }
+
+    // 4. Short Pad Landscape split-screen (700x520, top=24, bottom=20, kb=320pt)
+    {
+        let insets = Edges {
+            top: Points(24.0),
+            right: Points(0.0),
+            bottom: Points(20.0),
+            left: Points(0.0),
+        };
+        let mut app = guard.start_viewport_with_env(
+            700.0,
+            520.0,
+            Os::Ios,
+            Idiom::Pad,
+            insets,
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:pad-nav-settings").unwrap();
+        app.press("id:pad-nav-settings").unwrap();
+        app.wait_for("id:settings-nav-plugins").unwrap();
+        app.press("id:settings-nav-plugins").unwrap();
+        app.wait_for("id:plugins-btn-github").unwrap();
+        app.press("id:plugins-btn-github").unwrap();
+        app.wait_for("id:adaptive-modal-card").unwrap();
+
+        app.set_environment("padSplitIme(320)", |env| {
+            env.keyboard_height = Points(320.0);
+        })
+        .unwrap();
+
+        let ime_top = 520.0 - 320.0;
+        let (_, card_y, _, card_h) = node_bounds(&app, "adaptive-modal-card").unwrap();
+        let (_, hdr_y, _, hdr_h) = node_bounds(&app, "adaptive-modal-header").unwrap();
+        assert!(
+            card_y >= 24.0 - 0.5 && card_y + card_h <= ime_top + 0.5,
+            "short Pad (700x520) card must sit in [24.0, {ime_top:.1}], got [{card_y:.1}, {:.1}]",
+            card_y + card_h
+        );
+        assert!(
+            hdr_y >= 24.0 - 0.5 && hdr_y + hdr_h <= ime_top + 0.5,
+            "short Pad (700x520) header must sit in [24.0, {ime_top:.1}], got [{hdr_y:.1}, {:.1}]",
+            hdr_y + hdr_h
+        );
+    }
+}
+
+#[test]
 fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
     let mut guard = IsolatedStateGuard::acquire();
     let music_dir = guard.make_temp_dir("np-layout-overlap");
@@ -5887,4 +6085,317 @@ fn desktop_paginated_list_playback_continues_into_next_page() {
         .unwrap();
     app.press("id:now-playing-overlay >> label:下一曲").unwrap();
     app.wait_for("id:player-bar >> text:Ep Track 29").unwrap();
+}
+
+#[test]
+fn cross_platform_title_bar_drag_pad_now_playing_and_settings_safe_area() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let music_dir = guard.make_temp_dir("cross-platform-safe-area");
+    write_fixture_local_wavs(&music_dir);
+
+    // 1. Desktop (macOS & Windows) resized to compact Pad (`760x720`) and Phone (`480x720`)
+    // with hidden titlebar (`title_bar.top > 0`, `safe_area = 0`):
+    // - Compact window drag strip covers `[title_bar.left .. width - title_bar.right] x [0 .. title_bar.top]`.
+    // - Pad & Phone header controls sit strictly below `title_bar.top` (never blocked by drag strip).
+    // - Now Playing Pad layout clears `title_bar.top` and mounts its own drag strip.
+    for (label, desktop_os, tb_top, tb_left, tb_right) in [
+        ("macOS", Os::MacOs, 44.0_f32, 76.0_f32, 0.0_f32),
+        ("Windows", Os::Windows, 40.0_f32, 0.0_f32, 138.0_f32),
+        (
+            "Linux/HarmonyOS-PC",
+            Os::Linux,
+            44.0_f32,
+            0.0_f32,
+            136.0_f32,
+        ),
+    ] {
+        let mut app = guard.start_viewport_with_env(
+            760.0,
+            720.0,
+            desktop_os,
+            Idiom::Desktop,
+            Edges::default(),
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:shell-pad-landscape").unwrap();
+        let main_win_root = app
+            .screen()
+            .commands()
+            .iter()
+            .find_map(|(id, cmd)| match cmd {
+                nsh_core::Command::Desktop(box_cmd) => match box_cmd.as_ref() {
+                    nsh_core::desktop::DesktopCommand::OpenWindow(open)
+                        if open.options.id == "main" =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("main desktop window root");
+        app.engine().control().dispatch_event(
+            main_win_root,
+            nsh_core::EventKind::Window,
+            nsh_core::EventPayload::Window(Box::new(nsh_core::desktop::WindowEvent::TitleBar(
+                Edges {
+                    top: Points(tb_top),
+                    right: Points(tb_right),
+                    bottom: Points(0.0),
+                    left: Points(tb_left),
+                },
+            ))),
+        );
+        app.wait_for("id:compact-window-drag-strip").unwrap();
+
+        let (drag_x, drag_y, drag_w, drag_h) =
+            node_bounds(&app, "compact-window-drag-strip").unwrap();
+        assert!(
+            (drag_x - tb_left).abs() <= 1.0
+                && drag_y.abs() <= 1.0
+                && (drag_w - (760.0 - tb_left - tb_right)).abs() <= 1.0
+                && (drag_h - tb_top).abs() <= 1.0,
+            "{label} Pad compact drag strip mismatch: got ({drag_x:.1}, {drag_y:.1}, {drag_w:.1}x{drag_h:.1})"
+        );
+
+        let (_, src_y, _, _) = node_bounds(&app, "pad-source-switcher").unwrap();
+        assert!(
+            src_y >= tb_top - 0.5,
+            "{label} pad-source-switcher must clear title_bar.top ({tb_top}pt), got y={src_y:.1}"
+        );
+
+        // Import & play a local track, then open Now Playing in Pad layout.
+        if label == "macOS" {
+            app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+            app.press("role:button[添加音乐文件夹]").unwrap();
+        }
+        app.wait_for("id:pad-main-viewport >> text:Acoustic Sunrise")
+            .unwrap();
+        app.press("id:pad-main-viewport >> text:Acoustic Sunrise >> nth=0")
+            .unwrap();
+        app.wait_for("id:pad-player-dock >> text:Acoustic Sunrise")
+            .unwrap();
+
+        app.press("id:pad-now-playing-trigger").unwrap();
+        app.wait_for("id:now-playing-overlay").unwrap();
+        app.wait_for("id:np-pad-top-bar").unwrap();
+        app.wait_for("id:np-compact-window-drag-strip").unwrap();
+
+        let (_, np_top_y, _, _) = node_bounds(&app, "np-pad-top-bar").unwrap();
+        assert!(
+            np_top_y >= tb_top + 8.0 - 0.5,
+            "{label} Now Playing Pad top bar must clear title_bar.top ({tb_top}pt), got y={np_top_y:.1}"
+        );
+        let (np_drag_x, np_drag_y, np_drag_w, np_drag_h) =
+            node_bounds(&app, "np-compact-window-drag-strip").unwrap();
+        assert!(
+            (np_drag_x - tb_left).abs() <= 1.0
+                && np_drag_y.abs() <= 1.0
+                && (np_drag_w - (760.0 - tb_left - tb_right)).abs() <= 1.0
+                && (np_drag_h - tb_top).abs() <= 1.0,
+            "{label} Now Playing Pad drag strip mismatch: got ({np_drag_x:.1}, {np_drag_y:.1}, {np_drag_w:.1}x{np_drag_h:.1})"
+        );
+
+        app.press("label:收起播放页").unwrap();
+        app.wait_for_gone("id:now-playing-overlay", GONE_TIMEOUT)
+            .unwrap();
+
+        // Resize same desktop window down to Phone width (480x720):
+        // compact drag strip must adapt cleanly and phone header buttons must clear title_bar.top.
+        app.set_viewport(Size::new(Points(480.0), Points(720.0)))
+            .unwrap();
+        app.wait_for("id:shell-phone").unwrap();
+        app.wait_for("id:compact-window-drag-strip").unwrap();
+
+        let (p_drag_x, p_drag_y, p_drag_w, p_drag_h) =
+            node_bounds(&app, "compact-window-drag-strip").unwrap();
+        assert!(
+            (p_drag_x - tb_left).abs() <= 1.0
+                && p_drag_y.abs() <= 1.0
+                && (p_drag_w - (480.0 - tb_left - tb_right)).abs() <= 1.0
+                && (p_drag_h - tb_top).abs() <= 1.0,
+            "{label} Phone compact drag strip mismatch: got ({p_drag_x:.1}, {p_drag_y:.1}, {p_drag_w:.1}x{p_drag_h:.1})"
+        );
+        let (_, phone_search_y, _, _) = node_bounds(&app, "phone-search-btn").unwrap();
+        assert!(
+            phone_search_y >= tb_top - 0.5,
+            "{label} phone-search-btn must clear title_bar.top ({tb_top}pt), got y={phone_search_y:.1}"
+        );
+        // Header buttons below the drag strip remain directly interactive.
+        app.press("id:phone-search-btn").unwrap();
+        app.wait_for("id:search-page-input").unwrap();
+    }
+
+    // 2. Landscape Pad (`1024x768`, iOS & Android) with non-zero safe_area.left & safe_area.bottom
+    // on Route::Settings:
+    // - `pad-navigation` owns `safe_area.left` (`44 + 72 = 116pt`), and `settings-sidebar` does NOT
+    //   double-count `safe_area.left` (`w == 220pt`, NOT `264pt`).
+    // - `settings-detail-content` includes `safe_area.bottom` in its bottom scroll padding.
+    // - Rotating to Portrait Pad (`768x1024`, no left rail) restores `safe_area.left` on `settings-sidebar`.
+    for pad_os in [Os::Ios, Os::Android] {
+        let pad_insets = Edges {
+            top: Points(24.0),
+            right: Points(44.0),
+            bottom: Points(24.0),
+            left: Points(44.0),
+        };
+        let mut app = guard.start_viewport_with_env(
+            1024.0,
+            768.0,
+            pad_os,
+            Idiom::Pad,
+            pad_insets,
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:shell-pad-landscape").unwrap();
+        app.press("id:pad-nav-settings").unwrap();
+        app.wait_for("id:settings-sidebar").unwrap();
+        app.wait_for("id:settings-detail-content").unwrap();
+
+        let (_, _, nav_w, _) = node_bounds(&app, "pad-navigation").unwrap();
+        let (sb_x, _, sb_w, _) = node_bounds(&app, "settings-sidebar").unwrap();
+        assert!(
+            (nav_w - (44.0 + 72.0)).abs() <= 1.0,
+            "{pad_os:?} landscape pad-navigation width must equal left_safe(44) + rail(72), got {nav_w:.1}"
+        );
+        assert!(
+            (sb_x - nav_w).abs() <= 1.0 && (sb_w - 220.0).abs() <= 1.0,
+            "{pad_os:?} landscape settings-sidebar must NOT double-count safe_area.left (expected x={nav_w:.1} w=220.0, got x={sb_x:.1} w={sb_w:.1})"
+        );
+
+        let (_, _, _, detail_h_with_bottom) = node_bounds(&app, "settings-detail-content").unwrap();
+        app.set_environment("clearPadBottomSafeArea", |env| {
+            env.safe_area.bottom = Points(0.0);
+        })
+        .unwrap();
+        let (_, _, _, detail_h_no_bottom) = node_bounds(&app, "settings-detail-content").unwrap();
+        assert!(
+            detail_h_with_bottom >= detail_h_no_bottom + 23.0,
+            "{pad_os:?} Pad settings detail must include safe_area.bottom (24pt) padding (with={detail_h_with_bottom:.1}, without={detail_h_no_bottom:.1})"
+        );
+
+        // Rotate to Portrait Pad (no left rail): `settings-sidebar` owns `safe_area.left` (`220 + 20 = 240pt`).
+        app.set_environment("rotatePortraitPad", |env| {
+            env.window = Size::new(Points(768.0), Points(1024.0));
+            env.safe_area = Edges {
+                top: Points(24.0),
+                right: Points(20.0),
+                bottom: Points(24.0),
+                left: Points(20.0),
+            };
+        })
+        .unwrap();
+        app.wait_for("id:shell-pad-portrait").unwrap();
+        app.wait_for("id:settings-sidebar").unwrap();
+        let (psb_x, _, psb_w, _) = node_bounds(&app, "settings-sidebar").unwrap();
+        assert!(
+            psb_x.abs() <= 1.0 && (psb_w - 240.0).abs() <= 1.0,
+            "{pad_os:?} portrait settings-sidebar must include safe_area.left (expected x=0 w=240.0, got x={psb_x:.1} w={psb_w:.1})"
+        );
+    }
+
+    // 3. Phone Level-2 secondary route without mini-player scrolls edge-to-edge behind
+    // the home/gesture indicator (no opaque bottom spacer clipping `phone-main-viewport`).
+    {
+        let mut app = guard.start_viewport_with_env(
+            390.0,
+            844.0,
+            Os::Ios,
+            Idiom::Phone,
+            Edges {
+                top: Points(47.0),
+                right: Points(0.0),
+                bottom: Points(34.0),
+                left: Points(0.0),
+            },
+            Points(0.0),
+            true,
+        );
+        app.wait_for("id:shell-phone").unwrap();
+        app.press("id:tab-settings").unwrap();
+        app.wait_for("id:phone-settings-general").unwrap();
+        app.press("id:phone-settings-general").unwrap();
+        app.wait_for("id:phone-settings-detail").unwrap();
+
+        let (_, vp_y, _, vp_h) = node_bounds(&app, "phone-main-viewport").unwrap();
+        assert!(
+            (vp_y + vp_h - 844.0).abs() <= 1.0,
+            "Phone L2 phone-main-viewport must extend edge-to-edge to 844pt (got bottom={:.1})",
+            vp_y + vp_h
+        );
+    }
+}
+
+#[test]
+fn route_local_refreshes_reactively_while_another_plugin_source_is_active() {
+    let mut guard = IsolatedStateGuard::acquire();
+    let music_dir = guard.make_temp_dir("local-reactive-rescan");
+    write_fixture_local_wavs(&music_dir);
+    let plugin_dir = guard.make_temp_dir("local-reactive-plugin");
+    write_fixture_js_plugin(&plugin_dir);
+
+    let mut app = guard.start_viewport_with_env(
+        390.0,
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+        Edges {
+            top: Points(47.0),
+            right: Points(0.0),
+            bottom: Points(34.0),
+            left: Points(0.0),
+        },
+        Points(0.0),
+        true,
+    );
+    app.wait_for("id:shell-phone").unwrap();
+
+    // 1. Add initial local music folder so `local_folders` already contains `music_dir`.
+    app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+    app.press("role:button[添加音乐文件夹]").unwrap();
+    app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
+        .unwrap();
+
+    // 2. Install and switch active source to the JS plugin (non-local source).
+    app.press("id:tab-settings").unwrap();
+    app.wait_for("id:phone-settings-plugins").unwrap();
+    app.press("id:phone-settings-plugins").unwrap();
+    app.wait_for("id:phone-plugins-install-btn").unwrap();
+    app.press("id:phone-plugins-install-btn").unwrap();
+    app.wait_for("id:install-plugin-pick-folder").unwrap();
+    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.press("id:install-plugin-pick-folder").unwrap();
+    app.wait_for("role:button[确认]").unwrap();
+    app.press("role:button[确认]").unwrap();
+    app.wait_for("id:phone-settings-detail >> role:button[切换音乐源]")
+        .unwrap();
+    app.press("id:phone-settings-detail >> role:button[切换音乐源]")
+        .unwrap();
+    app.press("id:phone-back-btn").unwrap();
+    app.wait_for("id:tab-library").unwrap();
+
+    // 3. Open Library -> Local Files while the plugin source remains active.
+    app.press("id:tab-library").unwrap();
+    app.wait_for("id:phone-main-viewport >> text:本地音乐")
+        .unwrap();
+    app.wait_for_gone("id:toast-item", Duration::from_secs(6))
+        .unwrap();
+    app.press("id:phone-main-viewport >> text:本地音乐")
+        .unwrap();
+    app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
+        .unwrap();
+    app.wait_for("id:phone-main-viewport >> text:2 首歌曲")
+        .unwrap();
+
+    // 4. Drop a new track into the ALREADY-REGISTERED folder (so `local_folders` does NOT change)
+    //    and press Rescan: `local_scan_gen` must reactively update both the track list and count!
+    write_minimal_wav(&music_dir.join("Fresh Rescan Arrival.wav"));
+    app.press("id:phone-main-viewport >> role:button[重新扫描]")
+        .unwrap();
+    app.wait_for("id:phone-main-viewport >> text:Fresh Rescan Arrival")
+        .unwrap();
+    app.wait_for("id:phone-main-viewport >> text:3 首歌曲")
+        .unwrap();
 }

@@ -1108,21 +1108,21 @@ fn stage_bottom_bar(store: AppStore, form: DeviceForm) -> View {
         .w_full()
         .pl(move || {
             px(if is_desktop {
-                48.0 + safe_area().left.0
+                48.0 + theme::chrome_safe_area().left
             } else {
                 48.0
             })
         })
         .pr(move || {
             px(if is_desktop {
-                48.0 + safe_area().right.0
+                48.0 + theme::chrome_safe_area().right
             } else {
                 48.0
             })
         })
         .pb(move || {
             px(if is_desktop {
-                28.0 + safe_area().bottom.0
+                28.0 + theme::bottom_chrome_inset()
             } else {
                 28.0
             })

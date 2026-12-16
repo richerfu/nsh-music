@@ -906,7 +906,7 @@ fn page_scroll_inner(
                         ) {
                             0.0
                         } else {
-                            safe_area().left.0
+                            theme::chrome_safe_area().left
                         })
                 })
                 .pr(move || {
@@ -914,7 +914,7 @@ fn page_scroll_inner(
                         + if form.is_desktop() {
                             0.0
                         } else {
-                            safe_area().right.0
+                            theme::chrome_safe_area().right
                         })
                 })
                 .pt(px(pad_top))
@@ -922,14 +922,34 @@ fn page_scroll_inner(
                     let kb = keyboard_height().0;
                     let kb_open = kb > safe_area().bottom.0 + 24.0;
                     match form {
-                        // All three shells place bottom docks/tab-bars/safe-area spacers
-                        // as in-flow siblings below the scroll viewport, so only crisp
-                        // breathing room is needed here (plus IME height on Pad where the
-                        // shell root does not shrink for the keyboard).
-                        DeviceForm::Desktop | DeviceForm::Phone => px(pad_bottom),
+                        DeviceForm::Desktop => px(pad_bottom),
+                        DeviceForm::Phone => {
+                            let showing_mini = store.current_track.with(Option::is_some)
+                                && store.route.with(AppStore::shows_mobile_mini_player);
+                            if !kb_open
+                                && store.route.with(AppStore::is_phone_secondary_route)
+                                && !showing_mini
+                            {
+                                let base = if theme::is_harmony_mobile() {
+                                    14.0
+                                } else {
+                                    pad_bottom
+                                };
+                                px(base + theme::bottom_chrome_inset())
+                            } else {
+                                px(pad_bottom)
+                            }
+                        }
                         DeviceForm::Pad { .. } => {
                             if kb_open {
                                 px(pad_bottom + kb)
+                            } else if !store.route.with(AppStore::shows_mobile_mini_player) {
+                                let base = if theme::is_harmony_mobile() {
+                                    16.0
+                                } else {
+                                    pad_bottom
+                                };
+                                px(base + theme::bottom_chrome_inset())
                             } else {
                                 px(pad_bottom)
                             }

@@ -901,6 +901,7 @@ pub fn styled_select(
                 button()
                     .accessibility_label(move || Some(label_for_trigger.get()))
                     .on_press(move || {
+                        dismiss_keyboard();
                         motion::haptic_selection();
                         open.set(true);
                     })
@@ -964,15 +965,22 @@ pub fn styled_select(
                             .bg(theme::card_elevated)
                             .border_t_1()
                             .border_color(theme::border)
-                            .pl(move || px(safe_area().left.0 + 12.0))
-                            .pr(move || px(safe_area().right.0 + 12.0))
+                            .pl(move || px(theme::chrome_safe_area().left + 12.0))
+                            .pr(move || px(theme::chrome_safe_area().right + 12.0))
                             .pb(move || {
                                 let kb = keyboard_height().0;
-                                let bottom = safe_area().bottom.0;
-                                if kb > bottom + 20.0 {
-                                    px(12.0)
+                                let raw_bottom = safe_area().bottom.0;
+                                if kb > raw_bottom + 0.5 {
+                                    // `nsh-base` lifts bottom sheets by `(kb - safe_area.bottom).max(0)`,
+                                    // so keep `safe_area.bottom` in padding to clear the IME completely.
+                                    px(raw_bottom + 12.0)
                                 } else {
-                                    px(bottom + 14.0)
+                                    let extra = if theme::is_harmony_mobile() {
+                                        8.0
+                                    } else {
+                                        14.0
+                                    };
+                                    px(theme::bottom_chrome_inset() + extra)
                                 }
                             })
                             .elevation(Elevation::Modal)
@@ -1001,9 +1009,11 @@ pub fn styled_select(
                                     .w_full()
                                     .max_h(move || {
                                         let win_h = window().height.0;
-                                        let cap =
-                                            (win_h - theme::top_chrome_inset() - 120.0).max(160.0);
-                                        px((win_h * 0.55).min(cap).max(160.0))
+                                        let kb = keyboard_height().0;
+                                        let avail =
+                                            (win_h - theme::top_chrome_inset() - kb - 120.0)
+                                                .max(80.0);
+                                        px((win_h * 0.55).min(avail))
                                     })
                                     .child(dynamic(move || {
                                         if !open.get() {
@@ -1112,15 +1122,20 @@ pub fn styled_select(
                     .border_t_1()
                     .border_color(theme::border)
                     .pt_3()
-                    .pl(move || px(safe_area().left.0 + 12.0))
-                    .pr(move || px(safe_area().right.0 + 12.0))
+                    .pl(move || px(theme::chrome_safe_area().left + 12.0))
+                    .pr(move || px(theme::chrome_safe_area().right + 12.0))
                     .pb(move || {
                         let kb = keyboard_height().0;
-                        let bottom = safe_area().bottom.0;
-                        if kb > bottom + 20.0 {
-                            px(12.0)
+                        let raw_bottom = safe_area().bottom.0;
+                        if kb > raw_bottom + 0.5 {
+                            px(raw_bottom + 12.0)
                         } else {
-                            px(bottom + 14.0)
+                            let extra = if theme::is_harmony_mobile() {
+                                8.0
+                            } else {
+                                14.0
+                            };
+                            px(theme::bottom_chrome_inset() + extra)
                         }
                     })
                     .elevation(Elevation::Popover)

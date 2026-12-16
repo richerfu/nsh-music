@@ -108,15 +108,80 @@ pub fn hit_slop_y(y: f32) -> EdgeInsets {
     }
 }
 
-/// Effective top chrome inset clearing mobile notches/status bars AND macOS
-/// hidden-titlebar traffic lights when a desktop window is resized to Pad/Phone width.
-pub fn top_chrome_inset() -> f32 {
-    let sa = safe_area().top.0;
-    if os().is_desktop() {
-        sa.max(nsh_core::element::desktop::title_bar().top.0)
-    } else {
-        sa
+/// Returns whether the current build and runtime target is a HarmonyOS mobile
+/// device (smartphone or tablet, excluding HarmonyOS 2-in-1 / PC desktop mode).
+pub fn is_harmony_mobile() -> bool {
+    cfg!(target_env = "ohos") && !os().is_desktop()
+}
+
+/// Computes effective UI safe-area insets for chrome, sheets, and viewport edges.
+///
+/// - Desktop: `top = raw.top.max(title_bar_top)`, other edges pass through unchanged.
+/// - iOS / Android (and host headless tests): preserves exact raw `safe_area()` edges.
+/// - HarmonyOS mobile: preserves `top`, `left`, and `right` untrimmed (protecting
+///   physical camera cutouts in portrait and landscape on all devices) and trims
+///   only HarmonyOS's software gesture-indicator bottom band (`22..=34vp` -> `-10vp`,
+///   floored at `16vp`) while leaving classic 3-button navigation bars (`> 34vp`)
+///   and small/zero bottom insets (`< 22vp`) untouched.
+pub fn effective_safe_insets_for(
+    raw: Edges<Points>,
+    is_desktop: bool,
+    is_harmony_mobile: bool,
+    title_bar_top: f32,
+) -> Edges<f32> {
+    if is_desktop {
+        return Edges {
+            top: raw.top.0.max(title_bar_top),
+            right: raw.right.0,
+            bottom: raw.bottom.0,
+            left: raw.left.0,
+        };
     }
+    if !is_harmony_mobile {
+        return Edges {
+            top: raw.top.0,
+            right: raw.right.0,
+            bottom: raw.bottom.0,
+            left: raw.left.0,
+        };
+    }
+    let bottom = if (22.0..=34.0).contains(&raw.bottom.0) {
+        (raw.bottom.0 - 10.0).max(16.0)
+    } else {
+        raw.bottom.0
+    };
+    Edges {
+        top: raw.top.0,
+        right: raw.right.0,
+        bottom,
+        left: raw.left.0,
+    }
+}
+
+/// Reactive 4-edge safe-area insets tuned for UI chrome, sheets, and page padding.
+///
+/// Keep raw `safe_area().bottom.0` for IME / soft-keyboard open thresholds
+/// (`keyboard_height().0 > safe_area().bottom.0 + 20.0`) so keyboard detection
+/// never shifts across platforms.
+pub fn chrome_safe_area() -> Edges<f32> {
+    let desktop = os().is_desktop();
+    let title_bar_top = if desktop {
+        nsh_core::element::desktop::title_bar().top.0
+    } else {
+        0.0
+    };
+    effective_safe_insets_for(safe_area(), desktop, is_harmony_mobile(), title_bar_top)
+}
+
+/// Effective top chrome inset clearing mobile notches/status bars AND desktop
+/// hidden-titlebar traffic lights / caption buttons when resized to Pad/Phone width.
+pub fn top_chrome_inset() -> f32 {
+    chrome_safe_area().top
+}
+
+/// Effective bottom chrome inset clearing home/gesture indicators.
+pub fn bottom_chrome_inset() -> f32 {
+    chrome_safe_area().bottom
 }
 
 /// Reactively detects the current [`DeviceForm`] from `idiom()` and `window()`.
@@ -1145,5 +1210,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effective_safe_insets_match_desktop_ios_android_and_harmony_mobile() {
+        let edges = |top: f32, right: f32, bottom: f32, left: f32| Edges {
+            top: Points(top),
+            right: Points(right),
+            bottom: Points(bottom),
+            left: Points(left),
+        };
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-3;
+
+        // Desktop: top clears title_bar_top; other edges pass through unchanged.
+        let mac_hidden = effective_safe_insets_for(edges(0.0, 0.0, 0.0, 0.0), true, false, 44.0);
+        assert!(approx(mac_hidden.top, 44.0));
+        assert!(approx(mac_hidden.right, 0.0));
+        assert!(approx(mac_hidden.bottom, 0.0));
+        assert!(approx(mac_hidden.left, 0.0));
+
+        // HarmonyOS 2-in-1 / PC desktop mode (`is_desktop == true`): never trims as mobile.
+        let ohos_pc = effective_safe_insets_for(edges(38.8, 0.0, 28.0, 0.0), true, false, 44.0);
+        assert!(approx(ohos_pc.top, 44.0));
+        assert!(approx(ohos_pc.bottom, 28.0));
+
+        // iOS / Android portrait & landscape: exact passthrough.
+        let ios_portrait =
+            effective_safe_insets_for(edges(47.0, 0.0, 34.0, 0.0), false, false, 0.0);
+        assert!(approx(ios_portrait.top, 47.0));
+        assert!(approx(ios_portrait.bottom, 34.0));
+        assert!(approx(ios_portrait.left, 0.0));
+        assert!(approx(ios_portrait.right, 0.0));
+
+        let ios_landscape =
+            effective_safe_insets_for(edges(0.0, 59.0, 21.0, 59.0), false, false, 0.0);
+        assert!(approx(ios_landscape.top, 0.0));
+        assert!(approx(ios_landscape.left, 59.0));
+        assert!(approx(ios_landscape.right, 59.0));
+        assert!(approx(ios_landscape.bottom, 21.0));
+
+        // HarmonyOS mobile portrait gesture nav (ALN-AL00 Mate 60 Pro: top=38.8, bottom=28.0):
+        // preserves top untrimmed and trims only the 22..=34vp software gesture-pill band.
+        let ohos_portrait =
+            effective_safe_insets_for(edges(38.8, 0.0, 28.0, 0.0), false, true, 0.0);
+        assert!(approx(ohos_portrait.top, 38.8));
+        assert!(approx(ohos_portrait.bottom, 18.0));
+        assert!(approx(ohos_portrait.left, 0.0));
+        assert!(approx(ohos_portrait.right, 0.0));
+
+        // HarmonyOS mobile landscape cutout (top=0, left=33.2 physical camera cutout, bottom=28.0):
+        // left/right cutout MUST NEVER be trimmed; only the gesture bottom band trims to 18.0.
+        let ohos_landscape =
+            effective_safe_insets_for(edges(0.0, 0.0, 28.0, 33.2), false, true, 0.0);
+        assert!(approx(ohos_landscape.top, 0.0));
+        assert!(approx(ohos_landscape.left, 33.2));
+        assert!(approx(ohos_landscape.right, 0.0));
+        assert!(approx(ohos_landscape.bottom, 18.0));
+
+        let ohos_landscape_right =
+            effective_safe_insets_for(edges(0.0, 33.2, 28.0, 0.0), false, true, 0.0);
+        assert!(approx(ohos_landscape_right.right, 33.2));
+        assert!(approx(ohos_landscape_right.bottom, 18.0));
+
+        // HarmonyOS mobile classic 3-button navigation bar (bottom > 34vp, e.g. 44/48vp):
+        // preserved untrimmed so bottom controls never overlap 3-button navigation.
+        let ohos_three_button =
+            effective_safe_insets_for(edges(38.8, 0.0, 44.0, 0.0), false, true, 0.0);
+        assert!(approx(ohos_three_button.top, 38.8));
+        assert!(approx(ohos_three_button.bottom, 44.0));
+
+        // HarmonyOS mobile zero, small (< 22vp), and lower-bound gesture-band insets.
+        let ohos_zero = effective_safe_insets_for(edges(0.0, 0.0, 0.0, 0.0), false, true, 0.0);
+        assert!(approx(ohos_zero.top, 0.0));
+        assert!(approx(ohos_zero.right, 0.0));
+        assert!(approx(ohos_zero.bottom, 0.0));
+        assert!(approx(ohos_zero.left, 0.0));
+
+        let ohos_small = effective_safe_insets_for(edges(20.0, 10.0, 12.0, 10.0), false, true, 0.0);
+        assert!(approx(ohos_small.top, 20.0));
+        assert!(approx(ohos_small.right, 10.0));
+        assert!(approx(ohos_small.bottom, 12.0));
+        assert!(approx(ohos_small.left, 10.0));
+
+        let ohos_gesture_floor =
+            effective_safe_insets_for(edges(38.8, 0.0, 22.0, 0.0), false, true, 0.0);
+        assert!(approx(ohos_gesture_floor.top, 38.8));
+        assert!(approx(ohos_gesture_floor.bottom, 16.0));
     }
 }

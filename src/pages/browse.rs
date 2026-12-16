@@ -391,6 +391,7 @@ pub fn local_library_page(store: AppStore, form: DeviceForm) -> View {
                 .child(
                     text(move || {
                         let _ = store.home_data.get();
+                        let _ = store.local_scan_gen.get();
                         let _ = folders_sig.get();
                         let count = store.local_source().local_track_count().to_string();
                         store.t_fmt("track.count_fmt", &[("count", &count)])
@@ -436,6 +437,7 @@ pub fn local_library_page(store: AppStore, form: DeviceForm) -> View {
     let tracks_section = view().w_full().child(dynamic(move || {
         let loading = store.browse_loading.get();
         let _ = store.home_data.get();
+        let _ = store.local_scan_gen.get();
         let _ = folders_sig.get();
 
         untracked(move || {
