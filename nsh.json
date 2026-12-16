@@ -120,6 +120,6 @@
     ]
   },
   "dependencies": {
-    "nsh-platform-harmonyos": "0.9.0"
+    "nsh-platform-harmonyos": "0.9.1"
   }
 }

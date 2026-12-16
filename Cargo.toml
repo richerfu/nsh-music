@@ -33,7 +33,7 @@ nsh-platform-windows = { version = "0.9", default-features = false, features = [
   "net",
   "webp",
 ] }
-nsh-platform-harmonyos = { version = "0.9", default-features = false }
+nsh-platform-harmonyos = { version = "0.9.1", default-features = false }
 
 nsh-music-platforms = { path = "platforms" }
 nsh-music-core = { path = "crates/nsh-music-core" }
