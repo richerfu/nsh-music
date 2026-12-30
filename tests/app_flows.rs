@@ -601,7 +601,7 @@ fn desktop_local_wav_scan_playback_and_capability_gated_now_playing() {
     app.wait_for("还没有音乐").unwrap();
 
     // 1. Pick local music folder via Home CTA -> lofty scans real WAVs + sidecar LRC.
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
 
     app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
@@ -979,7 +979,7 @@ fn pad_landscape_and_portrait_adaptive_flows() {
     );
 
     // Scan local WAVs via Home CTA, play a track, and inspect Now Playing on Pad Landscape.
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:pad-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -1187,7 +1187,7 @@ fn phone_flows_back_press_sheet_dismiss_and_touch_targets() {
     app.wait_for_gone("切换音乐源", GONE_TIMEOUT).unwrap();
 
     // 5. Scan local WAV folder, play a track -> floating mini-player dock appears.
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -1336,7 +1336,7 @@ fn phone_single_header_and_web_sign_in_refresh() {
     app.press("id:phone-plugins-install-btn").unwrap();
     app.wait_for("id:install-plugin-pick-folder").unwrap();
 
-    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.on_open_dialog(vec![plugin_dir]).unwrap();
     app.press("id:install-plugin-pick-folder").unwrap();
     app.wait_for("确认安装插件").unwrap();
     app.press("role:button[确认]").unwrap();
@@ -1541,7 +1541,7 @@ fn phone_browse_tab_cache_and_idempotent_switch() {
     app.press("id:phone-plugins-install-btn").unwrap();
     app.wait_for("id:install-plugin-pick-folder").unwrap();
 
-    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.on_open_dialog(vec![plugin_dir]).unwrap();
     app.press("id:install-plugin-pick-folder").unwrap();
     app.wait_for("确认安装插件").unwrap();
     app.press("role:button[确认]").unwrap();
@@ -1730,7 +1730,7 @@ fn phone_source_switcher_and_reactive_plugin_card_status() {
     app.press("id:phone-plugins-install-btn").unwrap();
     app.wait_for("id:install-plugin-pick-folder").unwrap();
 
-    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.on_open_dialog(vec![plugin_dir]).unwrap();
     app.press("id:install-plugin-pick-folder").unwrap();
     app.wait_for("id:confirm-plugin-install-btn").unwrap();
     app.press("id:confirm-plugin-install-btn").unwrap();
@@ -1817,7 +1817,7 @@ fn phone_mobile_virtual_compat_toggle_and_plugin_runtime_error_banner() {
     // 2. Install the yt-dlp fixture plugin; with virtualization ON it displays `移动端虚拟化兼容`.
     app.press("id:phone-plugins-install-btn").unwrap();
     app.wait_for("id:install-plugin-pick-folder").unwrap();
-    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.on_open_dialog(vec![plugin_dir]).unwrap();
     app.press("id:install-plugin-pick-folder").unwrap();
     app.wait_for("id:confirm-plugin-install-btn").unwrap();
     app.wait_for("移动端虚拟化兼容").unwrap();
@@ -1921,7 +1921,7 @@ fn phone_now_playing_more_tab_and_song_more_sheet() {
     app.wait_for("还没有音乐").unwrap();
 
     // 1. Scan local WAV folder and start playback so multiple tracks are in the queue.
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -2410,7 +2410,7 @@ fn form_factor_parity_source_switcher_virtual_compat_and_now_playing() {
         app.wait_for_gone("id:settings-sidebar", GONE_TIMEOUT)
             .unwrap();
 
-        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.on_open_dialog(vec![music_dir.clone()]).unwrap();
         app.press("role:button[添加音乐文件夹]").unwrap();
         app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
             .unwrap();
@@ -2667,7 +2667,7 @@ fn deep_link_install_plugin_closes_now_playing_and_stages_across_form_factors() 
         let mut app = guard.start_viewport(1280.0, 800.0, Os::MacOs, Idiom::Desktop);
         app.wait_for("id:desktop-shell").unwrap();
 
-        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.on_open_dialog(vec![music_dir.clone()]).unwrap();
         app.press("role:button[添加音乐文件夹]").unwrap();
         app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
             .unwrap();
@@ -3302,7 +3302,7 @@ fn desktop_and_pad_landscape_now_playing_no_tab_bar_overlap_or_bottom_clip() {
             true,
         );
         app.wait_for("id:desktop-shell").unwrap();
-        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.on_open_dialog(vec![music_dir.clone()]).unwrap();
         app.press("role:button[添加音乐文件夹]").unwrap();
         app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
             .unwrap();
@@ -3803,7 +3803,7 @@ fn switching_music_source_clears_browsing_category_search_playback_and_now_playi
     app.wait_for("id:desktop-shell").unwrap();
 
     // Seed Local Music so same-route Home -> Home switch later has observable local tracks.
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -4042,7 +4042,7 @@ fn track_table_lossless_badge_and_header_alignment() {
 
     let mut app = guard.start_viewport(1000.0, 720.0, Os::MacOs, Idiom::Desktop);
     app.wait_for("id:desktop-shell").unwrap();
-    app.on_pick_paths(vec![music_dir]).unwrap();
+    app.on_open_dialog(vec![music_dir]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:desktop-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -5597,7 +5597,7 @@ fn desktop_popups_scoped_to_originating_window_without_duplication() {
         }
 
         // 1b. Main window toast while Settings is ALSO open: ONLY in Main.
-        app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+        app.on_open_dialog(vec![music_dir.clone()]).unwrap();
         app.press("id:desktop-main-viewport >> role:button[添加音乐文件夹]")
             .unwrap();
         app.wait_for("id:toast-overlay-main >> text:/扫描完成/")
@@ -6167,7 +6167,7 @@ fn cross_platform_title_bar_drag_pad_now_playing_and_settings_safe_area() {
 
         // Import & play a local track, then open Now Playing in Pad layout.
         if label == "macOS" {
-            app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+            app.on_open_dialog(vec![music_dir.clone()]).unwrap();
             app.press("role:button[添加音乐文件夹]").unwrap();
         }
         app.wait_for("id:pad-main-viewport >> text:Acoustic Sunrise")
@@ -6353,7 +6353,7 @@ fn route_local_refreshes_reactively_while_another_plugin_source_is_active() {
     app.wait_for("id:shell-phone").unwrap();
 
     // 1. Add initial local music folder so `local_folders` already contains `music_dir`.
-    app.on_pick_paths(vec![music_dir.clone()]).unwrap();
+    app.on_open_dialog(vec![music_dir.clone()]).unwrap();
     app.press("role:button[添加音乐文件夹]").unwrap();
     app.wait_for("id:phone-main-viewport >> text:Acoustic Sunrise")
         .unwrap();
@@ -6365,7 +6365,7 @@ fn route_local_refreshes_reactively_while_another_plugin_source_is_active() {
     app.wait_for("id:phone-plugins-install-btn").unwrap();
     app.press("id:phone-plugins-install-btn").unwrap();
     app.wait_for("id:install-plugin-pick-folder").unwrap();
-    app.on_pick_paths(vec![plugin_dir]).unwrap();
+    app.on_open_dialog(vec![plugin_dir]).unwrap();
     app.press("id:install-plugin-pick-folder").unwrap();
     app.wait_for("role:button[确认]").unwrap();
     app.press("role:button[确认]").unwrap();

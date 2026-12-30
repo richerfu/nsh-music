@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::picker::{FilePickRequest, PickedFile, PickedStatus};
 use nsh_core::prelude::*;
 use nsh_music_audio::{
@@ -2305,12 +2305,13 @@ impl AppStore {
         let title = self.t("plugins.from_folder").to_string();
         let btn = self.t("common.open").to_string();
         self.spawn_app(async move {
-            match pick_paths(OpenDialog::folders().title(title).button_label(btn)).await {
-                Ok(Some(paths)) => {
-                    if let Some(first) = paths.into_iter().next() {
-                        store.stage_local_plugin_dir(first);
-                    }
-                }
+            match FileDialog::new()
+                .title(title)
+                .button_label(btn)
+                .open_folder()
+                .await
+            {
+                Ok(Some(path)) => store.stage_local_plugin_dir(path),
                 Ok(None) => {}
                 Err(err) => {
                     store.toasts.error(err);
@@ -2369,19 +2370,14 @@ impl AppStore {
         let title = self.t("plugins.from_zip").to_string();
         let btn = self.t("common.open").to_string();
         self.spawn_app(async move {
-            match pick_paths(
-                OpenDialog::files()
-                    .filter(FileFilter::new("ZIP", ["zip"]))
-                    .title(title)
-                    .button_label(btn),
-            )
-            .await
+            match FileDialog::new()
+                .filter(FileFilter::new("ZIP", ["zip"]))
+                .title(title)
+                .button_label(btn)
+                .open_file()
+                .await
             {
-                Ok(Some(paths)) => {
-                    if let Some(first) = paths.into_iter().next() {
-                        store.stage_zip_plugin(first);
-                    }
-                }
+                Ok(Some(path)) => store.stage_zip_plugin(path),
                 Ok(None) => {}
                 Err(err) => {
                     store.toasts.error(err);
@@ -4675,15 +4671,13 @@ impl AppStore {
         let title = self.t("library.add_folder").to_string();
         let btn = self.t("common.add").to_string();
         self.spawn_app(async move {
-            match pick_paths(
-                OpenDialog::folders()
-                    .multiple(true)
-                    .title(title)
-                    .button_label(btn),
-            )
-            .await
+            match FileDialog::new()
+                .title(title)
+                .button_label(btn)
+                .open_folders()
+                .await
             {
-                Ok(Some(paths)) if !paths.is_empty() => {
+                Ok(paths) if !paths.is_empty() => {
                     store.invalidate_browse_cache();
                     store.settings.update(|s| {
                         for p in paths {
@@ -5741,7 +5735,7 @@ impl AppStore {
 
         self.spawn_app(async move {
             // Fast path: if this track is already in the logical track-keyed audio disk cache,
-            // open SaveDialog immediately and copy the cached file with zero network wait.
+            // open FileDialog immediately and copy the cached file with zero network wait.
             // If an external cleaner removed the cached file while the dialog was open, fall
             // through seamlessly to downloading from the remote stream into the chosen path.
             let mut chosen_dest: Option<PathBuf> = None;
@@ -5757,7 +5751,7 @@ impl AppStore {
                     title_label.clone(),
                     btn_label.clone(),
                 );
-                let Ok(Some(dest)) = pick_save_path(dialog).await else {
+                let Ok(Some(dest)) = dialog.save_file().await else {
                     return;
                 };
                 store.toasts.info(downloading_msg.clone());
@@ -5805,7 +5799,7 @@ impl AppStore {
             } else {
                 let ext = infer_audio_ext(&stream.media_type, &stream.url);
                 let dialog = build_download_save_dialog(&track, &ext, title_label, btn_label);
-                let Ok(Some(dest)) = pick_save_path(dialog).await else {
+                let Ok(Some(dest)) = dialog.save_file().await else {
                     return;
                 };
                 store.toasts.info(downloading_msg);
@@ -7966,10 +7960,10 @@ fn build_download_save_dialog(
     ext: &str,
     title_label: String,
     btn_label: String,
-) -> SaveDialog {
+) -> FileDialog {
     let suggested = build_download_filename(track, ext);
 
-    let mut dialog = SaveDialog::new()
+    let mut dialog = FileDialog::new()
         .file_name(suggested)
         .title(title_label)
         .button_label(btn_label)

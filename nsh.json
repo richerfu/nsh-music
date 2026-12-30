@@ -120,6 +120,9 @@
     ]
   },
   "dependencies": {
-    "nsh-platform-harmonyos": "0.9.1"
+    "nsh-platform-harmonyos": {
+      "github": "huacnlee/nsh-platform-harmonyos",
+      "rev": "96240b40cc4368a97fcc28ae7dd2c99ab4f63c18"
+    }
   }
 }

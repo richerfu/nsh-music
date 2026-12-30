@@ -15,25 +15,25 @@ edition = "2024"
 license = "AGPL-3.0"
 
 [workspace.dependencies]
-nsh-core = { version = "0.9" }
-nsh-base = { version = "0.9", default-features = false }
-nsh-engine = { version = "0.9", default-features = false }
-nsh-testing = { version = "0.9", default-features = false }
-nsh-platform-macos = { version = "0.9", default-features = false, features = ["shader", "svg"] }
-nsh-platform-linux = { version = "0.9", default-features = false, features = [
+nsh-core = { version = "=0.11.0" }
+nsh-base = { version = "=0.11.0", default-features = false }
+nsh-engine = { version = "=0.11.0", default-features = false }
+nsh-testing = { version = "=0.11.0", default-features = false }
+nsh-platform-macos = { version = "=0.11.0", default-features = false, features = ["shader", "svg"] }
+nsh-platform-linux = { version = "=0.11.0", default-features = false, features = [
   "shader",
   "svg",
   "net",
   "sound",
   "webp",
 ] }
-nsh-platform-windows = { version = "0.9", default-features = false, features = [
+nsh-platform-windows = { version = "=0.11.0", default-features = false, features = [
   "shader",
   "svg",
   "net",
   "webp",
 ] }
-nsh-platform-harmonyos = { version = "0.9.1", default-features = false }
+nsh-platform-harmonyos = { version = "=0.11.0", default-features = false }
 
 nsh-music-platforms = { path = "platforms" }
 nsh-music-core = { path = "crates/nsh-music-core" }
@@ -71,7 +71,7 @@ md-5 = "0.10"
 sha2 = "0.10"
 aes = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-quickjs-jit = { version = "=0.14.2", default-features = false, features = [
+quickjs-jit = { version = "=0.15.3", default-features = false, features = [
   "std",
   "futures",
   "loader",

@@ -6,7 +6,7 @@ name: Release
 # - Linux (x86_64, arm64): .AppImage + .tar.gz
 # - iOS (arm64): unsigned .ipa for free sideloading (SideStore / AltStore / Sideloadly / TrollStore)
 # - Android: arm64-v8a .apk + universal (arm64-v8a + x86_64) .apk
-# - HarmonyOS (arm64): .hap built via `nsh-platform-harmonyos` 0.9.1 + `ohpm-rs` + `@ohos-rs/arkdown`
+# - HarmonyOS (arm64): .hap built via `nsh-platform-harmonyos` 0.11.0 + `ohpm-rs` + `@ohos-rs/arkdown`
 
 on:
   push:
@@ -47,8 +47,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_VERSION: v0.9.0
-  NSH_HARMONYOS_VERSION: 0.9.1
+  NSH_VERSION: v0.11.0
+  NSH_HARMONYOS_REV: 96240b40cc4368a97fcc28ae7dd2c99ab4f63c18
   OHPM_RS_VERSION: 0.7.0
   ARKDOWN_VERSION: 0.1.6
   CARGO_INCREMENTAL: "0"
@@ -589,7 +589,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/nsh-platform-harmonyos
-          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-linux-x64
+          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_REV }}-linux-x64
 
       - name: Setup HarmonyOS toolchain, ohpm-rs & @ohos-rs/arkdown
         if: matrix.platform == 'harmonyos'
@@ -642,7 +642,8 @@ jobs:
           rustup target add aarch64-unknown-linux-ohos
 
           if [[ ! -x "$HOME/.cargo/bin/nsh-platform-harmonyos" ]]; then
-            cargo install nsh-platform-harmonyos --version "${NSH_HARMONYOS_VERSION}" --locked
+            cargo install nsh-platform-harmonyos --locked \
+              --git https://github.com/huacnlee/nsh-platform-harmonyos --rev "$NSH_HARMONYOS_REV"
           fi
           "$HOME/.cargo/bin/nsh-platform-harmonyos" --version
 
@@ -664,7 +665,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cargo/bin/nsh-platform-harmonyos
-          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_VERSION }}-linux-x64
+          key: nsh-platform-harmonyos-${{ env.NSH_HARMONYOS_REV }}-linux-x64
 
       - name: Package HarmonyOS HAP (arm64)
         if: matrix.platform == 'harmonyos'
