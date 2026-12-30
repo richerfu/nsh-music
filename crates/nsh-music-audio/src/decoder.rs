@@ -42,6 +42,15 @@ pub enum DecoderPreference {
 pub trait AudioDecoder: Send {
     fn spec(&self) -> AudioSpec;
 
+    /// Current packet format, without cloning codec metadata in the decode loop.
+    fn pcm_format(&self) -> crate::OutputConfig {
+        let spec = self.spec();
+        crate::OutputConfig {
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+        }
+    }
+
     /// Appends decoded interleaved `f32` PCM samples to `out`, returning the number of
     /// interleaved samples written. Returns `Ok(0)` at clean EOF.
     fn read_pcm(&mut self, out: &mut Vec<f32>) -> AudioResult<usize>;
@@ -805,6 +814,13 @@ pub mod symphonia_impl {
     impl AudioDecoder for SymphoniaDecoder {
         fn spec(&self) -> AudioSpec {
             self.spec.clone()
+        }
+
+        fn pcm_format(&self) -> crate::OutputConfig {
+            crate::OutputConfig {
+                sample_rate: self.spec.sample_rate,
+                channels: self.spec.channels,
+            }
         }
 
         fn read_pcm(&mut self, out: &mut Vec<f32>) -> AudioResult<usize> {

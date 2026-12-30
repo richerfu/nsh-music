@@ -109,7 +109,7 @@ impl EngineActor {
         self.abort_active_prefetch();
         self.decoder = None;
         self.atomics.playing.store(false, Ordering::Release);
-        if self.output_started {
+        if self.output_request.is_some() {
             let _ = self.output.pause();
         }
         self.clear_ring_and_timeline(0);
@@ -243,7 +243,7 @@ impl EngineActor {
             }
             self.snapshot.position_ms = pos;
             self.atomics.reset_timeline(pos);
-            self.publish_snapshot();
+            self.publish_position();
             if self.last_remote_pos_sync.elapsed() >= Duration::from_secs(5) {
                 self.remote.update_playback_full(
                     RemotePlaybackStatus::Playing,

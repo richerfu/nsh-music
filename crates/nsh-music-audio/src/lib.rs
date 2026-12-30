@@ -393,7 +393,16 @@ mod tests {
             samples.push(s);
             samples.push(s);
         }
+        let mut hidden = dsp.clone();
+        let mut without_fft = samples.clone();
+        hidden.set_spectrum_enabled(false);
+        hidden.process_interleaved(&mut without_fft);
         dsp.process_interleaved(&mut samples);
+        assert_eq!(samples, without_fft, "visualization must not change audio");
+        assert_eq!(hidden.spectrum(), [0.0; SPECTRUM_BANDS]);
+        hidden.set_spectrum_enabled(true);
+        hidden.process_interleaved(&mut without_fft);
+        assert!(hidden.spectrum().iter().any(|&v| v > 0.0));
 
         let max_abs = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(
@@ -755,39 +764,31 @@ mod tests {
     }
 
     #[test]
-    fn test_fixed_pcm_ring_wraparound_and_resampler() {
-        let mut ring = player::FixedPcmRing::new(1024);
+    fn test_fixed_pcm_ring_wraparound() {
+        use ringbuf::{
+            HeapRb,
+            traits::{Consumer, Observer, Producer, Split},
+        };
+        let (mut writer, mut reader) = HeapRb::new(1024).split();
         let chunk_a: Vec<f32> = (0..700).map(|i| i as f32).collect();
-        assert_eq!(ring.push_slice(&chunk_a), 700);
-        assert_eq!(ring.len(), 700);
+        assert_eq!(writer.push_slice(&chunk_a), 700);
+        assert_eq!(writer.occupied_len(), 700);
 
         let mut out_a = vec![0.0f32; 500];
-        assert_eq!(ring.pop_slice(&mut out_a), 500);
+        assert_eq!(reader.pop_slice(&mut out_a), 500);
         assert_eq!(&out_a[..], &chunk_a[..500]);
-        assert_eq!(ring.len(), 200);
+        assert_eq!(writer.occupied_len(), 200);
 
         // Push across wraparound boundary.
         let chunk_b: Vec<f32> = (1000..1600).map(|i| i as f32).collect();
-        assert_eq!(ring.push_slice(&chunk_b), 600);
-        assert_eq!(ring.len(), 800);
+        assert_eq!(writer.push_slice(&chunk_b), 600);
+        assert_eq!(writer.occupied_len(), 800);
 
         let mut out_all = vec![0.0f32; 800];
-        assert_eq!(ring.pop_slice(&mut out_all), 800);
+        assert_eq!(reader.pop_slice(&mut out_all), 800);
         assert_eq!(&out_all[..200], &chunk_a[500..700]);
         assert_eq!(&out_all[200..800], &chunk_b[..600]);
-        assert_eq!(ring.len(), 0);
-
-        // Resample 44.1kHz stereo -> 48kHz stereo using reusable scratch buffers.
-        let mut ch_scratch = Vec::new();
-        let mut out = Vec::new();
-        let input_44k = vec![0.5f32; 441 * 2];
-        player::convert_pcm(&input_44k, 44_100, 2, 48_000, 2, &mut ch_scratch, &mut out);
-        assert_eq!(out.len(), 480 * 2);
-        assert!(
-            ch_scratch.is_empty(),
-            "same-channel resample should not touch channel_scratch"
-        );
-        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert_eq!(writer.occupied_len(), 0);
     }
 
     #[cfg(feature = "audio-symphonia")]
@@ -1101,19 +1102,36 @@ mod tests {
             fail_resume: Arc<AtomicBool>,
             fail_start: Arc<AtomicBool>,
             start_count: Arc<AtomicUsize>,
+            replacement: std::sync::mpsc::Sender<RenderCallback>,
         }
 
         impl AudioOutput for PollingMockOutput {
             fn start(
                 &mut self,
-                spec: OutputConfig,
+                _spec: OutputConfig,
                 render: RenderCallback,
             ) -> AudioResult<OutputConfig> {
-                self.start_count.fetch_add(1, Ordering::SeqCst);
+                let previous = self.start_count.fetch_add(1, Ordering::SeqCst);
                 if self.fail_start.load(Ordering::Acquire) {
                     return Err(AudioError::Output("simulated focus denied".into()));
                 }
-                self.inner.start(spec, render)
+                if previous == 0 {
+                    self.inner.start(
+                        OutputConfig {
+                            sample_rate: 24_000,
+                            channels: 1,
+                        },
+                        render,
+                    )
+                } else {
+                    // Inspect the first callback after switching devices, before any
+                    // of the mono frames buffered for the old device have played.
+                    self.replacement.send(render).unwrap();
+                    Ok(OutputConfig {
+                        sample_rate: 48_000,
+                        channels: 2,
+                    })
+                }
             }
 
             fn pause(&mut self) -> AudioResult<()> {
@@ -1153,6 +1171,7 @@ mod tests {
         let fail_resume = Arc::new(AtomicBool::new(false));
         let fail_start = Arc::new(AtomicBool::new(false));
         let start_count = Arc::new(AtomicUsize::new(0));
+        let (replacement, callbacks) = std::sync::mpsc::channel();
 
         let mock = PollingMockOutput {
             inner: NullOutput::with_tick_interval(Duration::from_millis(2)),
@@ -1160,6 +1179,7 @@ mod tests {
             fail_resume: Arc::clone(&fail_resume),
             fail_start: Arc::clone(&fail_start),
             start_count: Arc::clone(&start_count),
+            replacement,
         };
 
         let engine = AudioEngine::with_output(
@@ -1232,6 +1252,19 @@ mod tests {
         assert!(
             start_count.load(Ordering::SeqCst) > before_starts,
             "invalidated stream resume failure must trigger stream recreation"
+        );
+        let mut render = callbacks.recv_timeout(Duration::from_secs(1)).unwrap();
+        let mut stereo = [0.0; 4800 * 2];
+        let before = engine.position_ms();
+        render(&mut stereo);
+        assert_eq!(engine.position_ms() - before, 100);
+        assert!(stereo.iter().any(|x| x.abs() > 0.001));
+        assert!(
+            stereo
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1])
         );
 
         engine.shutdown();

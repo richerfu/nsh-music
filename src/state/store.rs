@@ -3671,15 +3671,11 @@ impl AppStore {
     /// Jumps playback to an existing item in the queue without clearing any
     /// active paginated/radio queue continuation.
     pub fn play_from_queue(&self, index: usize) {
-        let q = self.queue.get_untracked();
-        let Some(selected) = q.get(index).cloned() else {
+        let Some(selected) = self.queue.with_untracked(|q| q.get(index).cloned()) else {
             return;
         };
-        let engine_has_queue = self
-            .audio
-            .with(|a| !a.snapshot().queue.is_empty() && index < a.snapshot().queue.len());
-        if !engine_has_queue {
-            self.play_list(q, index);
+        if self.audio.with(|a| index >= a.snapshot().queue.len()) {
+            self.play_list(self.queue.get_untracked(), index);
             return;
         }
         self.playback_gen.with(|g| *g = g.wrapping_add(1));
@@ -3887,23 +3883,13 @@ impl AppStore {
             return;
         }
         let currently_playing = self.is_playing.get_untracked();
-        if !currently_playing {
-            let status = self.playback_status.get_untracked();
-            if matches!(status, PlaybackStatus::Stopped) {
-                let q = self.queue.get_untracked();
-                let idx = self.current_index.get_untracked().unwrap_or(0);
-                if !q.is_empty() {
-                    let engine_has_queue = self
-                        .audio
-                        .with(|a| !a.snapshot().queue.is_empty() && idx < a.snapshot().queue.len());
-                    if engine_has_queue {
-                        self.play_from_queue(idx);
-                    } else {
-                        self.play_list(q, idx);
-                    }
-                    return;
-                }
-            }
+        if !currently_playing
+            && self.playback_status.get_untracked() == PlaybackStatus::Stopped
+            && let Some(last) = self.queue.with_untracked(|q| q.len().checked_sub(1))
+        {
+            let index = self.current_index.get_untracked().unwrap_or(0).min(last);
+            self.play_from_queue(index);
+            return;
         }
         let next_playing = !currently_playing;
         self.pending_play_intent
@@ -3948,19 +3934,16 @@ impl AppStore {
         self.pending_seek.replace(None);
         self.pending_play_intent.replace(None);
         self.audio.with(|a| a.next_track());
-        let q = self.queue.get_untracked();
-        if q.is_empty() {
+        if self.shuffle.get_untracked() || self.queue.with_untracked(Vec::is_empty) {
             self.scrubber_preview_ms.set(None);
             return;
         }
-        let cur = self.current_index.get_untracked().unwrap_or(0);
-        if self.shuffle.get_untracked() {
-            self.scrubber_preview_ms.set(None);
-            return;
-        }
-        if cur + 1 < q.len() {
-            let next_idx = cur + 1;
-            let next_track = q[next_idx].clone();
+        let next_idx = self
+            .current_index
+            .get_untracked()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if let Some(next_track) = self.queue.with_untracked(|q| q.get(next_idx).cloned()) {
             batch(|| {
                 self.current_index.set(Some(next_idx));
                 self.current_track.set(Some(next_track.clone()));
@@ -3982,7 +3965,7 @@ impl AppStore {
             self.repeat.get_untracked(),
             RepeatMode::All | RepeatMode::One
         ) {
-            let next_track = q[0].clone();
+            let next_track = self.queue.with_untracked(|q| q[0].clone());
             batch(|| {
                 self.current_index.set(Some(0));
                 self.current_track.set(Some(next_track.clone()));
@@ -4003,14 +3986,15 @@ impl AppStore {
         self.pending_seek.replace(None);
         self.pending_play_intent.replace(None);
         self.audio.with(|a| a.prev_track());
-        let q = self.queue.get_untracked();
-        if q.is_empty() {
+        let cur = self.current_index.get_untracked().unwrap_or(0);
+        let Some((prev_idx, prev_track)) = self.queue.with_untracked(|q| {
+            let last = q.len().checked_sub(1)?;
+            let index = cur.checked_sub(1).unwrap_or(last).min(last);
+            Some((index, q[index].clone()))
+        }) else {
             self.scrubber_preview_ms.set(None);
             return;
-        }
-        let cur = self.current_index.get_untracked().unwrap_or(0);
-        let prev_idx = if cur > 0 { cur - 1 } else { q.len() - 1 };
-        let prev_track = q[prev_idx].clone();
+        };
         batch(|| {
             self.current_index.set(Some(prev_idx));
             self.current_track.set(Some(prev_track.clone()));
@@ -7409,16 +7393,18 @@ impl AppStore {
         if self.settings.with_untracked(|s| s.smoke_progress) {
             return true;
         }
-        !matches!(
-            self.route.get_untracked(),
-            Route::Settings
-                | Route::SettingsDetail(_)
-                | Route::PluginDetail { .. }
-                | Route::Plugins
-                | Route::Radio
-                | Route::Podcasts
-                | Route::Playlists
-        )
+        self.route.with_untracked(|route| {
+            !matches!(
+                route,
+                Route::Settings
+                    | Route::SettingsDetail(_)
+                    | Route::PluginDetail { .. }
+                    | Route::Plugins
+                    | Route::Radio
+                    | Route::Podcasts
+                    | Route::Playlists
+            )
+        })
     }
 
     fn sync_from_audio_engine(&self) {
@@ -7599,8 +7585,6 @@ impl AppStore {
                         != snap.current_track.as_ref()
                 });
 
-            self.last_snapshot.replace(Some(snap.clone()));
-
             let mut pos_updated = false;
             let mut playback_error_toast = if control_error {
                 snap.source_error.as_ref().map(ToString::to_string)
@@ -7699,7 +7683,7 @@ impl AppStore {
                 }
 
                 if queue_changed {
-                    self.queue.set(snap.queue.clone());
+                    self.queue.set(snap.queue.as_ref().clone());
                 }
                 if !snap.queue.is_empty()
                     && self.current_index.get_untracked() != snap.current_index
@@ -7769,9 +7753,12 @@ impl AppStore {
             if engine_has_track && (pos_updated || track_changed || status_changed) {
                 self.update_active_lyric(snap.position_ms);
             }
+            self.last_snapshot.replace(Some(snap));
         }
 
-        if self.is_playing.get_untracked() && self.needs_spectrum() {
+        let show_spectrum = self.is_playing.get_untracked() && self.needs_spectrum();
+        self.audio.with(|a| a.set_spectrum_enabled(show_spectrum));
+        if show_spectrum {
             let spec = self.audio.with(|a| a.spectrum());
             let changed = self.spectrum.with_untracked(|prev| {
                 prev.iter()
