@@ -413,6 +413,13 @@ mod ffmpeg_impl {
             self.spec.clone()
         }
 
+        fn pcm_format(&self) -> crate::OutputConfig {
+            crate::OutputConfig {
+                sample_rate: self.spec.sample_rate,
+                channels: self.spec.channels,
+            }
+        }
+
         fn read_pcm(&mut self, out: &mut Vec<f32>) -> AudioResult<usize> {
             unsafe {
                 loop {

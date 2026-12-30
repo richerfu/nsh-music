@@ -417,6 +417,8 @@ struct AudioCacheInner {
     access_seq: AtomicU64,
     part_seq: AtomicU64,
     entries: Mutex<HashMap<String, CacheEntry>>,
+    // Updated under the entries lock. UI polling must never wait for disk I/O.
+    total_bytes: AtomicU64,
     active_parts: Mutex<HashSet<PathBuf>>,
 }
 
@@ -455,6 +457,7 @@ impl AudioCache {
                 access_seq: AtomicU64::new(1),
                 part_seq: AtomicU64::new(1),
                 entries: Mutex::new(HashMap::new()),
+                total_bytes: AtomicU64::new(0),
                 active_parts: Mutex::new(HashSet::new()),
             }),
         };
@@ -519,11 +522,15 @@ impl AudioCache {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.inner
-            .entries
-            .lock()
-            .map(|e| e.values().map(|v| v.size).sum())
-            .unwrap_or(0)
+        self.inner.total_bytes.load(Ordering::Relaxed)
+    }
+
+    fn remove_entry(&self, entries: &mut HashMap<String, CacheEntry>, key: &str) {
+        if let Some(entry) = entries.remove(key) {
+            self.inner
+                .total_bytes
+                .fetch_sub(entry.size, Ordering::Relaxed);
+        }
     }
 
     pub fn contains(&self, url: &str) -> bool {
@@ -536,7 +543,7 @@ impl AudioCache {
         };
         if !entry.path.is_file() {
             let meta_path = self.meta_path_for_key(&key);
-            guard.remove(&key);
+            self.remove_entry(&mut guard, &key);
             let _ = fs::remove_file(meta_path);
             return false;
         }
@@ -547,7 +554,7 @@ impl AudioCache {
     /// e.g. when a cached file was externally deleted or corrupted.
     pub fn evict_key(&self, key: &str) {
         if let Ok(mut guard) = self.inner.entries.lock() {
-            guard.remove(key);
+            self.remove_entry(&mut guard, key);
         }
         let _ = fs::remove_file(self.meta_path_for_key(key));
     }
@@ -559,15 +566,22 @@ impl AudioCache {
         let Ok(mut guard) = self.inner.entries.lock() else {
             return 0;
         };
-        let missing_keys: Vec<String> = guard
-            .iter()
-            .filter_map(|(key, entry)| (!entry.path.is_file()).then_some(key.clone()))
-            .collect();
-        for key in missing_keys {
-            guard.remove(&key);
-            let _ = fs::remove_file(self.meta_path_for_key(&key));
-        }
-        guard.values().map(|v| v.size).sum()
+        self.prune_missing(&mut guard)
+    }
+
+    fn prune_missing(&self, entries: &mut HashMap<String, CacheEntry>) -> u64 {
+        let mut total = 0;
+        entries.retain(|key, entry| {
+            if entry.path.is_file() {
+                total += entry.size;
+                true
+            } else {
+                let _ = fs::remove_file(self.meta_path_for_key(key));
+                false
+            }
+        });
+        self.inner.total_bytes.store(total, Ordering::Relaxed);
+        total
     }
 
     /// Ensures the configured cache directory exists (recreating it transparently
@@ -678,7 +692,7 @@ impl AudioCache {
         let entry = guard.get_mut(key)?;
         if !entry.path.is_file() {
             let meta_path = self.meta_path_for_key(key);
-            guard.remove(key);
+            self.remove_entry(&mut guard, key);
             let _ = fs::remove_file(meta_path);
             return None;
         }
@@ -738,6 +752,7 @@ impl AudioCache {
             let _ = fs::remove_file(self.meta_path_for_key(&entry.key));
         }
         guard.clear();
+        self.inner.total_bytes.store(0, Ordering::Relaxed);
         drop(guard);
         if let Ok(read_dir) = fs::read_dir(&self.inner.cache_dir) {
             for entry in read_dir.flatten() {
@@ -767,35 +782,30 @@ impl AudioCache {
             .lock()
             .map_err(|_| AudioError::Other("cache mutex poisoned".into()))?;
         // Prune entries already removed externally before enforcing the LRU byte cap.
-        let missing_keys: Vec<String> = guard
-            .iter()
-            .filter_map(|(k, e)| (!e.path.is_file()).then_some(k.clone()))
-            .collect();
-        for key in missing_keys {
-            guard.remove(&key);
-            let _ = fs::remove_file(self.meta_path_for_key(&key));
-        }
-
-        let mut total: u64 = guard.values().map(|e| e.size).sum();
+        let mut total = self.prune_missing(&mut guard);
         if total <= max_bytes {
             return Ok(0);
         }
 
-        let mut sorted: Vec<CacheEntry> = guard.values().cloned().collect();
-        sorted.sort_by_key(|e| e.last_accessed);
+        let mut sorted: Vec<_> = guard
+            .values()
+            .map(|e| (e.last_accessed, e.key.clone()))
+            .collect();
+        sorted.sort_unstable_by_key(|(stamp, _)| *stamp);
 
         let mut evicted = 0usize;
-        for candidate in sorted {
+        for (_, key) in sorted {
             if total <= max_bytes {
                 break;
             }
-            if guard.remove(&candidate.key).is_some() {
-                let _ = fs::remove_file(&candidate.path);
-                let _ = fs::remove_file(self.meta_path_for_key(&candidate.key));
-                total = total.saturating_sub(candidate.size);
+            if let Some(entry) = guard.remove(&key) {
+                let _ = fs::remove_file(&entry.path);
+                let _ = fs::remove_file(self.meta_path_for_key(&key));
+                total = total.saturating_sub(entry.size);
                 evicted += 1;
             }
         }
+        self.inner.total_bytes.store(total, Ordering::Relaxed);
         Ok(evicted)
     }
 
@@ -1338,7 +1348,7 @@ impl AudioCache {
                 .entries
                 .lock()
                 .map_err(|_| AudioError::Other("cache mutex poisoned".into()))?;
-            guard.insert(
+            let old = guard.insert(
                 key.clone(),
                 CacheEntry {
                     key,
@@ -1348,6 +1358,11 @@ impl AudioCache {
                     meta,
                 },
             );
+            let total = self.total_bytes() - old.map_or(0, |entry| entry.size) + size;
+            self.inner.total_bytes.store(total, Ordering::Relaxed);
+            if total <= self.max_bytes() {
+                return Ok(());
+            }
         }
         self.evict_if_needed()?;
         Ok(())
@@ -1968,6 +1983,30 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn cached_byte_count_tracks_replacement_restart_removal_and_eviction() {
+        let dir = test_cache_dir("bytes");
+        let cache = AudioCache::with_dir(dir.clone(), 32).unwrap();
+        cache.put_bytes("a", &[0; 10]).unwrap();
+        cache.put_bytes("a", &[0; 15]).unwrap();
+        let b = cache.put_bytes("b", &[0; 11]).unwrap();
+        assert_eq!(cache.total_bytes(), 26);
+        drop(cache);
+        let cache = AudioCache::with_dir(dir.clone(), 32).unwrap();
+        assert_eq!(cache.total_bytes(), 26);
+        fs::remove_file(b).unwrap();
+        assert!(!cache.contains("b"));
+        assert_eq!(cache.total_bytes(), 15);
+        cache.put_bytes("c", &[0; 20]).unwrap();
+        assert_eq!(cache.total_bytes(), 20);
+        cache.evict_key(&cache_key_for_url("c"));
+        assert_eq!(cache.total_bytes(), 0);
+        cache.put_bytes("d", &[0; 4]).unwrap();
+        cache.clear().unwrap();
+        assert_eq!(cache.total_bytes(), 0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

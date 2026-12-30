@@ -629,7 +629,7 @@ const OHOS_STANDARD_SAMPLE_RATES: &[u32] = &[
 /// Builds an ordered list of `(sample_rate, channels, format)` candidates for
 /// `OH_AudioRenderer` creation, normalizing exotic/multi-channel local files and
 /// falling back cleanly to 48 kHz stereo and `S16Le` if hardware rejects `F32Le`
-/// or hi-res rates (leaving resampling/downmixing to `EngineActor::convert_pcm`).
+/// or hi-res rates (leaving resampling/downmixing to `PcmConverter`).
 #[allow(dead_code)]
 fn ohos_candidate_configs(spec: OutputConfig) -> Vec<(u32, u16, OhosPcmFormat)> {
     let req_rate = if OHOS_STANDARD_SAMPLE_RATES.contains(&spec.sample_rate) {

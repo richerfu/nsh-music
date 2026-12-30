@@ -1,14 +1,20 @@
 mod external;
+mod pcm;
 pub use external::SourceResolver;
+use pcm::PcmConverter;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nsh_music_core::model::{Quality, RepeatMode, SourceError, StreamInfo, Track};
+use ringbuf::{
+    HeapCons, HeapProd, HeapRb,
+    traits::{Consumer, Observer, Producer, Split},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -63,7 +69,8 @@ pub struct PlaybackSnapshot {
     pub status: PlaybackStatus,
     pub source_error: Option<SourceError>,
     pub current_track: Option<Track>,
-    pub queue: Vec<Track>,
+    /// Shared across progress updates. Queue edits detach only when a snapshot holds the old list.
+    pub queue: Arc<Vec<Track>>,
     pub current_index: Option<usize>,
     pub position_ms: u64,
     pub duration_ms: u64,
@@ -88,7 +95,7 @@ impl Default for PlaybackSnapshot {
             status: PlaybackStatus::Stopped,
             source_error: None,
             current_track: None,
-            queue: Vec::new(),
+            queue: Arc::default(),
             current_index: None,
             position_ms: 0,
             duration_ms: 0,
@@ -225,89 +232,10 @@ enum EngineCommand {
     Shutdown,
 }
 
-/// Pre-allocated fixed-capacity circular buffer supporting bulk `copy_from_slice`
-/// transfer with zero heap reallocations during playback.
-pub(crate) struct FixedPcmRing {
-    buf: Box<[f32]>,
-    mask: usize,
-    read_idx: usize,
-    write_idx: usize,
-    len: usize,
-}
-
-impl FixedPcmRing {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let cap = capacity.next_power_of_two().max(1024);
-        Self {
-            buf: vec![0.0f32; cap].into_boxed_slice(),
-            mask: cap - 1,
-            read_idx: 0,
-            write_idx: 0,
-            len: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub(crate) fn free_space(&self) -> usize {
-        self.buf.len() - self.len
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.read_idx = 0;
-        self.write_idx = 0;
-        self.len = 0;
-    }
-
-    pub(crate) fn push_slice(&mut self, data: &[f32]) -> usize {
-        let to_copy = data.len().min(self.free_space());
-        if to_copy == 0 {
-            return 0;
-        }
-        let cap = self.buf.len();
-        let first = to_copy.min(cap - self.write_idx);
-        self.buf[self.write_idx..self.write_idx + first].copy_from_slice(&data[..first]);
-        let second = to_copy - first;
-        if second > 0 {
-            self.buf[..second].copy_from_slice(&data[first..to_copy]);
-        }
-        self.write_idx = (self.write_idx + to_copy) & self.mask;
-        self.len += to_copy;
-        to_copy
-    }
-
-    pub(crate) fn pop_slice(&mut self, out: &mut [f32]) -> usize {
-        let to_copy = out.len().min(self.len);
-        if to_copy == 0 {
-            return 0;
-        }
-        let cap = self.buf.len();
-        let first = to_copy.min(cap - self.read_idx);
-        out[..first].copy_from_slice(&self.buf[self.read_idx..self.read_idx + first]);
-        let second = to_copy - first;
-        if second > 0 {
-            out[first..to_copy].copy_from_slice(&self.buf[..second]);
-        }
-        self.read_idx = (self.read_idx + to_copy) & self.mask;
-        self.len -= to_copy;
-        to_copy
-    }
-
-    pub(crate) fn drain_into(&mut self, dst: &mut Vec<f32>, max_samples: usize) {
-        let to_copy = max_samples.min(self.len);
-        if to_copy == 0 {
-            return;
-        }
-        let start = dst.len();
-        dst.resize(start + to_copy, 0.0);
-        let popped = self.pop_slice(&mut dst[start..]);
-        dst.truncate(start + popped);
-    }
+/// Called only for a format change or a crossfade, off the audio thread.
+fn drain_pcm(reader: &mut HeapCons<f32>, dst: &mut Vec<f32>, limit: usize) {
+    dst.resize(reader.occupied_len().min(limit), 0.0);
+    reader.pop_slice(dst);
 }
 
 /// Lock-free atomic bridge shared between the real-time audio render callback,
@@ -323,7 +251,7 @@ struct AudioAtomics {
     channels: AtomicU32,
     base_position_ms: AtomicU64,
     played_frames_since_seek: AtomicU64,
-    ring_len: AtomicUsize,
+    underrun_frames: AtomicU64,
 
     dsp_gen: AtomicU64,
     volume_bits: AtomicU32,
@@ -335,6 +263,7 @@ struct AudioAtomics {
     pending_dsp_reset: AtomicBool,
 
     spectrum_bits: [AtomicU32; SPECTRUM_BANDS],
+    spectrum_enabled: AtomicBool,
     spectrum_dirty: AtomicBool,
     snapshot_version: AtomicU64,
 }
@@ -349,7 +278,7 @@ impl AudioAtomics {
             channels: AtomicU32::new(2),
             base_position_ms: AtomicU64::new(0),
             played_frames_since_seek: AtomicU64::new(0),
-            ring_len: AtomicUsize::new(0),
+            underrun_frames: AtomicU64::new(0),
 
             dsp_gen: AtomicU64::new(1),
             volume_bits: AtomicU32::new(config.initial_volume.clamp(0.0, 1.0).to_bits()),
@@ -361,6 +290,7 @@ impl AudioAtomics {
             pending_dsp_reset: AtomicBool::new(false),
 
             spectrum_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            spectrum_enabled: AtomicBool::new(true),
             spectrum_dirty: AtomicBool::new(false),
             snapshot_version: AtomicU64::new(1),
         }
@@ -424,6 +354,7 @@ impl AudioAtomics {
         self.base_position_ms
             .store(base_position_ms, Ordering::Release);
         self.played_frames_since_seek.store(0, Ordering::Release);
+        self.underrun_frames.store(0, Ordering::Relaxed);
         self.decoder_eof.store(false, Ordering::Release);
         self.track_ended.store(false, Ordering::Release);
     }
@@ -705,6 +636,14 @@ impl AudioEngine {
         self.inner.signals.atomics.read_spectrum()
     }
 
+    /// Skip visualization work when no spectrum is displayed. Enabled by default.
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        let flag = &self.inner.signals.atomics.spectrum_enabled;
+        if flag.load(Ordering::Relaxed) != enabled {
+            flag.store(enabled, Ordering::Relaxed);
+        }
+    }
+
     /// Subscribes to playback state snapshots via `tokio::sync::watch`.
     pub fn subscribe_state(&self) -> watch::Receiver<PlaybackSnapshot> {
         self.inner.signals.state_tx.subscribe()
@@ -975,7 +914,7 @@ struct ActivePrefetchWorker {
 struct EngineActor {
     config: AudioEngineConfig,
     output: Box<dyn AudioOutput>,
-    output_started: bool,
+    output_request: Option<OutputConfig>,
     output_config: OutputConfig,
     cache: AudioCache,
     resolved_stream_cache: ResolvedStreamCache,
@@ -983,7 +922,10 @@ struct EngineActor {
     snapshot: PlaybackSnapshot,
     signals: Arc<EngineSignals>,
     cmd_tx: Sender<EngineCommand>,
-    ring: Arc<Mutex<FixedPcmRing>>,
+    pcm_writer: HeapProd<f32>,
+    // Only transport operations (seek, track change, output recreation)
+    // need exclusive access to the reader. Decoding never locks it.
+    pcm_reader: Arc<Mutex<HeapCons<f32>>>,
     atomics: Arc<AudioAtomics>,
     decoder: Option<Box<dyn AudioDecoder>>,
     external: external::External,
@@ -997,8 +939,7 @@ struct EngineActor {
     shuffle_cursor: usize,
     shuffle_seed: u64,
     pcm_scratch: Vec<f32>,
-    channel_scratch: Vec<f32>,
-    resampled_scratch: Vec<f32>,
+    converter: PcmConverter,
     overflow_pcm: Vec<f32>,
     overflow_offset: usize,
     crossfade_tail: Vec<f32>,
@@ -1027,11 +968,11 @@ impl EngineActor {
         cmd_tx: Sender<EngineCommand>,
     ) -> Self {
         let atomics = Arc::clone(&signals.atomics);
-        let ring = Arc::new(Mutex::new(FixedPcmRing::new(PCM_RING_CAPACITY)));
+        let (pcm_writer, pcm_reader) = HeapRb::<f32>::new(PCM_RING_CAPACITY).split();
         Self {
             config,
             output,
-            output_started: false,
+            output_request: None,
             output_config: OutputConfig::default(),
             cache,
             resolved_stream_cache,
@@ -1039,7 +980,8 @@ impl EngineActor {
             snapshot,
             signals,
             cmd_tx,
-            ring,
+            pcm_writer,
+            pcm_reader: Arc::new(Mutex::new(pcm_reader)),
             atomics,
             decoder: None,
             external: external::External::default(),
@@ -1053,8 +995,7 @@ impl EngineActor {
             shuffle_cursor: 0,
             shuffle_seed: 0x9e37_79b9_7f4a_7c15,
             pcm_scratch: Vec::with_capacity(8192),
-            channel_scratch: Vec::with_capacity(8192),
-            resampled_scratch: Vec::with_capacity(8192),
+            converter: PcmConverter::default(),
             overflow_pcm: Vec::with_capacity(4096),
             overflow_offset: 0,
             crossfade_tail: Vec::new(),
@@ -1173,7 +1114,7 @@ impl EngineActor {
                 if self.is_epoch_stale(epoch) {
                     return false;
                 }
-                self.snapshot.queue = vec![track];
+                self.snapshot.queue = Arc::new(vec![track]);
                 self.snapshot.current_index = Some(0);
                 self.rebuild_shuffle_order(Some(0));
                 self.load_current_track(explicit_stream.map(|s| *s));
@@ -1194,7 +1135,7 @@ impl EngineActor {
                 }
                 if tracks.is_empty() {
                     self.stop_internal();
-                    self.snapshot.queue.clear();
+                    self.snapshot.queue = Arc::default();
                     self.snapshot.current_index = None;
                     self.snapshot.current_track = None;
                     self.snapshot.duration_ms = 0;
@@ -1204,7 +1145,7 @@ impl EngineActor {
                     self.publish_snapshot();
                 } else {
                     let idx = start_index.min(tracks.len() - 1);
-                    self.snapshot.queue = tracks;
+                    self.snapshot.queue = Arc::new(tracks);
                     self.snapshot.current_index = Some(idx);
                     self.rebuild_shuffle_order(Some(idx));
                     self.load_current_track(None);
@@ -1226,6 +1167,9 @@ impl EngineActor {
                         self.shuffle_cursor = pos;
                     }
                     self.load_current_track(None);
+                } else {
+                    // A stale selection still advanced the UI's transport epoch.
+                    self.publish_snapshot();
                 }
             }
             EngineCommand::Play if self.external.active() => self.external_pause(false),
@@ -1391,7 +1335,9 @@ impl EngineActor {
             }
             EngineCommand::SetReplayGainEnabled(enabled) => {
                 self.snapshot.replay_gain_enabled = enabled;
-                self.atomics.set_replay_gain(0.0, 1.0, enabled);
+                // Toggling normalization must preserve the playing track's gain and peak.
+                self.atomics.rg_enabled.store(enabled, Ordering::Relaxed);
+                self.atomics.dsp_gen.fetch_add(1, Ordering::Release);
                 self.publish_snapshot();
             }
             EngineCommand::SetCrossfadeMs(ms) => {
@@ -1410,7 +1356,7 @@ impl EngineActor {
                 }
             }
             EngineCommand::Enqueue(track) => {
-                self.snapshot.queue.push(track);
+                Arc::make_mut(&mut self.snapshot.queue).push(track);
                 self.rebuild_shuffle_order(self.snapshot.current_index);
                 self.publish_snapshot();
                 if self.snapshot.current_track.is_some() {
@@ -1424,7 +1370,7 @@ impl EngineActor {
                     .current_index
                     .map(|i| (i + 1).min(self.snapshot.queue.len()))
                     .unwrap_or(0);
-                self.snapshot.queue.insert(insert_at, track);
+                Arc::make_mut(&mut self.snapshot.queue).insert(insert_at, track);
                 self.rebuild_shuffle_order(self.snapshot.current_index);
                 self.publish_snapshot();
                 if self.snapshot.current_track.is_some() {
@@ -1451,7 +1397,7 @@ impl EngineActor {
             }
             EngineCommand::RemoveFromQueue(index) => {
                 if index < self.snapshot.queue.len() {
-                    self.snapshot.queue.remove(index);
+                    Arc::make_mut(&mut self.snapshot.queue).remove(index);
                     match self.snapshot.current_index {
                         Some(cur) if cur == index => {
                             if self.snapshot.queue.is_empty() {
@@ -1483,8 +1429,9 @@ impl EngineActor {
             EngineCommand::MoveQueueItem { from, to } => {
                 let len = self.snapshot.queue.len();
                 if from < len && to < len && from != to {
-                    let item = self.snapshot.queue.remove(from);
-                    self.snapshot.queue.insert(to, item);
+                    let queue = Arc::make_mut(&mut self.snapshot.queue);
+                    let item = queue.remove(from);
+                    queue.insert(to, item);
                     if let Some(cur) = self.snapshot.current_index {
                         self.snapshot.current_index = Some(if cur == from {
                             to
@@ -1511,7 +1458,7 @@ impl EngineActor {
                 self.snapshot.epoch = epoch;
                 self.stop_internal();
                 self.clear_attempted_prefetch_keys();
-                self.snapshot.queue.clear();
+                self.snapshot.queue = Arc::default();
                 self.snapshot.current_index = None;
                 self.snapshot.current_track = None;
                 self.snapshot.duration_ms = 0;
@@ -1574,6 +1521,7 @@ impl EngineActor {
         if self.external.active() {
             return;
         }
+        log::info!("audio output event: {ev:?}");
         match ev {
             AudioOutputEvent::DeviceDisconnected | AudioOutputEvent::SystemStop => {
                 self.paused_by_interrupt = false;
@@ -1616,27 +1564,32 @@ impl EngineActor {
     }
 
     fn clear_ring_and_timeline(&mut self, base_position_ms: u64) {
+        self.converter.reset();
         self.overflow_pcm.clear();
         self.overflow_offset = 0;
-        if let Ok(mut ring) = self.ring.lock() {
-            ring.clear();
+        if let Ok(mut reader) = self.pcm_reader.lock() {
+            reader.clear();
         }
-        self.atomics.ring_len.store(0, Ordering::Release);
         self.atomics.reset_timeline(base_position_ms);
     }
 
     fn ensure_output_started(&mut self, desired: OutputConfig) -> AudioResult<()> {
-        if self.output_started {
-            if self.output.resume().is_ok() {
-                self.last_output_poll = Instant::now();
-                return Ok(());
+        if let Some(previous) = self.output_request {
+            // A device may negotiate a fixed fallback format. Reuse that
+            // stream for the same request, but don't pin the whole queue to
+            // the first track's sample rate or channel count.
+            if desired == previous || desired == self.output_config {
+                if self.output.resume().is_ok() {
+                    self.last_output_poll = Instant::now();
+                    return Ok(());
+                }
+                log::warn!("audio output resume failed, recreating stream");
             }
-            log::warn!("audio output resume failed in ensure_output_started; recreating stream");
             let _ = self.output.stop();
-            self.output_started = false;
+            self.output_request = None;
         }
 
-        let ring = Arc::clone(&self.ring);
+        let pcm_reader = Arc::clone(&self.pcm_reader);
         let atomics = Arc::clone(&self.atomics);
         let initial_dsp_cfg = DspConfig {
             sample_rate: desired.sample_rate,
@@ -1647,9 +1600,7 @@ impl EngineActor {
             ..DspConfig::default()
         };
 
-        // The audio render callback owns `DspProcessor` exclusively (zero mutex around DSP/FFT),
-        // uses non-blocking `try_lock` solely for a sub-microsecond bulk ring memcpy, and
-        // communicates all telemetry & controls via lock-free atomics.
+        // The render callback owns DSP state and reads control changes via atomics.
         let mut dsp = Box::new(DspProcessor::new(initial_dsp_cfg));
         let mut seen_dsp_gen = 0u64;
         let mut seen_rate = desired.sample_rate;
@@ -1658,8 +1609,6 @@ impl EngineActor {
         let negotiated = self.output.start(
             desired,
             Box::new(move |out: &mut [f32]| {
-                out.fill(0.0);
-
                 if atomics.pending_dsp_reset.swap(false, Ordering::AcqRel) {
                     dsp.reset();
                 }
@@ -1690,45 +1639,55 @@ impl EngineActor {
                 }
 
                 if !atomics.playing.load(Ordering::Acquire) {
+                    out.fill(0.0);
                     return;
                 }
 
-                let written = match ring.try_lock() {
-                    Ok(mut guard) => {
-                        let n = guard.pop_slice(out);
-                        atomics.ring_len.store(guard.len(), Ordering::Release);
-                        n
-                    }
+                // Observe EOF before reading: a final packet published after
+                // an empty read must still be consumed on the next callback.
+                let eof = atomics.decoder_eof.load(Ordering::Acquire);
+                let written = match pcm_reader.try_lock() {
+                    Ok(mut reader) => reader.pop_slice(out),
                     Err(_) => {
-                        // Producer is copying a chunk (<1us); output silence rather than
-                        // blocking CoreAudio/WASAPI/AAudio/OHAudio real-time I/O thread.
+                        out.fill(0.0);
                         return;
                     }
                 };
+                out[written..].fill(0.0);
+                if written < out.len() && !eof {
+                    // Count gaps here, report them on the control thread.
+                    let missing = (out.len() - written) / usize::from(ch_u16);
+                    atomics
+                        .underrun_frames
+                        .fetch_add(missing as u64, Ordering::Relaxed);
+                }
 
-                let ch = (ch_u16 as usize).max(1);
+                let analyze = atomics.spectrum_enabled.load(Ordering::Relaxed);
+                if dsp.set_spectrum_enabled(analyze) && !analyze {
+                    atomics.clear_spectrum();
+                }
                 if written > 0 {
                     atomics
                         .played_frames_since_seek
-                        .fetch_add((written / ch) as u64, Ordering::Relaxed);
-                    dsp.process_interleaved(out);
-                    let spec = dsp.spectrum();
-                    atomics.write_spectrum(&spec);
-                } else if atomics.decoder_eof.load(Ordering::Acquire) {
-                    atomics.track_ended.store(true, Ordering::Release);
-                    dsp.decay_spectrum(0.8);
-                    let spec = dsp.spectrum();
-                    atomics.write_spectrum(&spec);
+                        .fetch_add((written / usize::from(ch_u16)) as u64, Ordering::Relaxed);
+                    dsp.process_interleaved(&mut out[..written]);
                 } else {
-                    dsp.decay_spectrum(0.9);
-                    let spec = dsp.spectrum();
-                    atomics.write_spectrum(&spec);
+                    if eof {
+                        atomics.track_ended.store(true, Ordering::Release);
+                    }
+                    if analyze {
+                        dsp.decay_spectrum(if eof { 0.8 } else { 0.9 });
+                    }
+                }
+                if analyze {
+                    atomics.write_spectrum(&dsp.spectrum());
                 }
             }),
         )?;
 
-        self.output_started = true;
+        self.output_request = Some(desired);
         self.output_config = negotiated;
+        log::info!("audio output requested {desired:?}, negotiated {negotiated:?}");
         self.last_output_poll = Instant::now();
         self.snapshot.output_backend = self.output.backend_name().to_owned();
         self.atomics
@@ -1770,14 +1729,13 @@ impl EngineActor {
         self.crossfade_pos = 0;
         if self.snapshot.crossfade_ms > 0
             && self.snapshot.status.is_playing()
-            && let Ok(mut ring) = self.ring.lock()
+            && let Ok(mut reader) = self.pcm_reader.lock()
         {
             let max_xfade_samples = ((self.snapshot.crossfade_ms as usize)
                 * (self.output_config.sample_rate as usize)
                 / 1000)
                 * (self.output_config.channels as usize).max(1);
-            ring.drain_into(&mut self.crossfade_tail, max_xfade_samples);
-            self.atomics.ring_len.store(ring.len(), Ordering::Release);
+            drain_pcm(&mut reader, &mut self.crossfade_tail, max_xfade_samples);
         }
 
         self.snapshot.current_track = Some(track.clone());
@@ -2038,6 +1996,8 @@ impl EngineActor {
         }
 
         let spec = decoder.spec();
+        self.atomics.playing.store(false, Ordering::Release);
+        let previous_output = self.output_config;
         if let Err(err) = self.ensure_output_started(OutputConfig {
             sample_rate: spec.sample_rate,
             channels: spec.channels,
@@ -2078,8 +2038,14 @@ impl EngineActor {
         self.snapshot.decoder_backend = decoder.backend_name().to_owned();
         self.decoder = Some(decoder);
 
-        self.atomics.playing.store(false, Ordering::Release);
         self.clear_ring_and_timeline(0);
+        if previous_output != self.output_config && !self.crossfade_tail.is_empty() {
+            self.converter.convert_buffer(
+                &mut self.crossfade_tail,
+                previous_output,
+                self.output_config,
+            );
+        }
         self.atomics.set_replay_gain(
             stream_info.gain as f32,
             if stream_info.peak > 0.0 {
@@ -2149,28 +2115,58 @@ impl EngineActor {
     }
 
     fn resume_internal(&mut self) {
+        let previous_output = self.output_config;
+        let desired = self.output_request.unwrap_or(previous_output);
+        if let Err(recreate_err) = self.ensure_output_started(desired) {
+            log::warn!("audio output recreate failed after resume error: {recreate_err}");
+            self.atomics.playing.store(false, Ordering::Release);
+            self.snapshot.status = PlaybackStatus::Paused;
+            self.publish_snapshot();
+            self.remote.update_playback_full(
+                RemotePlaybackStatus::Paused,
+                self.snapshot.position_ms,
+                self.snapshot.duration_ms,
+                self.snapshot.buffered_ms,
+            );
+            self.last_remote_pos_sync = Instant::now();
+            return;
+        }
+        if self.output_config != previous_output {
+            // A recreated device can negotiate a new format. Preserve buffered
+            // audio without requiring a seek on a streaming source.
+            self.pcm_scratch.clear();
+            if let Ok(mut reader) = self.pcm_reader.lock() {
+                drain_pcm(&mut reader, &mut self.pcm_scratch, PCM_RING_CAPACITY);
+            }
+            self.pcm_scratch
+                .extend_from_slice(&self.overflow_pcm[self.overflow_offset..]);
+            self.pcm_scratch.extend_from_slice(self.converter.finish());
+            self.converter.convert_buffer(
+                &mut self.pcm_scratch,
+                previous_output,
+                self.output_config,
+            );
+            std::mem::swap(&mut self.overflow_pcm, &mut self.pcm_scratch);
+            self.overflow_offset = 0;
+            if !self.crossfade_tail.is_empty() {
+                let old_len = self.crossfade_tail.len();
+                self.converter.convert_buffer(
+                    &mut self.crossfade_tail,
+                    previous_output,
+                    self.output_config,
+                );
+                // Keep the same fade progress, aligned to an output frame.
+                let channels = usize::from(self.output_config.channels.max(1));
+                let frames = self.crossfade_tail.len() / channels;
+                self.crossfade_pos = ((frames as u64 * self.crossfade_pos as u64) / old_len as u64)
+                    as usize
+                    * channels;
+            }
+            self.atomics.reset_timeline(self.snapshot.position_ms);
+        }
+        self.fill_decoder_buffer();
         self.atomics.trigger_fade_in(10);
         self.atomics.playing.store(true, Ordering::Release);
-        if let Err(err) = self.output.resume() {
-            log::warn!("audio output resume failed ({err}); recreating stream");
-            let _ = self.output.stop();
-            self.output_started = false;
-            if let Err(recreate_err) = self.ensure_output_started(self.output_config) {
-                log::warn!("audio output recreate failed after resume error: {recreate_err}");
-                self.atomics.playing.store(false, Ordering::Release);
-                self.snapshot.status = PlaybackStatus::Paused;
-                self.publish_snapshot();
-                self.remote.update_playback_full(
-                    RemotePlaybackStatus::Paused,
-                    self.snapshot.position_ms,
-                    self.snapshot.duration_ms,
-                    self.snapshot.buffered_ms,
-                );
-                self.last_remote_pos_sync = Instant::now();
-                return;
-            }
-        }
-        self.last_output_poll = Instant::now();
         self.snapshot.status = PlaybackStatus::Playing;
         self.publish_snapshot();
         self.remote.update_playback_full(
@@ -2193,7 +2189,7 @@ impl EngineActor {
         self.atomics.request_dsp_reset();
         self.atomics.clear_spectrum();
         self.atomics.spectrum_dirty.store(false, Ordering::Relaxed);
-        if self.output_started {
+        if self.output_request.is_some() {
             let _ = self.output.pause();
         }
         self.snapshot.source_error = None;
@@ -2296,13 +2292,20 @@ impl EngineActor {
             };
             if clamped != self.snapshot.position_ms {
                 self.snapshot.position_ms = clamped;
-                self.publish_snapshot();
+                self.publish_position();
             }
         }
 
         if self.snapshot.status == PlaybackStatus::Playing
             && self.last_remote_pos_sync.elapsed() >= Duration::from_secs(5)
         {
+            let missed = self.atomics.underrun_frames.swap(0, Ordering::Relaxed);
+            if missed > 0 {
+                log::warn!(
+                    "audio buffer underrun: {missed} silent frames at {} Hz",
+                    self.output_config.sample_rate
+                );
+            }
             self.remote.update_playback_full(
                 RemotePlaybackStatus::Playing,
                 self.snapshot.position_ms,
@@ -2319,11 +2322,9 @@ impl EngineActor {
             self.overflow_offset = 0;
             return true;
         }
-        let Ok(mut ring) = self.ring.lock() else {
-            return false;
-        };
-        let pushed = ring.push_slice(&self.overflow_pcm[self.overflow_offset..]);
-        self.atomics.ring_len.store(ring.len(), Ordering::Release);
+        let pushed = self
+            .pcm_writer
+            .push_slice(&self.overflow_pcm[self.overflow_offset..]);
         self.overflow_offset += pushed;
         if self.overflow_offset >= self.overflow_pcm.len() {
             self.overflow_pcm.clear();
@@ -2335,7 +2336,7 @@ impl EngineActor {
     }
 
     fn fill_decoder_buffer(&mut self) {
-        if self.decoder.is_none() {
+        if self.decoder.is_none() || self.atomics.decoder_eof.load(Ordering::Acquire) {
             return;
         }
         let target_samples = ((self.output_config.sample_rate as usize / 2)
@@ -2343,7 +2344,7 @@ impl EngineActor {
         .min(PCM_RING_CAPACITY.saturating_sub(8192));
 
         // Lock-free fast check: skip decoding if ring is already well-buffered.
-        if self.atomics.ring_len.load(Ordering::Acquire) >= target_samples {
+        if self.pcm_writer.occupied_len() >= target_samples {
             return;
         }
 
@@ -2352,7 +2353,7 @@ impl EngineActor {
         }
 
         loop {
-            if self.atomics.ring_len.load(Ordering::Acquire) >= target_samples {
+            if self.pcm_writer.occupied_len() >= target_samples {
                 break;
             }
 
@@ -2360,64 +2361,50 @@ impl EngineActor {
                 break;
             };
             self.pcm_scratch.clear();
-            match decoder.read_pcm(&mut self.pcm_scratch) {
-                Ok(0) => {
-                    self.atomics.decoder_eof.store(true, Ordering::Release);
-                    break;
-                }
-                Ok(_) => {
-                    let spec = decoder.spec();
-                    self.resampled_scratch.clear();
-                    convert_pcm(
-                        &self.pcm_scratch,
-                        spec.sample_rate,
-                        spec.channels,
-                        self.output_config.sample_rate,
-                        self.output_config.channels,
-                        &mut self.channel_scratch,
-                        &mut self.resampled_scratch,
-                    );
-
-                    // Apply zero-allocation in-place equal-power crossfade against outgoing tail.
-                    if self.crossfade_pos < self.crossfade_tail.len() {
-                        let tail_rem = self.crossfade_tail.len() - self.crossfade_pos;
-                        let overlap = tail_rem.min(self.resampled_scratch.len());
-                        let total_xfade = self.crossfade_tail.len().max(1) as f32;
-                        let progress =
-                            (self.crossfade_pos as f32 + overlap as f32 * 0.5) / total_xfade;
-                        mix_crossfade_in_place(
-                            &self.crossfade_tail[self.crossfade_pos..self.crossfade_pos + overlap],
-                            &mut self.resampled_scratch[..overlap],
-                            progress,
-                        );
-                        self.crossfade_pos += overlap;
-                        if self.crossfade_pos >= self.crossfade_tail.len() {
-                            self.crossfade_tail.clear();
-                            self.crossfade_pos = 0;
-                        }
-                    }
-
-                    let pushed = if let Ok(mut ring) = self.ring.lock() {
-                        let n = ring.push_slice(&self.resampled_scratch);
-                        self.atomics.ring_len.store(ring.len(), Ordering::Release);
-                        n
-                    } else {
-                        break;
-                    };
-
-                    if pushed < self.resampled_scratch.len() {
-                        self.overflow_pcm.clear();
-                        self.overflow_pcm
-                            .extend_from_slice(&self.resampled_scratch[pushed..]);
-                        self.overflow_offset = 0;
-                        break;
-                    }
-                }
+            let read = decoder.read_pcm(&mut self.pcm_scratch);
+            let at_end = matches!(read, Ok(0));
+            let pcm = match read {
+                Ok(0) => self.converter.finish(),
+                Ok(_) => self.converter.convert(
+                    &mut self.pcm_scratch,
+                    decoder.pcm_format(),
+                    self.output_config,
+                ),
                 Err(err) => {
                     log::warn!("audio decode error: {err}");
                     self.atomics.decoder_eof.store(true, Ordering::Release);
                     break;
                 }
+            };
+
+            // Apply zero-allocation in-place equal-power crossfade against outgoing tail.
+            if self.crossfade_pos < self.crossfade_tail.len() {
+                let tail_rem = self.crossfade_tail.len() - self.crossfade_pos;
+                let overlap = tail_rem.min(pcm.len());
+                let total_xfade = self.crossfade_tail.len().max(1) as f32;
+                let progress = (self.crossfade_pos as f32 + overlap as f32 * 0.5) / total_xfade;
+                mix_crossfade_in_place(
+                    &self.crossfade_tail[self.crossfade_pos..self.crossfade_pos + overlap],
+                    &mut pcm[..overlap],
+                    progress,
+                );
+                self.crossfade_pos += overlap;
+                if self.crossfade_pos >= self.crossfade_tail.len() {
+                    self.crossfade_tail.clear();
+                    self.crossfade_pos = 0;
+                }
+            }
+
+            let pushed = self.pcm_writer.push_slice(pcm);
+            if pushed < pcm.len() {
+                self.overflow_pcm.clear();
+                self.overflow_pcm.extend_from_slice(&pcm[pushed..]);
+                self.overflow_offset = 0;
+                break;
+            }
+            if at_end {
+                self.atomics.decoder_eof.store(true, Ordering::Release);
+                break;
             }
         }
     }
@@ -2887,7 +2874,7 @@ impl EngineActor {
         let old_len = self.snapshot.queue.len();
         for track in tracks {
             if track.id.is_empty() || seen.insert((track.source.clone(), track.id.clone())) {
-                self.snapshot.queue.push(track);
+                Arc::make_mut(&mut self.snapshot.queue).push(track);
             }
         }
         let new_len = self.snapshot.queue.len();
@@ -2933,7 +2920,7 @@ impl EngineActor {
         self.clear_ring_and_timeline(0);
         self.atomics.clear_spectrum();
         self.atomics.spectrum_dirty.store(false, Ordering::Relaxed);
-        if self.output_started {
+        if self.output_request.is_some() {
             let _ = self.output.pause();
         }
         self.awaiting_refill = true;
@@ -3042,12 +3029,22 @@ impl EngineActor {
         self.last_remote_pos_sync = Instant::now();
     }
 
+    fn publish_position(&self) {
+        self.signals.state_tx.send_modify(|state| {
+            state.position_ms = self.snapshot.position_ms;
+        });
+        self.notify_state_change();
+    }
+
     fn publish_snapshot(&self) {
-        let snap = self.snapshot.clone();
+        self.signals.state_tx.send_replace(self.snapshot.clone());
+        self.notify_state_change();
+    }
+
+    fn notify_state_change(&self) {
         self.atomics
             .snapshot_version
             .fetch_add(1, Ordering::Release);
-        let _ = self.signals.state_tx.send_replace(snap.clone());
         let callbacks = self
             .signals
             .state_callbacks
@@ -3055,7 +3052,7 @@ impl EngineActor {
             .map(|c| c.clone())
             .unwrap_or_default();
         for cb in callbacks {
-            cb(&snap);
+            cb(&self.snapshot);
         }
     }
 }
@@ -3198,99 +3195,6 @@ pub(crate) fn classify_stream_format(
             && !is_known_lossy_format(&stream_format));
 
     (is_lossless, stream_format)
-}
-
-/// Converts interleaved PCM from `(src_rate, src_ch)` to `(dst_rate, dst_ch)` using
-/// channel mapping and linear interpolation resampling when rates differ, reusing
-/// `channel_scratch` to avoid per-packet heap allocations.
-pub(crate) fn convert_pcm(
-    input: &[f32],
-    src_rate: u32,
-    src_ch: u16,
-    dst_rate: u32,
-    dst_ch: u16,
-    channel_scratch: &mut Vec<f32>,
-    out: &mut Vec<f32>,
-) {
-    let sc = (src_ch as usize).max(1);
-    let dc = (dst_ch as usize).max(1);
-    let src_frames = input.len() / sc;
-    if src_frames == 0 {
-        return;
-    }
-
-    // Fast path: identical sample rate & channel count.
-    if src_rate == dst_rate && sc == dc {
-        out.extend_from_slice(&input[..src_frames * sc]);
-        return;
-    }
-
-    // Zero-copy slice when channel counts match (common 44.1kHz <-> 48kHz stereo on macOS).
-    let src_slice: &[f32] = if sc == dc {
-        &input[..src_frames * sc]
-    } else {
-        channel_scratch.clear();
-        channel_scratch.reserve(src_frames * dc);
-        for frame in input[..src_frames * sc].chunks_exact(sc) {
-            match (sc, dc) {
-                (1, 2) => {
-                    channel_scratch.push(frame[0]);
-                    channel_scratch.push(frame[0]);
-                }
-                (_, 1) => {
-                    let avg = frame.iter().copied().sum::<f32>() / sc as f32;
-                    channel_scratch.push(avg);
-                }
-                (_, 2) => {
-                    channel_scratch.push(frame[0]);
-                    channel_scratch.push(frame[1]);
-                }
-                _ => {
-                    for c in 0..dc {
-                        channel_scratch.push(frame[c % sc]);
-                    }
-                }
-            }
-        }
-        channel_scratch.as_slice()
-    };
-
-    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
-        out.extend_from_slice(src_slice);
-        return;
-    }
-
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
-    out.reserve(dst_frames * dc);
-
-    let last_frame = src_frames - 1;
-    if dc == 2 {
-        for out_f in 0..dst_frames {
-            let src_pos = (out_f as f64) * ratio;
-            let idx0 = (src_pos as usize).min(last_frame);
-            let idx1 = (idx0 + 1).min(last_frame);
-            let frac = (src_pos - idx0 as f64) as f32;
-            let base0 = idx0 * 2;
-            let base1 = idx1 * 2;
-            let l0 = src_slice[base0];
-            let r0 = src_slice[base0 + 1];
-            out.push(l0 + (src_slice[base1] - l0) * frac);
-            out.push(r0 + (src_slice[base1 + 1] - r0) * frac);
-        }
-    } else {
-        for out_f in 0..dst_frames {
-            let src_pos = (out_f as f64) * ratio;
-            let idx0 = (src_pos as usize).min(last_frame);
-            let idx1 = (idx0 + 1).min(last_frame);
-            let frac = (src_pos - idx0 as f64) as f32;
-            for c in 0..dc {
-                let s0 = src_slice[idx0 * dc + c];
-                let s1 = src_slice[idx1 * dc + c];
-                out.push(s0 + (s1 - s0) * frac);
-            }
-        }
-    }
 }
 
 /// Formats a URL for info/warn logs using only scheme + host (+ port), stripping paths,
@@ -4114,6 +4018,96 @@ mod tests {
             }
         }
         wav
+    }
+
+    #[cfg(feature = "audio-symphonia")]
+    #[tokio::test]
+    async fn queue_edits_preserve_snapshots_and_mixed_tracks_renegotiate_output() {
+        use super::{AudioEngine, AudioEngineConfig, StreamCacheConfig, StreamInfo};
+        use crate::NullOutput;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nsh-mixed-{}", std::process::id()));
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    ..Default::default()
+                },
+                prefetch_next: false,
+                crossfade_ms: 150,
+                ..Default::default()
+            },
+            Box::new(NullOutput::new()),
+        )
+        .unwrap();
+        let track = |rate, channels| {
+            let path = dir.join(format!("{rate}.wav"));
+            std::fs::write(&path, make_test_wav_bytes(rate, channels, rate * 5)).unwrap();
+            Track {
+                id: rate.to_string(),
+                source: "local".into(),
+                local_path: path.display().to_string(),
+                ..Track::default()
+            }
+        };
+        let mono = track(22_050, 1);
+        let stereo = track(48_000, 2);
+        let mut state = engine.subscribe_state();
+        let audio = &engine.inner.signals.atomics;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = StreamInfo {
+                url: mono.local_path.clone(),
+                gain: -6.0,
+                peak: 0.75,
+                ..Default::default()
+            };
+            engine.play_stream(mono, stream);
+            let first = state
+                .wait_for(|s| s.status.is_playing())
+                .await
+                .unwrap()
+                .clone();
+            assert_eq!(audio.channels.load(Ordering::Acquire), 1);
+            assert_eq!(audio.sample_rate.load(Ordering::Acquire), 22_050);
+            engine.set_replay_gain_enabled(false);
+            drop(state.wait_for(|s| !s.replay_gain_enabled).await.unwrap());
+            engine.set_replay_gain_enabled(true);
+            drop(state.wait_for(|s| s.replay_gain_enabled).await.unwrap());
+            assert_eq!(
+                audio.rg_gain_bits.load(Ordering::Acquire),
+                (-6.0_f32).to_bits()
+            );
+            assert_eq!(
+                audio.rg_peak_bits.load(Ordering::Acquire),
+                0.75_f32.to_bits()
+            );
+            assert!(Arc::ptr_eq(&first.queue, &engine.snapshot().queue));
+
+            engine.enqueue(stereo);
+            let queued = state
+                .wait_for(|s| s.queue.len() == 2)
+                .await
+                .unwrap()
+                .clone();
+            assert_eq!(first.queue.len(), 1);
+            engine.jump_to_index(1);
+            let next = state
+                .wait_for(|s| {
+                    s.current_index == Some(1) && s.status.is_playing() && s.position_ms > 0
+                })
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&queued.queue, &next.queue));
+            assert_eq!(audio.channels.load(Ordering::Acquire), 2);
+            assert_eq!(audio.sample_rate.load(Ordering::Acquire), 48_000);
+        })
+        .await
+        .expect("mixed queue playback timed out");
+        engine.shutdown();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "audio-symphonia")]

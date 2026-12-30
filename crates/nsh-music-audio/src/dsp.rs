@@ -457,6 +457,7 @@ pub struct DspProcessor {
     ramp_step_per_frame: f32,
     fade: FadeEnvelope,
     limiter: SoftLimiter,
+    spectrum_enabled: bool,
     spectrum: SpectrumAnalyzer,
 }
 
@@ -471,6 +472,7 @@ impl DspProcessor {
             ramp_step_per_frame: 1.0 / ramp_frames,
             fade: FadeEnvelope::new(),
             limiter: SoftLimiter::new(config.limiter_threshold, config.limiter_ceiling),
+            spectrum_enabled: true,
             spectrum: SpectrumAnalyzer::new(config.sample_rate),
             config,
         }
@@ -524,6 +526,17 @@ impl DspProcessor {
         self.spectrum.bands()
     }
 
+    pub(crate) fn set_spectrum_enabled(&mut self, enabled: bool) -> bool {
+        if self.spectrum_enabled == enabled {
+            return false;
+        }
+        self.spectrum_enabled = enabled;
+        if !enabled {
+            self.spectrum.reset();
+        }
+        true
+    }
+
     pub fn decay_spectrum(&mut self, factor: f32) {
         self.spectrum.decay(factor);
     }
@@ -565,8 +578,10 @@ impl DspProcessor {
                 }
             }
         }
-        self.spectrum
-            .push_interleaved(samples, self.config.channels);
+        if self.spectrum_enabled {
+            self.spectrum
+                .push_interleaved(samples, self.config.channels);
+        }
     }
 
     fn compute_target_gain(config: &DspConfig) -> f32 {
