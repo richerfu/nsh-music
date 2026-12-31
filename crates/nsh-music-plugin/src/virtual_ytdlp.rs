@@ -3380,7 +3380,7 @@ fn parse_dash_mpd_audio_candidates(
             let bandwidth = extract_xml_attr(rep_header, "bandwidth")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            let kbps = (bandwidth > 0).then(|| (bandwidth as f64) / 1000.0);
+            let kbps = (bandwidth > 0).then_some((bandwidth as f64) / 1000.0);
             let asr = extract_xml_attr(rep_header, "audioSamplingRate")
                 .and_then(|s| s.parse::<u64>().ok())
                 .or(as_asr);
@@ -3538,7 +3538,7 @@ fn candidates_from_youtubejs(
         }
 
         let bitrate = fmt.average_bitrate.unwrap_or(fmt.bitrate);
-        let kbps = (bitrate > 0).then(|| (bitrate as f64) / 1000.0);
+        let kbps = (bitrate > 0).then_some((bitrate as f64) / 1000.0);
         let abr = if is_muxed { None } else { kbps };
         let tbr = kbps;
         let format_id = if fmt.is_drc && fmt.itag > 0 {

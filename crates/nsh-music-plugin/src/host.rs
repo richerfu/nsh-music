@@ -4374,7 +4374,7 @@ fn encode_output_bytes(bytes: &[u8], encoding: Option<&str>) -> rquickjs::Result
     match encoding.unwrap_or("hex").to_ascii_lowercase().as_str() {
         "base64" | "b64" => Ok(crypto::base64_encode(bytes)),
         "base64url" => Ok(crypto::base64_url_encode(bytes)),
-        "hex_upper" | "HEX" => Ok(crypto::hex_encode(bytes).to_ascii_uppercase()),
+        "hex_upper" => Ok(crypto::hex_encode(bytes).to_ascii_uppercase()),
         _ => Ok(crypto::hex_encode(bytes)),
     }
 }
