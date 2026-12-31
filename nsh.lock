@@ -4,9 +4,9 @@
     {
       "name": "nsh-platform-harmonyos",
       "version": "0.11.0",
-      "source": "git+https://github.com/huacnlee/nsh-platform-harmonyos?rev=96240b40cc4368a97fcc28ae7dd2c99ab4f63c18",
-      "commit": "96240b40cc4368a97fcc28ae7dd2c99ab4f63c18",
-      "dir": "github.com/huacnlee/nsh-platform-harmonyos/96240b40cc43",
+      "source": "crates.io",
+      "checksum": "sha256-4d9a952a49db533ced63860c0010edaeb527e0b81e2a8a3a0b2cc509598b31a7",
+      "dir": "nsh-platform-harmonyos/0.11.0",
       "platform": "harmonyos"
     }
   ]
