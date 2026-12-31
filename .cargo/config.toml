@@ -4,5 +4,3 @@
 # (`.nsh/rust`, `.nsh/harmonyos/runner`) automatically inherit the patch.
 [patch.crates-io]
 cap-primitives = { git = "https://github.com/richerfu/cap-std", branch = "fix/ohos-confined-open" }
-# The 0.11.0 HarmonyOS backend is still unpublished on crates.io.
-nsh-platform-harmonyos = { git = "https://github.com/huacnlee/nsh-platform-harmonyos", rev = "96240b40cc4368a97fcc28ae7dd2c99ab4f63c18" }

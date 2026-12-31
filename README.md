@@ -9,7 +9,7 @@
     <a href="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml"><img src="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/richerfu/nsh-music/releases"><img src="https://img.shields.io/github/v/release/richerfu/nsh-music?color=e85d4a&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/Native%20Shell-0.11.0-1f6feb" alt="Native Shell 0.11.0" />
+    <img src="https://img.shields.io/badge/Native%20Shell-0.11.1-1f6feb" alt="Native Shell 0.11.1" />
     <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS-2ea043" alt="6 Platforms" />
     <a href="https://github.com/egoist/mygo-music"><img src="https://img.shields.io/badge/Plugins-mygo--music%20Compatible-8957e5" alt="mygo-music Compatible" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="License: AGPL-3.0" /></a>
@@ -152,7 +152,7 @@ Download prebuilt binaries and `SHA256SUMS.txt` directly from **[GitHub Releases
 
 ### Quick Start (Local Development)
 
-Install the **Rust toolchain** (`edition = "2024"`). Running on mobile or packaging installers also requires the [`nsh` CLI 0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) and the platform SDK (Xcode, Android SDK/NDK + JDK 17, or DevEco Studio OHOS SDK).
+Install the **Rust toolchain** (`edition = "2024"`). Running on mobile or packaging installers also requires the [`nsh` CLI 0.11.1](https://github.com/longbridge/nsh/releases/tag/v0.11.1) and the platform SDK (Xcode, Android SDK/NDK + JDK 17, or DevEco Studio OHOS SDK).
 
 ```bash
 # Build and run on desktop (macOS / Windows / Linux)
@@ -188,6 +188,6 @@ Because upstream `egoist/mygo-music` is licensed under the **GNU Affero General 
 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `The Unlicense` | CLI flag compatibility and audio format-selection reference for `VirtualYtdlpShim` |
 | [yt-dlp/ejs](https://github.com/yt-dlp/ejs) (`yt-dlp-ejs`) | `The Unlicense` (bundles `MIT`-licensed `meriyah` / `astring`) | Embedded challenge solver for offline player signature (`sig`) and throttle (`n`) decryption without an external JS runtime |
 | [longbridge/nsh](https://github.com/longbridge/nsh) | `Apache-2.0` | Native Shell (`nsh`) cross-platform native UI framework, runtime, and multi-platform packaging CLI |
-| [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos) | `Apache-2.0` | HarmonyOS ArkUI C-API backend, `AVSession` bridge, and `.hap` project generator for NSH 0.11.0 |
+| [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos) | `Apache-2.0` | HarmonyOS ArkUI C-API backend, `AVSession` bridge, and `.hap` project generator for NSH 0.11.1 |
 | [harmony-contrib/ohpm-rs](https://github.com/harmony-contrib/ohpm-rs) | Upstream CI tool (not linked) | Fast Rust OHPM dependency installer invoked during HarmonyOS CI packaging |
 | [@ohos-rs/arkdown](https://www.npmjs.com/package/@ohos-rs/arkdown) | `MIT OR Apache-2.0` | Rust-based OpenHarmony / HarmonyOS `.hap` packager invoked in CI release builds |

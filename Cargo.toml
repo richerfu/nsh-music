@@ -15,19 +15,19 @@ edition = "2024"
 license = "AGPL-3.0"
 
 [workspace.dependencies]
-nsh-core = { version = "=0.11.0" }
-nsh-base = { version = "=0.11.0", default-features = false }
-nsh-engine = { version = "=0.11.0", default-features = false }
-nsh-testing = { version = "=0.11.0", default-features = false }
-nsh-platform-macos = { version = "=0.11.0", default-features = false, features = ["shader", "svg"] }
-nsh-platform-linux = { version = "=0.11.0", default-features = false, features = [
+nsh-core = { version = "=0.11.1" }
+nsh-base = { version = "=0.11.1", default-features = false }
+nsh-engine = { version = "=0.11.1", default-features = false }
+nsh-testing = { version = "=0.11.1", default-features = false }
+nsh-platform-macos = { version = "=0.11.1", default-features = false, features = ["shader", "svg"] }
+nsh-platform-linux = { version = "=0.11.1", default-features = false, features = [
   "shader",
   "svg",
   "net",
   "sound",
   "webp",
 ] }
-nsh-platform-windows = { version = "=0.11.0", default-features = false, features = [
+nsh-platform-windows = { version = "=0.11.1", default-features = false, features = [
   "shader",
   "svg",
   "net",

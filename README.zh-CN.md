@@ -9,7 +9,7 @@
     <a href="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml"><img src="https://github.com/richerfu/nsh-music/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/richerfu/nsh-music/releases"><img src="https://img.shields.io/github/v/release/richerfu/nsh-music?color=e85d4a&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/Native%20Shell-0.11.0-1f6feb" alt="Native Shell 0.11.0" />
+    <img src="https://img.shields.io/badge/Native%20Shell-0.11.1-1f6feb" alt="Native Shell 0.11.1" />
     <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS-2ea043" alt="全平台支持" />
     <a href="https://github.com/egoist/mygo-music"><img src="https://img.shields.io/badge/Plugins-mygo--music%20Compatible-8957e5" alt="兼容 mygo-music 插件" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="开源协议: AGPL-3.0" /></a>
@@ -152,7 +152,7 @@ flowchart TB
 
 ### 本地开发与构建命令
 
-安装 **Rust 工具链**（`edition = "2024"`）。移动端真机运行与全平台打包还需安装 [`nsh` CLI 0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 及对应平台 SDK（Xcode、Android SDK/NDK + JDK 17、DevEco Studio OHOS SDK 等）。
+安装 **Rust 工具链**（`edition = "2024"`）。移动端真机运行与全平台打包还需安装 [`nsh` CLI 0.11.1](https://github.com/longbridge/nsh/releases/tag/v0.11.1) 及对应平台 SDK（Xcode、Android SDK/NDK + JDK 17、DevEco Studio OHOS SDK 等）。
 
 ```bash
 # 桌面端本地编译并运行（macOS / Windows / Linux）
@@ -188,6 +188,6 @@ NSH Music 的界面交互设计、插件清单与 Host / Plugin RPC 兼容规范
 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `The Unlicense`（公有领域） | `VirtualYtdlpShim` 的 CLI 参数兼容与音频格式选择策略参考 |
 | [yt-dlp/ejs](https://github.com/yt-dlp/ejs)（`yt-dlp-ejs`） | `The Unlicense`（内含 `MIT` 协议的 `meriyah` / `astring`） | 内嵌于插件兼容层，在无外部 JS 运行时环境下离线求解播放器签名（`sig`）与节流（`n`）挑战 |
 | [longbridge/nsh](https://github.com/longbridge/nsh) | `Apache-2.0` | Native Shell (`nsh`) 全平台原生 UI 框架、运行时与多端打包 CLI |
-| [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos) | `Apache-2.0` | NSH 0.11.0 的 HarmonyOS ArkUI C-API 后端、`AVSession` 桥接与 `.hap` 工程生成器 |
+| [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos) | `Apache-2.0` | NSH 0.11.1 的 HarmonyOS ArkUI C-API 后端、`AVSession` 桥接与 `.hap` 工程生成器 |
 | [harmony-contrib/ohpm-rs](https://github.com/harmony-contrib/ohpm-rs) | 外部 CI 工具（未静态链接） | HarmonyOS CI 打包流程调用的高性能 Rust OHPM 依赖安装工具 |
 | [@ohos-rs/arkdown](https://www.npmjs.com/package/@ohos-rs/arkdown) | `MIT OR Apache-2.0` | CI 自动发布流程调用的 Rust 驱动 OpenHarmony / HarmonyOS `.hap` 打包工具 |
