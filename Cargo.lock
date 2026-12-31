@@ -3891,6 +3891,7 @@ dependencies = [
 name = "nsh-music-audio"
 version = "0.1.6"
 dependencies = [
+ "alsa",
  "anyhow",
  "block2",
  "coreaudio-sys",

@@ -12,6 +12,17 @@ pub struct OutputConfig {
     pub channels: u16,
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_env = "ohos")))]
+impl OutputConfig {
+    fn is_music_format(self) -> bool {
+        self.channels >= 2 && self.sample_rate >= 32_000
+    }
+
+    fn limited_by(self, actual: Self) -> bool {
+        self.is_music_format() && !actual.is_music_format()
+    }
+}
+
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
@@ -35,6 +46,9 @@ pub enum AudioOutputEvent {
     /// Active audio output device disconnected (Bluetooth headphones, wired headset, USB DAC).
     /// Playback must pause and NEVER auto-resume.
     DeviceDisconnected,
+    /// The route or its format changed without disconnecting. Re-negotiate
+    /// the stream when playing, but never start playback on this event.
+    RouteChanged,
     /// System requested temporary volume attenuation (navigation/notification prompt).
     Duck,
     /// System ended volume attenuation.
@@ -263,12 +277,16 @@ mod cpal_impl {
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
+    use std::time::{Duration, Instant};
+
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
 
-    use super::output_monitor::OutputMonitor;
+    use super::output_monitor::{OutputMonitor, emit_event};
     use super::{AudioOutput, AudioOutputEvent, OutputConfig, OutputEventCallback, RenderCallback};
     use crate::{AudioError, AudioResult};
+
+    const FORMAT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
     enum CpalCmd {
         Start {
@@ -313,16 +331,38 @@ mod cpal_impl {
                 .spawn(move || {
                     let mut active_stream: Option<Stream> = None;
                     let mut monitor: Option<OutputMonitor> = None;
+                    let mut limited_request = None;
+                    let mut last_check = Instant::now();
                     loop {
+                        let running = thread_running.load(Ordering::Relaxed);
                         let poll_interval = monitor
                             .as_ref()
-                            .and_then(|m| m.poll_interval(thread_running.load(Ordering::Relaxed)));
+                            .and_then(|m| m.poll_interval(running))
+                            .or_else(|| {
+                                (running && limited_request.is_some())
+                                    .then_some(FORMAT_CHECK_INTERVAL)
+                            });
                         let cmd = if let Some(interval) = poll_interval {
                             match rx.recv_timeout(interval) {
                                 Ok(cmd) => cmd,
                                 Err(RecvTimeoutError::Timeout) => {
                                     if let Some(ref mut m) = monitor {
                                         m.poll_tick();
+                                    }
+                                    // A profile switch can keep the same device ID and send no
+                                    // route notification. Probe only a downgraded client stream.
+                                    if running
+                                        && let Some(request) = limited_request
+                                        && last_check.elapsed() >= FORMAT_CHECK_INTERVAL
+                                    {
+                                        last_check = Instant::now();
+                                        if stereo_available(request) {
+                                            limited_request = None;
+                                            emit_event(
+                                                &thread_event_cb,
+                                                AudioOutputEvent::RouteChanged,
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -344,12 +384,16 @@ mod cpal_impl {
                                 drop(monitor.take());
                                 active_stream = None;
                                 thread_running.store(false, Ordering::SeqCst);
+                                #[cfg(target_os = "ios")]
+                                OutputMonitor::prepare_start();
                                 match build_cpal_stream(spec, render, Arc::clone(&thread_event_cb))
                                 {
                                     Ok((stream, negotiated, device_name)) => {
                                         let new_monitor = OutputMonitor::start(
                                             Arc::clone(&thread_event_cb),
                                             device_name,
+                                            #[cfg(target_os = "macos")]
+                                            spec,
                                         );
                                         if let Err(err) = stream.play() {
                                             drop(new_monitor);
@@ -357,6 +401,9 @@ mod cpal_impl {
                                                 "cpal stream.play() failed: {err}"
                                             ))));
                                         } else {
+                                            limited_request =
+                                                spec.limited_by(negotiated).then_some(spec);
+                                            last_check = Instant::now();
                                             active_stream = Some(stream);
                                             monitor = Some(new_monitor);
                                             thread_running.store(true, Ordering::SeqCst);
@@ -404,6 +451,7 @@ mod cpal_impl {
                                 let _ = reply.send(res);
                             }
                             CpalCmd::Stop(reply) => {
+                                limited_request = None;
                                 drop(monitor.take());
                                 active_stream = None;
                                 thread_running.store(false, Ordering::SeqCst);
@@ -494,35 +542,58 @@ mod cpal_impl {
         }
     }
 
-    fn select_best_config(
-        device: &cpal::Device,
+    fn stereo_available(requested: OutputConfig) -> bool {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|device| select_best_config(&device, requested).ok())
+            .is_some_and(|cfg| {
+                OutputConfig {
+                    sample_rate: cfg.sample_rate().0,
+                    channels: cfg.channels(),
+                }
+                .is_music_format()
+            })
+    }
+
+    fn best_supported_config(
+        configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
         requested: OutputConfig,
-    ) -> AudioResult<SupportedStreamConfig> {
-        if let Ok(configs) = device.supported_output_configs() {
-            let mut best: Option<(i64, SupportedStreamConfig)> = None;
-            for range in configs {
+    ) -> Option<SupportedStreamConfig> {
+        configs
+            .filter_map(|range| {
                 let fmt_score = match range.sample_format() {
                     SampleFormat::F32 => 0,
                     SampleFormat::I16 => 100,
                     SampleFormat::U16 => 200,
-                    _ => 500,
+                    _ => return None,
                 };
-                let ch_diff = (range.channels() as i64 - requested.channels as i64).abs() * 1000;
-                let min_r = range.min_sample_rate().0;
-                let max_r = range.max_sample_rate().0;
-                let clamped_rate = requested.sample_rate.clamp(min_r, max_r);
-                let rate_diff = (clamped_rate as i64 - requested.sample_rate as i64).abs();
-                let score = fmt_score + ch_diff + rate_diff;
-                let candidate = range.with_sample_rate(cpal::SampleRate(clamped_rate));
-                if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
-                    best = Some((score, candidate));
-                }
-            }
-            if let Some((_, cfg)) = best {
-                return Ok(cfg);
-            }
-        }
+                let rate = requested
+                    .sample_rate
+                    .clamp(range.min_sample_rate().0, range.max_sample_rate().0);
+                let candidate = OutputConfig {
+                    sample_rate: rate,
+                    channels: range.channels(),
+                };
+                // For music, 48 kHz stereo beats 44.1 kHz mono even for a 44.1 kHz track.
+                let distance = fmt_score
+                    + u64::from(candidate.channels.abs_diff(requested.channels)) * 1000
+                    + u64::from(rate.abs_diff(requested.sample_rate));
+                let score = (requested.limited_by(candidate), distance);
+                Some((score, range.with_sample_rate(cpal::SampleRate(rate))))
+            })
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, cfg)| cfg)
+    }
 
+    fn select_best_config(
+        device: &cpal::Device,
+        requested: OutputConfig,
+    ) -> AudioResult<SupportedStreamConfig> {
+        if let Ok(configs) = device.supported_output_configs()
+            && let Some(config) = best_supported_config(configs, requested)
+        {
+            return Ok(config);
+        }
         device
             .default_output_config()
             .map_err(|e| AudioError::Output(format!("no supported output config: {e}")))
@@ -606,6 +677,41 @@ mod cpal_impl {
         .map_err(|e| AudioError::Output(format!("failed to build cpal stream: {e}")))?;
 
         Ok((stream, negotiated, device_name))
+    }
+
+    #[test]
+    fn music_prefers_stereo_and_only_probes_a_downgraded_stream() {
+        let music = OutputConfig::default();
+        let mono = OutputConfig {
+            channels: 1,
+            ..music
+        };
+        let stereo = OutputConfig {
+            sample_rate: 48_000,
+            ..music
+        };
+        assert!(music.limited_by(mono));
+        assert!(!music.limited_by(stereo));
+        assert!(!mono.limited_by(mono));
+        let options = [mono, stereo].map(|spec| {
+            let rate = cpal::SampleRate(spec.sample_rate);
+            cpal::SupportedStreamConfigRange::new(
+                spec.channels,
+                rate,
+                rate,
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            )
+        });
+        let selected = best_supported_config(options.into_iter(), music).unwrap();
+        assert_eq!(selected.channels(), 2);
+        assert_eq!(selected.sample_rate().0, 48_000);
+        assert_eq!(
+            best_supported_config(options.into_iter(), mono)
+                .unwrap()
+                .channels(),
+            1
+        );
     }
 }
 
@@ -785,6 +891,11 @@ mod ohos_impl {
                     log::info!("OHAudio output device unavailable -> DeviceDisconnected");
                     if let Some(cb) = device_cb.lock().ok().and_then(|g| g.clone()) {
                         cb(AudioOutputEvent::DeviceDisconnected);
+                    }
+                }
+                DeviceChangeReason::NewDeviceAvailable | DeviceChangeReason::Overrode => {
+                    if let Some(cb) = device_cb.lock().ok().and_then(|g| g.clone()) {
+                        cb(AudioOutputEvent::RouteChanged);
                     }
                 }
                 other => {
