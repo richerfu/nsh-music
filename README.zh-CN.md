@@ -60,10 +60,16 @@
 | --- | --- | --- | --- | --- |
 | **macOS** | AppKit + CoreAudio（无边框标题栏、多窗口、菜单栏实时歌词、模板托盘与 HIG 图标） | `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` + 菜单栏 / 托盘播控 | CoreAudio 默认输出 / 存活 / 插孔监听（蓝牙与有线断开自动暂停） | `PATH` 自装优先 + 内进程虚拟化回退；`mygo-music://` & `nsh-music://` |
 | **Windows** | Win32 / Direct2D + WASAPI（单实例、内存彩色系统托盘与 HIG 图标） | WinRT `SystemMediaTransportControls` (`SMTC`) + 系统托盘播控 | COM `IMMNotificationClient` 音频端点断开监听 | `PATH` 自装优先 + 内进程虚拟化回退；`mygo-music://` & `nsh-music://` |
-| **Linux** | GTK 4 + ALSA / PulseAudio（单实例、彩色系统托盘与 HIG 图标） | 零 `pkg-config` 编译依赖的 `MPRIS2` D-Bus (`org.mpris.MediaPlayer2.nshmusic`) + 托盘播控 | `cpal` 播放期输出设备移除检测（暂停时 `0%` CPU） | `PATH` 自装优先 + 内进程虚拟化回退；`mygo-music://` & `nsh-music://` |
+| **Linux** | GTK 4 + ALSA / PulseAudio（单实例、彩色系统托盘与 HIG 图标） | 零 `pkg-config` 编译依赖的 `MPRIS2` D-Bus (`org.mpris.MediaPlayer2.nshmusic`) + 托盘播控 | ALSA 播放期输出设备移除检测（暂停时 `0%` CPU） | `PATH` 自装优先 + 内进程虚拟化回退；`mygo-music://` & `nsh-music://` |
 | **iOS / iPadOS** | UIKit + CoreAudio（`UIBackgroundModes: audio`、四边安全区与实时 IME 避让） | `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` + `AVAudioSession` | `AVAudioSession` 路由变更与来电 / 焦点中断恢复 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
 | **Android** | Android Views + AAudio / Oboe（`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、Android 13+ `POST_NOTIFICATIONS`、Adaptive / Material You 图标） | 构建期编译 `NshMediaBridge.java` -> `MediaSession` + `Notification.MediaStyle`（API 23 / 26 / 33+） | JNI `AudioManager` 外设移除与通话焦点中断恢复 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
 | **HarmonyOS** | ArkUI C-API + `OH_AudioRenderer`（`nsh-platform-harmonyos 0.11.0`、`KEEP_BACKGROUND_RUNNING`） | `AVSession` + `AUDIO_PLAYBACK` 后台长时任务（封面、歌词、收藏与循环状态同步） | `OH_AudioRenderer` 系统打断与蓝牙 / 耳机断开回调 | 全内进程沙箱虚拟化（`YouTube.js + yt-dlp/ejs` & `VirtualFfmpegShim`）；`mygo-music://` & `nsh-music://` |
+
+播放中切换输出设备时，播放器会合并连续的路由通知，重新协商采样率和声道，并保留播放进度。耳机断开后仍需手动恢复播放。
+
+macOS、Windows、Linux、iOS 和 Android 播放立体声音乐时优先保留双声道。如果音频流只能以单声道或低采样率打开，播放期间会每两秒复查一次，设备重新提供合适的立体声格式后再切回。Linux 只读取 ALSA 设备列表，枚举时不会打开麦克风。HarmonyOS 使用音乐类型的音频流，在路由切换或通话中断恢复时重新协商输出。
+
+macOS 播放立体声音乐时，如果经典蓝牙耳机降到通话用的单声道格式，播放器会每秒检查一次。连续三次确认本应用仍在向该耳机输出且系统没有录音活动后，播放器会尝试一次将耳机采样率恢复到支持的 44.1 或 48 kHz。该设置会影响共用耳机的其他应用。录音状态未知时跳过恢复，播放器不会更改默认麦克风或输出设备。
 
 ---
 

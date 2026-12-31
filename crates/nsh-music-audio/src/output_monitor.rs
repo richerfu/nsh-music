@@ -4,12 +4,12 @@
 //! Each target platform maps native OS notifications onto [`AudioOutputEvent`]:
 //! - **macOS**: CoreAudio `AudioObjectAddPropertyListener` for default output changes,
 //!   device liveness (`DeviceIsAlive`), and wired headphone jack transitions
-//!   (`JackIsConnected`).
+//!   (`JackIsConnected`). Check Bluetooth formats on the control thread during playback.
 //! - **iOS**: `AVAudioSession` playback configuration + `NSNotificationCenter` observers
 //!   for `AVAudioSessionRouteChangeNotification` and
 //!   `AVAudioSessionInterruptionNotification`.
 //! - **Windows**: WASAPI COM `IMMNotificationClient` registered with `IMMDeviceEnumerator`.
-//! - **Linux**: Cooperative `cpal` device-list polling only while playback is active
+//! - **Linux**: Read-only ALSA device hint polling only while playback is active
 //!   (0% CPU when paused).
 //! - **Android**: Cooperative JNI `AudioManager` polling (`getDevices(2)` + `getMode()`)
 //!   while active or awaiting post-call resume.
@@ -18,7 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use super::{AudioOutputEvent, OutputEventCallback};
 
-fn emit_event(event_cb: &Arc<Mutex<Option<OutputEventCallback>>>, event: AudioOutputEvent) {
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_bluetooth.rs"]
+mod bluetooth;
+
+pub(super) fn emit_event(
+    event_cb: &Arc<Mutex<Option<OutputEventCallback>>>,
+    event: AudioOutputEvent,
+) {
     if let Some(cb) = event_cb.lock().ok().and_then(|g| g.clone()) {
         cb(event);
     }
@@ -101,10 +108,10 @@ pub(crate) mod decision {
         if prev_id == 0 || new_id == prev_id {
             return None;
         }
-        if !prev_alive || macos_is_removable_transport(prev_transport) {
+        if new_id == 0 || !prev_alive || macos_is_removable_transport(prev_transport) {
             Some(AudioOutputEvent::DeviceDisconnected)
         } else {
-            None
+            Some(AudioOutputEvent::RouteChanged)
         }
     }
 
@@ -112,16 +119,21 @@ pub(crate) mod decision {
     // iOS AVAudioSession route change & interruption decoding
     // -------------------------------------------------------------------------
 
+    const IOS_ROUTE_CHANGE_NEW_DEVICE_AVAILABLE: usize = 1;
     pub(crate) const IOS_ROUTE_CHANGE_OLD_DEVICE_UNAVAILABLE: usize = 2;
+    const IOS_ROUTE_CHANGE_OVERRIDE: usize = 4;
+    const IOS_ROUTE_CONFIGURATION_CHANGE: usize = 8;
     pub(crate) const IOS_INTERRUPTION_ENDED: usize = 0;
     pub(crate) const IOS_INTERRUPTION_BEGAN: usize = 1;
     pub(crate) const IOS_INTERRUPTION_OPTION_SHOULD_RESUME: usize = 1;
 
     pub(crate) fn ios_eval_route_change(reason: usize) -> Option<AudioOutputEvent> {
-        if reason == IOS_ROUTE_CHANGE_OLD_DEVICE_UNAVAILABLE {
-            Some(AudioOutputEvent::DeviceDisconnected)
-        } else {
-            None
+        match reason {
+            IOS_ROUTE_CHANGE_OLD_DEVICE_UNAVAILABLE => Some(AudioOutputEvent::DeviceDisconnected),
+            IOS_ROUTE_CHANGE_NEW_DEVICE_AVAILABLE
+            | IOS_ROUTE_CHANGE_OVERRIDE
+            | IOS_ROUTE_CONFIGURATION_CHANGE => Some(AudioOutputEvent::RouteChanged),
+            _ => None,
         }
     }
 
@@ -159,7 +171,7 @@ pub(crate) mod decision {
             self.active_id.as_deref()
         }
 
-        fn matches_active(&self, device_id: &str) -> bool {
+        pub(crate) fn matches_active(&self, device_id: &str) -> bool {
             self.active_id
                 .as_deref()
                 .is_some_and(|cur| cur.eq_ignore_ascii_case(device_id))
@@ -189,11 +201,11 @@ pub(crate) mod decision {
 
         pub(crate) fn on_default_device_changed(
             &mut self,
-            is_render_multimedia: bool,
+            is_default_render_role: bool,
             new_id: Option<&str>,
             prev_still_active: bool,
         ) -> Option<AudioOutputEvent> {
-            if !is_render_multimedia {
+            if !is_default_render_role {
                 return None;
             }
             let normalized_new = new_id.filter(|s| !s.is_empty());
@@ -202,10 +214,12 @@ pub(crate) mod decision {
                 (Some(_), None) => true,
                 (None, _) => false,
             };
-            let ev = if changed && !prev_still_active {
+            let ev = if !changed {
+                None
+            } else if !prev_still_active || normalized_new.is_none() {
                 Some(AudioOutputEvent::DeviceDisconnected)
             } else {
-                None
+                Some(AudioOutputEvent::RouteChanged)
             };
             self.active_id = normalized_new.map(str::to_owned);
             ev
@@ -219,15 +233,19 @@ pub(crate) mod decision {
     #[derive(Debug, Default)]
     pub(crate) struct LinuxDeviceWatcher {
         active_name: Option<String>,
+        listed: bool,
     }
 
     impl LinuxDeviceWatcher {
         pub(crate) fn new(active_name: Option<String>) -> Self {
-            Self { active_name }
+            Self {
+                active_name,
+                listed: false,
+            }
         }
 
         pub(crate) fn reset(&mut self, active_name: Option<String>) {
-            self.active_name = active_name;
+            *self = Self::new(active_name);
         }
 
         pub(crate) fn has_active(&self) -> bool {
@@ -237,19 +255,30 @@ pub(crate) mod decision {
         pub(crate) fn poll(
             &mut self,
             available_names: &[String],
-            has_default: bool,
+            default_name: Option<String>,
         ) -> Option<AudioOutputEvent> {
-            if !has_default {
+            if default_name.is_none() {
                 return self
                     .active_name
                     .take()
                     .map(|_| AudioOutputEvent::DeviceDisconnected);
             }
-            if let Some(ref active) = self.active_name
-                && !available_names.iter().any(|name| name == active)
-            {
-                self.active_name = None;
-                return Some(AudioOutputEvent::DeviceDisconnected);
+            if let Some(ref active) = self.active_name {
+                // A working ALSA alias (especially "default") need not have
+                // a public device hint. Only a previously listed name can vanish.
+                let listed = available_names.contains(active);
+                if self.listed && !listed {
+                    self.active_name = None;
+                    return Some(AudioOutputEvent::DeviceDisconnected);
+                }
+                self.listed = listed;
+                if self.active_name != default_name {
+                    self.listed = default_name
+                        .as_ref()
+                        .is_some_and(|name| available_names.contains(name));
+                    self.active_name = default_name;
+                    return Some(AudioOutputEvent::RouteChanged);
+                }
             }
             None
         }
@@ -271,6 +300,8 @@ pub(crate) mod decision {
     pub(crate) const ANDROID_MODE_RINGTONE: i32 = 1;
     pub(crate) const ANDROID_MODE_IN_CALL: i32 = 2;
     pub(crate) const ANDROID_MODE_IN_COMMUNICATION: i32 = 3;
+    const ANDROID_MODE_CALL_REDIRECT: i32 = 5;
+    const ANDROID_MODE_COMMUNICATION_REDIRECT: i32 = 6;
 
     pub(crate) fn android_is_external_output_type(device_type: i32) -> bool {
         matches!(
@@ -288,7 +319,11 @@ pub(crate) mod decision {
     pub(crate) fn android_is_call_mode(mode: i32) -> bool {
         matches!(
             mode,
-            ANDROID_MODE_RINGTONE | ANDROID_MODE_IN_CALL | ANDROID_MODE_IN_COMMUNICATION
+            ANDROID_MODE_RINGTONE
+                | ANDROID_MODE_IN_CALL
+                | ANDROID_MODE_IN_COMMUNICATION
+                | ANDROID_MODE_CALL_REDIRECT
+                | ANDROID_MODE_COMMUNICATION_REDIRECT
         )
     }
 
@@ -325,6 +360,13 @@ pub(crate) mod decision {
                 .any(|prev_id| !current_external_ids.contains(prev_id));
             if external_removed {
                 events.push(AudioOutputEvent::DeviceDisconnected);
+            } else if current_mode == ANDROID_MODE_NORMAL
+                && !self.paused_for_call
+                && current_external_ids
+                    .iter()
+                    .any(|id| !self.active_external_ids.contains(id))
+            {
+                events.push(AudioOutputEvent::RouteChanged);
             }
             self.active_external_ids.clear();
             self.active_external_ids
@@ -371,7 +413,8 @@ mod platform {
         MACOS_TRANSPORT_UNKNOWN, macos_eval_default_device_change, macos_eval_is_alive,
         macos_eval_jack_transition,
     };
-    use super::{OutputEventCallback, emit_event};
+    use super::{OutputEventCallback, bluetooth::Recovery, emit_event};
+    use crate::output::OutputConfig;
 
     const NO_ERR: OSStatus = 0;
 
@@ -407,7 +450,7 @@ mod platform {
         }
     }
 
-    fn query_u32_property(
+    pub(super) fn query_u32_property(
         object_id: AudioObjectID,
         address: &AudioObjectPropertyAddress,
     ) -> Option<u32> {
@@ -426,10 +469,10 @@ mod platform {
                 (&mut val as *mut u32).cast::<c_void>(),
             )
         };
-        if status == NO_ERR { Some(val) } else { None }
+        (status == NO_ERR && size as usize == size_of::<u32>()).then_some(val)
     }
 
-    fn query_default_output_device() -> AudioObjectID {
+    pub(super) fn query_default_output_device() -> AudioObjectID {
         query_u32_property(kAudioObjectSystemObject, &addr_default_output())
             .unwrap_or(kAudioObjectUnknown)
     }
@@ -666,12 +709,14 @@ mod platform {
 
     pub(crate) struct OutputMonitor {
         state_ptr: *mut MacOsMonitorState,
+        bluetooth: Option<(AudioObjectID, Recovery)>,
     }
 
     impl OutputMonitor {
         pub(crate) fn start(
             event_cb: Arc<Mutex<Option<OutputEventCallback>>>,
             _active_device_name: Option<String>,
+            requested: OutputConfig,
         ) -> Self {
             let active_device_id = query_default_output_device();
             let active_transport = query_device_transport(active_device_id);
@@ -709,18 +754,31 @@ mod platform {
                 inner.jack_connected = jack_val;
             }
 
-            Self { state_ptr }
+            let bluetooth = Recovery::new(active_transport, requested)
+                .map(|recovery| (active_device_id, recovery));
+            Self {
+                state_ptr,
+                bluetooth,
+            }
         }
 
-        pub(crate) fn set_active(&mut self, _active: bool) {}
+        pub(crate) fn set_active(&mut self, active: bool) {
+            if !active && let Some((_, recovery)) = &mut self.bluetooth {
+                recovery.suspend();
+            }
+        }
 
         pub(crate) fn prepare_resume(&mut self) {}
 
-        pub(crate) fn poll_interval(&self, _stream_running: bool) -> Option<Duration> {
-            None
+        pub(crate) fn poll_interval(&self, stream_running: bool) -> Option<Duration> {
+            (stream_running && self.bluetooth.is_some()).then_some(Duration::from_secs(1))
         }
 
-        pub(crate) fn poll_tick(&mut self) {}
+        pub(crate) fn poll_tick(&mut self) {
+            if let Some((id, recovery)) = &mut self.bluetooth {
+                recovery.poll(*id);
+            }
+        }
     }
 
     impl Drop for OutputMonitor {
@@ -839,12 +897,16 @@ mod platform {
     }
 
     impl OutputMonitor {
+        // Activate the session before asking CPAL about the new route, including
+        // when replacing a stream after an interruption.
+        pub(crate) fn prepare_start() {
+            configure_ios_audio_session();
+        }
+
         pub(crate) fn start(
             event_cb: Arc<Mutex<Option<OutputEventCallback>>>,
             _active_device_name: Option<String>,
         ) -> Self {
-            configure_ios_audio_session();
-
             let center = NSNotificationCenter::defaultCenter();
 
             let route_cb = Arc::clone(&event_cb);
@@ -938,8 +1000,8 @@ mod platform {
     use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::Audio::{
         DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator,
-        IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eMultimedia,
-        eRender,
+        IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+        PKEY_AudioEngine_DeviceFormat, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -951,7 +1013,8 @@ mod platform {
     use super::{OutputEventCallback, emit_event};
 
     fn query_default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
-        let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok()?;
+        // Match the endpoint role CPAL opens, including systems with separate defaults.
+        let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
         let pwstr = unsafe { dev.GetId() }.ok()?;
         let id = unsafe { pwstr.to_string() }.ok();
         unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
@@ -1033,8 +1096,8 @@ mod platform {
             role: ERole,
             pwstrdefaultdeviceid: &PCWSTR,
         ) -> WinResult<()> {
-            let is_render_multimedia = flow == eRender && role == eMultimedia;
-            if !is_render_multimedia {
+            let is_default_render_role = flow == eRender && role == eConsole;
+            if !is_default_render_role {
                 return Ok(());
             }
             let new_id = if pwstrdefaultdeviceid.is_null() {
@@ -1066,9 +1129,16 @@ mod platform {
 
         fn OnPropertyValueChanged(
             &self,
-            _pwstrdeviceid: &PCWSTR,
-            _key: &PROPERTYKEY,
+            pwstrdeviceid: &PCWSTR,
+            key: &PROPERTYKEY,
         ) -> WinResult<()> {
+            if *key == PKEY_AudioEngine_DeviceFormat
+                && !pwstrdeviceid.is_null()
+                && let Ok(id) = unsafe { pwstrdeviceid.to_string() }
+                && self.tracker.lock().is_ok_and(|t| t.matches_active(&id))
+            {
+                emit_event(&self.event_cb, super::AudioOutputEvent::RouteChanged);
+            }
             Ok(())
         }
     }
@@ -1171,6 +1241,7 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use alsa::{Direction, device_name::HintIter};
     use cpal::traits::{DeviceTrait, HostTrait};
 
     use super::decision::LinuxDeviceWatcher;
@@ -1219,13 +1290,21 @@ mod platform {
 
         pub(crate) fn poll_tick(&mut self) {
             let host = cpal::default_host();
-            let has_default = host.default_output_device().is_some();
-            let available: Vec<String> = host
-                .output_devices()
-                .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
-                .unwrap_or_default();
-            if let Some(ev) = self.watcher.poll(&available, has_default) {
-                log::info!("Linux cpal output device disappeared -> {ev:?}");
+            let Ok(default_name) = host.default_output_device().map(|d| d.name()).transpose()
+            else {
+                return;
+            };
+            // CPAL 0.15 enumerates ALSA by opening *both* playback and capture
+            // handles. Reading the same hints avoids activating headset input.
+            let Ok(hints) = HintIter::new(None, c"pcm") else {
+                return;
+            };
+            let available: Vec<String> = hints
+                .filter(|hint| hint.direction != Some(Direction::Capture))
+                .filter_map(|hint| hint.name)
+                .collect();
+            if let Some(ev) = self.watcher.poll(&available, default_name) {
+                log::info!("Linux cpal output device changed -> {ev:?}");
                 emit_event(&self.event_cb, ev);
             }
         }
@@ -1514,7 +1593,7 @@ mod tests {
         // Switching from alive Built-in Speaker to newly connected Bluetooth headphones must NOT pause.
         assert_eq!(
             macos_eval_default_device_change(10, 20, true, MACOS_TRANSPORT_BUILT_IN),
-            None
+            Some(AudioOutputEvent::RouteChanged)
         );
         // Switching away from removable Bluetooth/USB/AirPlay device pauses even if still reported alive briefly.
         assert_eq!(
@@ -1543,12 +1622,17 @@ mod tests {
 
     #[test]
     fn test_ios_route_change_and_interruption_decoding() {
-        // Route change reason 2 = OldDeviceUnavailable -> DeviceDisconnected; others ignored.
+        // Only losing the old device pauses playback.
         assert_eq!(
             ios_eval_route_change(IOS_ROUTE_CHANGE_OLD_DEVICE_UNAVAILABLE),
             Some(AudioOutputEvent::DeviceDisconnected)
         );
-        assert_eq!(ios_eval_route_change(1), None); // NewDeviceAvailable
+        for reason in [1, 4, 8] {
+            assert_eq!(
+                ios_eval_route_change(reason),
+                Some(AudioOutputEvent::RouteChanged)
+            );
+        }
         assert_eq!(ios_eval_route_change(3), None); // CategoryChange
 
         // Interruption began -> SystemPause.
@@ -1603,7 +1687,7 @@ mod tests {
         );
         assert_eq!(
             tracker.on_default_device_changed(true, Some("{bt-headphones}"), true),
-            None
+            Some(AudioOutputEvent::RouteChanged)
         );
         assert_eq!(tracker.active_id(), Some("{bt-headphones}"));
 
@@ -1622,23 +1706,38 @@ mod tests {
             "Built-in Analog Stereo".to_owned(),
             "AirPods Pro".to_owned(),
         ];
-        assert_eq!(watcher.poll(&present, true), None);
+        assert_eq!(watcher.poll(&present, Some("AirPods Pro".into())), None);
 
         // Active device disappears from output_devices() -> DeviceDisconnected (once).
         let after_unplug = vec!["Built-in Analog Stereo".to_owned()];
         assert_eq!(
-            watcher.poll(&after_unplug, true),
+            watcher.poll(&after_unplug, Some("Built-in Analog Stereo".into())),
             Some(AudioOutputEvent::DeviceDisconnected)
         );
-        assert_eq!(watcher.poll(&after_unplug, true), None);
+        assert_eq!(
+            watcher.poll(&after_unplug, Some("Built-in Analog Stereo".into())),
+            None
+        );
+
+        // A new default that leaves the old endpoint alive requires a new stream once.
+        watcher.reset(Some("Built-in Analog Stereo".into()));
+        assert_eq!(
+            watcher.poll(&present, Some("AirPods Pro".into())),
+            Some(AudioOutputEvent::RouteChanged)
+        );
+        assert_eq!(watcher.poll(&present, Some("AirPods Pro".into())), None);
 
         // Re-seed on speakers; default output vanishes completely -> DeviceDisconnected.
         watcher.reset(Some("Built-in Analog Stereo".into()));
         assert_eq!(
-            watcher.poll(&[], false),
+            watcher.poll(&[], None),
             Some(AudioOutputEvent::DeviceDisconnected)
         );
-        assert_eq!(watcher.poll(&[], false), None);
+        assert_eq!(watcher.poll(&[], None), None);
+
+        watcher.reset(Some("default".into()));
+        assert_eq!(watcher.poll(&present, Some("default".into())), None);
+        assert_eq!(watcher.poll(&present, Some("default".into())), None);
     }
 
     #[test]
@@ -1669,7 +1768,11 @@ mod tests {
         state.seed(vec![101], ANDROID_MODE_NORMAL);
 
         // Connecting a second external device does not pause.
-        assert!(state.update(&[101, 202], ANDROID_MODE_NORMAL).is_empty());
+        assert_eq!(
+            state.update(&[101, 202], ANDROID_MODE_NORMAL),
+            vec![AudioOutputEvent::RouteChanged]
+        );
+        assert!(state.update(&[202, 101], ANDROID_MODE_NORMAL).is_empty());
 
         // Removing device 101 emits DeviceDisconnected.
         assert_eq!(
@@ -1692,12 +1795,18 @@ mod tests {
                 .is_empty()
         );
 
+        // A redirected phone or VoIP call can hold the headset even if its
+        // device ID changes. Defer any rebuild until normal mode returns.
+        assert!(state.update(&[202, 303], 5).is_empty());
+        assert!(state.update(&[202, 303], 6).is_empty());
+        assert!(state.is_paused_for_call());
+
         // Call ends -> MODE_NORMAL -> SystemResume (once).
         assert_eq!(
-            state.update(&[202], ANDROID_MODE_NORMAL),
+            state.update(&[202, 303], ANDROID_MODE_NORMAL),
             vec![AudioOutputEvent::SystemResume]
         );
         assert!(!state.is_paused_for_call());
-        assert!(state.update(&[202], ANDROID_MODE_NORMAL).is_empty());
+        assert!(state.update(&[202, 303], ANDROID_MODE_NORMAL).is_empty());
     }
 }

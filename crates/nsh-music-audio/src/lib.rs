@@ -1092,6 +1092,129 @@ mod tests {
     }
 
     #[test]
+    fn test_live_route_change_preserves_audio_and_never_resumes_a_disconnect() {
+        struct RouteOutput {
+            starts: std::sync::mpsc::Sender<(OutputConfig, RenderCallback, bool)>,
+            first: bool,
+        }
+
+        impl AudioOutput for RouteOutput {
+            fn start(
+                &mut self,
+                spec: OutputConfig,
+                mut render: RenderCallback,
+            ) -> AudioResult<OutputConfig> {
+                // Some drivers call back before reporting their actual format.
+                let mut early = [1.0; 128];
+                render(&mut early);
+                self.starts
+                    .send((spec, render, early == [0.0; 128]))
+                    .unwrap();
+                Ok(if std::mem::take(&mut self.first) {
+                    OutputConfig {
+                        sample_rate: 16_000,
+                        channels: 1,
+                    }
+                } else {
+                    OutputConfig {
+                        sample_rate: 48_000,
+                        channels: 2,
+                    }
+                })
+            }
+
+            fn pause(&mut self) -> AudioResult<()> {
+                Ok(())
+            }
+            fn resume(&mut self) -> AudioResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> AudioResult<()> {
+                Ok(())
+            }
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn backend_name(&self) -> &'static str {
+                "route-mock"
+            }
+        }
+
+        let dir = unique_temp_dir("live-route");
+        let (starts, callbacks) = std::sync::mpsc::channel();
+        let engine = AudioEngine::with_output(
+            AudioEngineConfig {
+                cache: StreamCacheConfig {
+                    cache_dir: dir.clone(),
+                    ..Default::default()
+                },
+                prefetch_next: false,
+                ..Default::default()
+            },
+            Box::new(RouteOutput {
+                starts,
+                first: true,
+            }),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(3);
+        let wait_for = |status| {
+            let deadline = Instant::now() + timeout;
+            while engine.snapshot().status != status {
+                assert!(Instant::now() < deadline, "expected {status:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let remote = engine.remote_controller();
+        engine.play_track(make_demo_track("route", "Route", 30_000));
+        let (request, mut mono, _) = callbacks.recv_timeout(timeout).unwrap();
+        wait_for(PlaybackStatus::Playing);
+        mono(&mut [0.0; 1600]);
+        assert_eq!(engine.position_ms(), 100);
+        for _ in 0..3 {
+            remote.dispatch_output_event(AudioOutputEvent::RouteChanged);
+        }
+        let (retry, mut render, silent) = callbacks.recv_timeout(timeout).unwrap();
+        assert!(silent, "early callback must not drain old PCM");
+        assert_eq!(retry, request);
+        let mut stereo = [0.0; 4800 * 2];
+        let deadline = Instant::now() + timeout;
+        while stereo.iter().all(|&value| value == 0.0) {
+            assert!(Instant::now() < deadline);
+            render(&mut stereo);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(engine.position_ms(), 200);
+        assert!(stereo.iter().any(|x| x.abs() > 0.001));
+        assert!(stereo.as_chunks::<2>().0.iter().all(|[l, r]| l == r));
+        assert!(callbacks.recv_timeout(Duration::from_millis(450)).is_err());
+
+        // Some systems report only an interruption when changing Bluetooth
+        // profiles. A resumable interruption must still renew the old stream.
+        remote.dispatch_output_event(AudioOutputEvent::SystemPause);
+        wait_for(PlaybackStatus::Paused);
+        remote.dispatch_output_event(AudioOutputEvent::SystemResume);
+        assert_eq!(callbacks.recv_timeout(timeout).unwrap().0, request);
+        wait_for(PlaybackStatus::Playing);
+        assert_eq!(engine.position_ms(), 200);
+
+        // A real disconnect while interrupted cancels that permission.
+        remote.dispatch_output_event(AudioOutputEvent::SystemPause);
+        wait_for(PlaybackStatus::Paused);
+        remote.dispatch_output_event(AudioOutputEvent::RouteChanged);
+        remote.dispatch_output_event(AudioOutputEvent::DeviceDisconnected);
+        remote.dispatch_output_event(AudioOutputEvent::SystemResume);
+        assert!(callbacks.recv_timeout(Duration::from_millis(450)).is_err());
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Paused);
+        engine.play();
+        assert_eq!(callbacks.recv_timeout(timeout).unwrap().0, request);
+        wait_for(PlaybackStatus::Playing);
+        assert_eq!(engine.position_ms(), 200);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_output_poll_external_event_detects_missed_interrupt_callback() {
         use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;

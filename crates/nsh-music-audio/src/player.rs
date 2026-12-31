@@ -916,6 +916,7 @@ struct EngineActor {
     output: Box<dyn AudioOutput>,
     output_request: Option<OutputConfig>,
     output_config: OutputConfig,
+    refresh_output_at: Option<Instant>,
     cache: AudioCache,
     resolved_stream_cache: ResolvedStreamCache,
     remote: RemoteController,
@@ -973,6 +974,7 @@ impl EngineActor {
             config,
             output,
             output_request: None,
+            refresh_output_at: None,
             output_config: OutputConfig::default(),
             cache,
             resolved_stream_cache,
@@ -1523,7 +1525,15 @@ impl EngineActor {
         }
         log::info!("audio output event: {ev:?}");
         match ev {
+            AudioOutputEvent::RouteChanged => {
+                // Let a burst of route notifications settle. A disconnect or
+                // interruption in the same burst must still take precedence.
+                self.refresh_output_at = Some(Instant::now() + Duration::from_millis(350));
+            }
             AudioOutputEvent::DeviceDisconnected | AudioOutputEvent::SystemStop => {
+                if ev == AudioOutputEvent::DeviceDisconnected {
+                    self.refresh_output_at = Some(Instant::now());
+                }
                 self.paused_by_interrupt = false;
                 if self.snapshot.status.is_playing() {
                     self.pause_internal();
@@ -1533,6 +1543,9 @@ impl EngineActor {
             }
             AudioOutputEvent::SystemPause => {
                 if self.snapshot.status.is_playing() {
+                    // Keep the monitor alive for SystemResume. The route may
+                    // have changed while a call owned the device.
+                    self.refresh_output_at = Some(Instant::now());
                     self.paused_by_interrupt = true;
                     self.pause_internal();
                 } else if self.snapshot.status.is_loading() {
@@ -1574,11 +1587,12 @@ impl EngineActor {
     }
 
     fn ensure_output_started(&mut self, desired: OutputConfig) -> AudioResult<()> {
+        let refresh = self.refresh_output_at.take().is_some();
         if let Some(previous) = self.output_request {
             // A device may negotiate a fixed fallback format. Reuse that
             // stream for the same request, but don't pin the whole queue to
             // the first track's sample rate or channel count.
-            if desired == previous || desired == self.output_config {
+            if !refresh && desired == previous {
                 if self.output.resume().is_ok() {
                     self.last_output_poll = Instant::now();
                     return Ok(());
@@ -1685,6 +1699,12 @@ impl EngineActor {
             }),
         )?;
 
+        if self.output_config != negotiated {
+            // The old stream is quiescent. Account for every rendered frame
+            // at its old rate before publishing the new one to readers.
+            self.atomics
+                .reset_timeline(self.atomics.current_position_ms());
+        }
         self.output_request = Some(desired);
         self.output_config = negotiated;
         log::info!("audio output requested {desired:?}, negotiated {negotiated:?}");
@@ -2115,8 +2135,17 @@ impl EngineActor {
     }
 
     fn resume_internal(&mut self) {
+        // A live route change comes through here too. The replacement stream
+        // can start its callback before start() returns the negotiated format.
+        self.atomics.playing.store(false, Ordering::Release);
         let previous_output = self.output_config;
-        let desired = self.output_request.unwrap_or(previous_output);
+        let desired = self.decoder.as_ref().map_or(previous_output, |decoder| {
+            let spec = decoder.spec();
+            OutputConfig {
+                sample_rate: spec.sample_rate,
+                channels: spec.channels,
+            }
+        });
         if let Err(recreate_err) = self.ensure_output_started(desired) {
             log::warn!("audio output recreate failed after resume error: {recreate_err}");
             self.atomics.playing.store(false, Ordering::Release);
@@ -2131,6 +2160,7 @@ impl EngineActor {
             self.last_remote_pos_sync = Instant::now();
             return;
         }
+        self.snapshot.position_ms = self.atomics.current_position_ms();
         if self.output_config != previous_output {
             // A recreated device can negotiate a new format. Preserve buffered
             // audio without requiring a seek on a streaming source.
@@ -2162,7 +2192,6 @@ impl EngineActor {
                     as usize
                     * channels;
             }
-            self.atomics.reset_timeline(self.snapshot.position_ms);
         }
         self.fill_decoder_buffer();
         self.atomics.trigger_fade_in(10);
@@ -2262,6 +2291,16 @@ impl EngineActor {
         }
 
         if self.snapshot.status.is_playing() {
+            if self
+                .refresh_output_at
+                .is_some_and(|at| Instant::now() >= at)
+                && self.decoder.is_some()
+                && !self.atomics.track_ended.load(Ordering::Acquire)
+                && !self.is_epoch_stale(self.snapshot.epoch)
+            {
+                self.resume_internal();
+                return;
+            }
             self.fill_decoder_buffer();
         }
 
